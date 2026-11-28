@@ -218,6 +218,8 @@ export type LocalTaskCompletedMessage = {
   local_task_id?: string;
   status: string;
   result: JsonObject;
+  /** Coding turns: per-turn message number, contiguous from 1; none on an interrupted report after a restart. */
+  seq?: number;
 };
 
 export type LocalTaskEventMessage = {
@@ -230,6 +232,8 @@ export type LocalTaskEventMessage = {
   local_task_id?: string;
   task: JsonObject;
   event: JsonObject;
+  /** Coding turns: per-turn message number, contiguous from 1. */
+  seq?: number;
 };
 
 export type ApprovalRequestMessage = {
