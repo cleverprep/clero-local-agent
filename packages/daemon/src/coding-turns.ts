@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { readdirSync, rmSync } from "node:fs";
+import path from "node:path";
 import type { CodingTask } from "@clero-local-agent/coding-agents";
 import { ToolExecutionError, type ToolDefinition, type ToolExecutionContext } from "@clero-local-agent/mcp-runtime";
 import {
@@ -10,12 +13,14 @@ import {
 } from "@clero-local-agent/protocol";
 import type { Logger } from "./logger.ts";
 import {
+  CODING_OUTBOX_DIRECTORY,
   CodingTurnOutbox,
   DEFAULT_CODING_OUTBOX_LIMITS,
   type CodingOutboxLimits,
   type CodingTurnMessage
 } from "./turn-outbox.ts";
 import {
+  CODING_TURNS_FILE,
   CodingTurnRegistry,
   readProcessStartTime,
   stopLeftoverProcess,
@@ -26,6 +31,28 @@ import {
 const CODING_TURN_TOOL = "coding_agent.start_task";
 const MAX_RECONCILE_TASKS = 50;
 const MAX_CANCEL_REQUESTS = 1_000;
+export const CODING_STATE_DIRECTORY = "coding-state";
+
+/**
+ * The pairing the durable state belongs to: the first 16 hex characters of
+ * SHA-256 over the backend WebSocket URL (without query) and the device token.
+ */
+export function codingStateScope(wsUrl: string, token: string): string {
+  let endpoint = wsUrl;
+  try {
+    const url = new URL(wsUrl);
+    url.search = "";
+    url.hash = "";
+    endpoint = url.toString();
+  } catch {
+    endpoint = wsUrl.split(/[?#]/, 1)[0] ?? wsUrl;
+  }
+  return createHash("sha256").update(`${endpoint}\n${token}`).digest("hex").slice(0, 16);
+}
+
+export function isCompletionAckMessage(value: unknown): value is { type: "local_task_completed_ack"; task_id: string } {
+  return isJsonObject(value) && value.type === "local_task_completed_ack" && typeof value.task_id === "string";
+}
 
 export type CodingTurnLimits = CodingOutboxLimits & {
   /** Turn messages kept in memory per turn for reconcile. */
@@ -47,8 +74,10 @@ export const DEFAULT_CODING_TURN_LIMITS: CodingTurnLimits = {
 };
 
 export type CodingTurnTrackerOptions = {
-  /** Where the outbox and the registry of running turns live; memory only without it. */
+  /** Holds `coding-state/<scope>/` with the outbox and the registry of running turns; memory only without it. */
   stateDirectory?: string;
+  /** codingStateScope of this pairing; state of any other scope is never sent. */
+  scope: string;
   limits?: Partial<CodingTurnLimits>;
   logger: Logger;
   /** Hands a message to the socket; throws while disconnected. */
@@ -81,14 +110,19 @@ export class CodingTurnTracker {
   private readonly cancelRequested = new Set<string>();
   private readonly pendingResends = new Map<string, CodingTurnMessage[]>();
   private readonly leftovers: CodingTurnEntry[];
+  private readonly scopeDirectory: string | undefined;
   private recovery: Promise<void> | null = null;
+  private sessionId: string | undefined;
 
   constructor(options: CodingTurnTrackerOptions) {
     this.options = options;
     this.logger = options.logger;
     this.limits = { ...DEFAULT_CODING_TURN_LIMITS, ...options.limits };
-    this.outbox = new CodingTurnOutbox(options.stateDirectory, this.limits, options.logger);
-    this.registry = new CodingTurnRegistry(options.stateDirectory, options.logger);
+    this.scopeDirectory = options.stateDirectory
+      ? path.join(options.stateDirectory, CODING_STATE_DIRECTORY, options.scope)
+      : undefined;
+    this.outbox = new CodingTurnOutbox(this.scopeDirectory, this.limits, options.logger);
+    this.registry = new CodingTurnRegistry(this.scopeDirectory, options.logger);
     // Loaded now so saves by this instance keep them until they are reported.
     this.leftovers = this.registry.load();
   }
@@ -129,6 +163,7 @@ export class CodingTurnTracker {
     this.cancelRequested.delete(message.task_id);
     const turn = this.turn(completion.task_id);
     completion.seq = ++turn.lastSeq;
+    completion.ack = true;
     turn.completion = completion;
     this.remember(turn, completion);
     this.markEnded(completion.task_id);
@@ -137,20 +172,25 @@ export class CodingTurnTracker {
 
   /**
    * Sends a coding turn message, or buffers it when the send throws or the
-   * turn still has buffered messages (they go first). False for any other
+   * turn still has unsent messages (they go first). A completion stays in the
+   * outbox, marked sent, until the server confirms it. False for any other
    * message, which the caller handles as before.
    */
   deliver(message: RuntimeMessage): boolean {
     if (!isCodingTurnMessage(message)) {
       return false;
     }
-    if (this.outbox.has(message.task_id)) {
+    const queued = this.outbox.hasUnsent(message.task_id);
+    const isCompletion = message.type === "local_task_completed";
+    if (isCompletion || queued) {
       this.outbox.append(message);
-    } else {
+    }
+    if (!queued) {
       try {
         this.options.send(message);
+        if (isCompletion) this.outbox.settleSent(message.task_id, [this.outbox.completion(message.task_id) ?? message]);
       } catch (error: unknown) {
-        this.outbox.append(message);
+        if (!isCompletion) this.outbox.append(message);
         this.logger.debug("buffered coding turn message while websocket is unavailable", {
           taskId: message.task_id,
           type: message.type,
@@ -159,14 +199,42 @@ export class CodingTurnTracker {
         });
       }
     }
-    if (message.type === "local_task_completed") {
+    if (isCompletion) {
       this.registry.remove(message.task_id);
     }
     return true;
   }
 
-  /** Sends the outbox in order, oldest turn first; stops at the first send that throws. */
+  /** On every `connected`: remembers its session and replays the outbox. */
+  connected(sessionId: string | undefined): void {
+    this.sessionId = sessionId;
+    this.replay();
+  }
+
+  /** The server confirmed a completion (`local_task_completed_ack`). */
+  acknowledge(taskId: string): void {
+    this.outbox.removeCompletion(taskId);
+  }
+
+  /** The server does not know the turn of a kept completion; stop sending it. */
+  dropCompletion(taskId: string): void {
+    if (this.outbox.removeCompletion(taskId)) {
+      this.logger.warn("dropped a coding completion the server does not know", { taskId });
+    }
+  }
+
+  /**
+   * Sends the outbox, oldest turn first and each turn by seq: unsent messages
+   * and completions sent but not confirmed. Stops at the first send that throws.
+   */
   replay(): void {
+    for (const { taskId, reason } of this.outbox.dropExpiredCompletions()) {
+      if (reason === "max_sends") {
+        this.logger.info("dropped a coding completion sent the maximum number of times without a confirmation", { taskId, sends: this.limits.completionMaxSends });
+      } else {
+        this.logger.warn("dropped a coding completion never confirmed within the retention", { taskId });
+      }
+    }
     let replayed = 0;
     for (const taskId of this.outbox.taskIds()) {
       const sent: CodingTurnMessage[] = [];
@@ -184,7 +252,7 @@ export class CodingTurnTracker {
         }
         sent.push(message);
       }
-      this.outbox.removeSent(taskId, sent);
+      this.outbox.settleSent(taskId, sent);
       replayed += sent.length;
       if (failed) break;
     }
@@ -236,7 +304,8 @@ export class CodingTurnTracker {
                 },
                 required: ["task_id"]
               }
-            }
+            },
+            session_id: { type: "string", description: "The socket session the caller reconciles for; refused when it is not the current one." }
           },
           required: ["tasks"]
         },
@@ -267,6 +336,9 @@ export class CodingTurnTracker {
     ) {
       throw new ToolExecutionError("approval_denied", "coding_agent.reconcile is only for the Clero server's reconnect reconcile and is refused for agent runs.");
     }
+    if (args.session_id !== undefined && args.session_id !== this.sessionId) {
+      throw new ToolExecutionError("approval_denied", "coding_agent.reconcile was called for another socket session and is refused.");
+    }
     const requestId = context.requestId;
     const requested = args.tasks;
     if (!Array.isArray(requested)) {
@@ -283,24 +355,29 @@ export class CodingTurnTracker {
       }
       const taskId = item.task_id;
       const lastSeq = typeof item.last_seq === "number" && Number.isFinite(item.last_seq) ? item.last_seq : 0;
+      const turn = this.turns.get(taskId);
+      const kept = turn?.completion ?? this.outbox.completion(taskId);
       let status: JsonObject;
       try {
         status = await this.options.getStatus(taskId);
       } catch (error: unknown) {
-        if (error instanceof Error && error.message.includes("Unknown coding task")) {
+        if (!(error instanceof Error && error.message.includes("Unknown coding task"))) {
+          throw error;
+        }
+        // The running daemon forgot the turn (e.g. a restart), but its completion is still kept.
+        if (!kept) {
           answers.push({ task_id: taskId, known: false });
           continue;
         }
-        throw error;
+        status = { status: kept.status, provider_session_id: kept.result.provider_session_id ?? null };
       }
-      const turn = this.turns.get(taskId);
       answers.push({
         task_id: taskId,
         known: true,
         status: typeof status.status === "string" ? status.status : null,
-        last_seq: turn?.lastSeq ?? 0,
+        last_seq: turn?.lastSeq ?? kept?.seq ?? 0,
         provider_session_id: typeof status.provider_session_id === "string" ? status.provider_session_id : null,
-        completion: (turn?.completion ?? null) as unknown as JsonValue
+        completion: (kept ?? null) as unknown as JsonValue
       });
       for (const message of turn?.ring ?? []) {
         if (message.type === "local_task_event" && (message.seq ?? 0) > lastSeq) {
@@ -315,6 +392,7 @@ export class CodingTurnTracker {
   }
 
   private async recoverLeftovers(): Promise<void> {
+    await this.discardForeignState();
     for (const entry of this.leftovers) {
       if (!this.registry.get(entry.task_id)) continue;
       if (!this.outbox.hasCompletion(entry.task_id)) {
@@ -332,6 +410,47 @@ export class CodingTurnTracker {
         });
       }
       this.registry.remove(entry.task_id);
+    }
+  }
+
+  /**
+   * State of another pairing (and the unscoped files of the first version) is
+   * never reported: its verified leftover harnesses are stopped, its files deleted.
+   */
+  private async discardForeignState(): Promise<void> {
+    const root = this.options.stateDirectory;
+    if (!root) return;
+    const foreign: { directory: string; remove: () => void }[] = [{
+      directory: root,
+      remove: () => {
+        rmSync(path.join(root, CODING_OUTBOX_DIRECTORY), { recursive: true, force: true });
+        for (const name of safeReaddir(root)) {
+          if (name.startsWith(CODING_TURNS_FILE)) rmSync(path.join(root, name), { force: true });
+        }
+      }
+    }];
+    const scopes = path.join(root, CODING_STATE_DIRECTORY);
+    for (const name of safeReaddir(scopes)) {
+      if (name === this.options.scope) continue;
+      const directory = path.join(scopes, name);
+      foreign.push({ directory, remove: () => rmSync(directory, { recursive: true, force: true }) });
+    }
+    for (const { directory, remove } of foreign) {
+      for (const entry of new CodingTurnRegistry(directory, this.logger).load()) {
+        try {
+          const processState = await stopLeftoverProcess(entry, { terminateTimeoutMs: this.limits.leftoverTerminateTimeoutMs });
+          if (processState === "stopped") {
+            this.logger.info("stopped a coding harness left by another pairing", { pid: entry.pid });
+          }
+        } catch (error: unknown) {
+          this.logger.warn("could not check a leftover coding harness process", { error: String(error) });
+        }
+      }
+      try {
+        remove();
+      } catch (error: unknown) {
+        this.logger.warn("failed to delete coding state of another pairing", { path: directory, error: String(error) });
+      }
     }
   }
 
@@ -425,6 +544,7 @@ export function interruptedCompletion(
   const sessionId = entry.provider_session_id;
   return {
     type: "local_task_completed",
+    ack: true,
     request_id: entry.request_id,
     tool: CODING_TURN_TOOL,
     agent_id: entry.agent_id,
@@ -447,4 +567,12 @@ export function interruptedCompletion(
       process: processState
     }
   };
+}
+
+function safeReaddir(directory: string): string[] {
+  try {
+    return readdirSync(directory);
+  } catch {
+    return [];
+  }
 }

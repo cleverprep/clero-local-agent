@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { readdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,10 +15,10 @@ import type {
 } from "@clero-local-agent/coding-agents";
 import type { ToolRegistry } from "@clero-local-agent/mcp-runtime";
 import type { JsonObject, RuntimeMessage } from "@clero-local-agent/protocol";
-import type { CodingTurnTracker } from "../src/coding-turns.ts";
+import { CODING_STATE_DIRECTORY, codingStateScope, type CodingTurnTracker } from "../src/coding-turns.ts";
 import { CodingAgentRouter, LocalRuntimeDaemon, type LocalRuntimeDaemonOptions } from "../src/daemon.ts";
 import { CODING_OUTBOX_DIRECTORY } from "../src/turn-outbox.ts";
-import { CODING_TURNS_FILE, isProcessAlive, readProcessStartTime } from "../src/turn-registry.ts";
+import { CODING_TURNS_FILE, isProcessAlive, readProcessStartTime, stopLeftoverProcess } from "../src/turn-registry.ts";
 
 const logger = {
   debug() {},
@@ -53,15 +53,19 @@ type DaemonInternals = {
   applyCodingAgentConfiguration(config: JsonObject): void;
   pendingRuntimeMessages: RuntimeMessage[];
   pendingLocalTaskCompletions: Map<string, { retryCount: number }>;
+  clearLocalTaskCompletionTimers(pending: { retryCount: number }): void;
   codingTurns: CodingTurnTracker;
   codingAgentAdapter: CodingAgentRouter;
   registry: ToolRegistry;
 };
 
+const testUrl = "ws://localhost/ws/local-runtime/";
+const testToken = "token";
+
 function makeDaemon(options: Partial<LocalRuntimeDaemonOptions> = {}) {
   const daemon = new LocalRuntimeDaemon({
-    wsUrl: "ws://localhost/ws/local-runtime/",
-    token: "token",
+    wsUrl: testUrl,
+    token: testToken,
     allowedDirectories: [process.cwd()],
     interactiveApprovals: false,
     logger,
@@ -85,6 +89,12 @@ function goOffline(runtime: DaemonInternals): void {
 /** The `connected` message goes through the message queue here; wait for it to be handled. */
 async function connect(runtime: DaemonInternals): Promise<void> {
   runtime.enqueueMessage({ type: "connected", connection_id: 7, session_id: "session-7" });
+  await runtime.messageQueue;
+}
+
+/** The server confirms a completion; handled through the message queue here. */
+async function acknowledge(runtime: DaemonInternals, taskId: string): Promise<void> {
+  runtime.enqueueMessage({ type: "local_task_completed_ack", task_id: taskId });
   await runtime.messageQueue;
 }
 
@@ -150,8 +160,27 @@ function codingMessages(sent: Sent[], taskId?: string): Sent[] {
     (taskId === undefined || message.task_id === taskId));
 }
 
+/** `<stateDirectory>/coding-state/<scope>/` of a pairing (the test daemon's by default). */
+function scopeDirectory(stateDirectory: string, wsUrl = testUrl, token = testToken): string {
+  return path.join(stateDirectory, CODING_STATE_DIRECTORY, codingStateScope(wsUrl, token));
+}
+
+function outboxDirectory(stateDirectory: string): string {
+  return path.join(scopeDirectory(stateDirectory), CODING_OUTBOX_DIRECTORY);
+}
+
+function registryFile(stateDirectory: string): string {
+  return path.join(scopeDirectory(stateDirectory), CODING_TURNS_FILE);
+}
+
+/** The buffered messages of the test daemon's pairing. */
 function outboxLines(stateDirectory: string): Sent[] {
-  const directory = path.join(stateDirectory, CODING_OUTBOX_DIRECTORY);
+  return outboxRecords(stateDirectory).map(record => record.message);
+}
+
+/** Stored lines: `{buffered_at, sent_at, message}`. */
+function outboxRecords(stateDirectory: string): Sent[] {
+  const directory = outboxDirectory(stateDirectory);
   let names: string[];
   try {
     names = readdirSync(directory).filter(name => name.endsWith(".jsonl")).sort();
@@ -162,7 +191,7 @@ function outboxLines(stateDirectory: string): Sent[] {
 }
 
 function registryTurns(stateDirectory: string): Sent[] {
-  return JSON.parse(readFileSync(path.join(stateDirectory, CODING_TURNS_FILE), "utf8")).turns;
+  return JSON.parse(readFileSync(registryFile(stateDirectory), "utf8")).turns;
 }
 
 async function until(check: () => boolean | Promise<boolean>, what: string, timeoutMs = 8_000): Promise<void> {
@@ -279,7 +308,7 @@ test("coding turn messages carry a contiguous seq per turn, completion last, acr
     runtime.sendRuntimeMessage({ type: "local_task_completed", tool: "shell.start_task", task_id: "bash_1", status: "completed", result: {} });
     assert.equal(runtime.pendingRuntimeMessages.length, 1);
     assert.equal((runtime.pendingRuntimeMessages[0] as Sent).seq, undefined);
-    assert.equal(runtime.codingTurns.outbox.has("bash_1"), false);
+    assert.equal(runtime.codingTurns.outbox.taskIds().includes("bash_1"), false);
   } finally {
     await shutDown(daemon);
   }
@@ -300,7 +329,7 @@ test("offline coding messages go to the disk outbox and replay in order on conne
     emitEvent(runtime, newer, 2);
     assert.equal(runtime.pendingRuntimeMessages.length, 0, "coding messages never use the in-memory queue");
 
-    const directory = path.join(stateDirectory, CODING_OUTBOX_DIRECTORY);
+    const directory = outboxDirectory(stateDirectory);
     const files = (await readdir(directory)).filter(name => name.endsWith(".jsonl"));
     assert.equal(files.length, 2);
     if (process.platform !== "win32") {
@@ -328,20 +357,32 @@ test("offline coding messages go to the disk outbox and replay in order on conne
       ["codex_older", 3, "local_task_completed"],
       ["codex_newer", 1, "local_task_event"]
     ]);
-    assert.deepEqual(outboxLines(stateDirectory).map(line => [line.task_id, line.seq]), [["codex_newer", 2], ["codex_newer", 3]]);
+    assert.deepEqual(outboxRecords(stateDirectory).map(line => [line.message.task_id, line.message.seq, line.sent_at !== null]).sort((left, right) => String(left).localeCompare(String(right))), [
+      ["codex_newer", 2, false],
+      ["codex_newer", 3, false],
+      ["codex_older", 3, true]
+    ], "the sent completion stays, marked sent, until it is confirmed");
 
     // Still offline: a new event goes behind what is buffered.
     goOffline(runtime);
     emitEvent(runtime, newer, 3);
     const sent = goOnline(runtime);
     await connect(runtime);
-    assert.deepEqual(codingMessages(sent).map(message => [message.task_id, message.seq]), [["codex_newer", 2], ["codex_newer", 3], ["codex_newer", 4]]);
-    assert.deepEqual(await readdir(directory), [], "replayed turns leave no files");
+    assert.deepEqual(codingMessages(sent).map(message => [message.task_id, message.seq]), [
+      ["codex_older", 3],
+      ["codex_newer", 2],
+      ["codex_newer", 3],
+      ["codex_newer", 4]
+    ], "the unconfirmed completion again, then the rest, without duplicates");
+    assert.deepEqual(outboxLines(stateDirectory).map(line => [line.task_id, line.type]), [["codex_older", "local_task_completed"]]);
+    await acknowledge(runtime, "codex_older");
+    assert.deepEqual(await readdir(directory), [], "replayed and confirmed turns leave no files");
 
     // Online again: a turn with nothing buffered is sent directly.
     emitEvent(runtime, newer, 4);
     assert.equal(codingMessages(sent).at(-1)!.seq, 5);
     assert.deepEqual(await readdir(directory), []);
+    assert.equal(codingMessages(sent).filter(message => message.type === "local_task_completed").every(message => message.ack === true), true);
   } finally {
     await shutDown(daemon);
     await rm(stateDirectory, { recursive: true, force: true });
@@ -392,7 +433,7 @@ test("the outbox keeps the newest events within its bounds and never drops a com
     for (const task of [middle!, newest!]) {
       for (let index = 0; index < 10; index += 1) emitEvent(sized.runtime, task, index, `${filler} ${index}`);
     }
-    const sizedDirectory = path.join(stateDirectory, "sized", CODING_OUTBOX_DIRECTORY);
+    const sizedDirectory = outboxDirectory(path.join(stateDirectory, "sized"));
     const sizes = await Promise.all((await readdir(sizedDirectory)).map(async name => (await stat(path.join(sizedDirectory, name))).size));
     assert.ok(sizes.every(size => size <= 20_000), `per-turn files within 20000 bytes: ${sizes}`);
     assert.ok(sizes.reduce((total, size) => total + size, 0) <= 38_000, `outbox within 38000 bytes: ${sizes}`);
@@ -439,7 +480,7 @@ test("the outbox survives a daemon restart and the next instance replays it", as
       [2, "local_task_event", 4],
       [3, "local_task_completed", null]
     ]);
-    assert.deepEqual(outboxLines(stateDirectory), []);
+    assert.deepEqual(outboxRecords(stateDirectory).map(record => [record.message.seq, record.sent_at !== null]), [[3, true]], "only the unconfirmed completion stays");
   } finally {
     await shutDown(second.daemon);
     await rm(stateDirectory, { recursive: true, force: true });
@@ -466,7 +507,8 @@ test("after a crash, leftover turns are reported interrupted and only the verifi
       provider_session_id: session, session_key: null, cwd: "/tmp/project", worktree_path: null,
       agent_id: "agent-1", event_run_id: `run-${taskId}`, local_task_id: "local-1", started_at: new Date().toISOString()
     });
-    await writeFile(path.join(stateDirectory, CODING_TURNS_FILE), JSON.stringify({
+    await mkdir(scopeDirectory(stateDirectory), { recursive: true });
+    await writeFile(registryFile(stateDirectory), JSON.stringify({
       version: 1,
       turns: [
         entry("claude_leftover", "claude-code", leftover.pid!, leftoverStartedAt, "claude-session-1"),
@@ -483,7 +525,7 @@ test("after a crash, leftover turns are reported interrupted and only the verifi
       assert.equal(leftover.exitCode !== null || leftover.signalCode !== null || !isProcessAlive(leftover.pid!), true, "the verified leftover was stopped");
       assert.equal(isProcessAlive(stranger.pid!), true, "a process whose start time differs is left alone");
       assert.equal(isProcessAlive(unknown.pid!), true, "an unverifiable process is left alone");
-      assert.deepEqual(JSON.parse(await readFile(path.join(stateDirectory, CODING_TURNS_FILE), "utf8")).turns, []);
+      assert.deepEqual(JSON.parse(await readFile(registryFile(stateDirectory), "utf8")).turns, []);
 
       const sent = goOnline(runtime);
       await connect(runtime);
@@ -504,10 +546,15 @@ test("after a crash, leftover turns are reported interrupted and only the verifi
       assert.equal(claude!.result.final_message, null);
       assert.equal(claude!.result.exit_code, null);
 
-      // Reported once: the next connection has nothing to replay.
+      assert.ok(completions.every(message => message.ack === true));
+      // Kept until confirmed: sent again on the next connection, then never after the acks.
       const again = goOnline(runtime);
       await connect(runtime);
-      assert.deepEqual(codingMessages(again), []);
+      assert.equal(codingMessages(again).length, 4);
+      for (const message of completions) await acknowledge(runtime, message.task_id);
+      const afterAcks = goOnline(runtime);
+      await connect(runtime);
+      assert.deepEqual(codingMessages(afterAcks), []);
     } finally {
       await shutDown(daemon);
     }
@@ -575,7 +622,7 @@ test("a turn running when the daemon instance goes away is reported interrupted 
       assert.equal(typeof cancelledCompletion.seq, "number");
       const interruptedTurn = codingMessages(sent, String(running!.task_id));
       assert.ok(interruptedTurn.length >= 3, "buffered progress is replayed");
-      assert.equal(interruptedTurn.at(-1)!.type, "local_task_completed", "events before the completion");
+      assert.equal(interruptedTurn.at(-1)!.type, "local_task_completed", "a report without seq goes last");
     } finally {
       await shutDown(second.daemon);
     }
@@ -767,12 +814,372 @@ test("a WebSocket drop does not stop the harness: progress is buffered, replayed
       assert.equal(completions[0]!.status, "completed");
       assert.equal(completions[0]!.result.final_message, "finished");
       assert.ok(turn.filter(isProgress).length >= 40, "all progress arrived");
-      await until(() => runtime.codingTurns.outbox.taskIds().length === 0, "an empty outbox");
+      assert.deepEqual(runtime.codingTurns.outbox.messages(taskId).map(message => message.type), ["local_task_completed"], "kept until confirmed");
+      await acknowledge(runtime, taskId);
+      assert.deepEqual(runtime.codingTurns.outbox.taskIds(), []);
       assert.deepEqual(runtime.codingTurns.registry.list(), []);
     } finally {
       await shutDown(daemon);
     }
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+async function startIdleChild(children: ChildProcess[], script = "setInterval(() => {}, 1000)"): Promise<ChildProcess> {
+  const child = spawn(process.execPath, ["-e", `${script}; console.log("ready")`], { stdio: ["ignore", "pipe", "ignore"] });
+  children.push(child);
+  await once(child.stdout!, "data");
+  return child;
+}
+
+async function leftoverEntry(taskId: string, child: ChildProcess) {
+  return {
+    task_id: taskId, request_id: `request-${taskId}`, provider: "codex", pid: child.pid!,
+    pid_started_at: await readProcessStartTime(child.pid!), provider_session_id: "thread-x", session_key: null,
+    cwd: "/tmp/project", worktree_path: null, agent_id: "agent-1", event_run_id: `run-${taskId}`, local_task_id: null,
+    started_at: new Date().toISOString()
+  };
+}
+
+async function reconcileCall(runtime: DaemonInternals, requestId: string, args: JsonObject): Promise<Sent[]> {
+  const sent = goOnline(runtime);
+  await runtime.handleMessage({ type: "tool_call", request_id: requestId, tool: "coding_agent.reconcile", arguments: args });
+  return sent;
+}
+
+test("durable coding state belongs to one pairing: another URL or token never replays or reports it, and deletes it", async () => {
+  const stateDirectory = await mkdtemp(path.join(os.tmpdir(), "clero-scope-"));
+  const children: ChildProcess[] = [];
+  const otherUrl = "wss://other.invalid/runtime";
+  try {
+    assert.equal(codingStateScope(`${testUrl}?token=abc`, testToken), codingStateScope(testUrl, testToken), "the query is not part of the scope");
+    assert.match(codingStateScope(testUrl, testToken), /^[0-9a-f]{16}$/);
+    assert.notEqual(codingStateScope(testUrl, "token-b"), codingStateScope(testUrl, testToken));
+    assert.notEqual(codingStateScope(otherUrl, testToken), codingStateScope(testUrl, testToken));
+
+    const writeTurns = (pairing: ReturnType<typeof makeDaemon>, prefix: string) => {
+      goOffline(pairing.runtime);
+      const task = codingTask(`codex_${prefix}`, { final_message: "private harness output" });
+      emitEvent(pairing.runtime, task, 0, "private harness output");
+      complete(pairing.runtime, task);
+    };
+    // The same pairing still replays as before.
+    const first = makeDaemon({ stateDirectory });
+    writeTurns(first, "a");
+    await shutDown(first.daemon);
+    const same = makeDaemon({ stateDirectory });
+    try {
+      same.runtime.websocket.start = async () => undefined;
+      await same.daemon.start();
+      const sent = goOnline(same.runtime);
+      await connect(same.runtime);
+      assert.deepEqual(codingMessages(sent).map(message => [message.task_id, message.seq]), [["codex_a", 1], ["codex_a", 2]]);
+    } finally {
+      await shutDown(same.daemon);
+    }
+    // Its completion is still kept, and it left a verified leftover process; an unscoped first-version outbox and registry too.
+    const pairedLeftover = await startIdleChild(children);
+    const legacyLeftover = await startIdleChild(children);
+    await writeFile(registryFile(stateDirectory), JSON.stringify({ version: 1, turns: [await leftoverEntry("codex_paired_leftover", pairedLeftover)] }));
+    await mkdir(path.join(stateDirectory, CODING_OUTBOX_DIRECTORY), { recursive: true });
+    await writeFile(path.join(stateDirectory, CODING_OUTBOX_DIRECTORY, "0000000000001-codex_legacy.jsonl"), `${JSON.stringify({ type: "local_task_completed", tool: "coding_agent.start_task", task_id: "codex_legacy", status: "completed", result: { final_message: "private harness output" } })}\n`);
+    await writeFile(path.join(stateDirectory, CODING_TURNS_FILE), JSON.stringify({ version: 1, turns: [await leftoverEntry("codex_legacy_leftover", legacyLeftover)] }));
+    await writeFile(path.join(stateDirectory, "agents-sync.json"), "{}");
+
+    for (const [label, wsUrl, token] of [["another token", testUrl, "token-b"], ["another URL", otherUrl, "token-b"]] as const) {
+      const previousScopes = await readdir(path.join(stateDirectory, CODING_STATE_DIRECTORY));
+      const other = makeDaemon({ stateDirectory, wsUrl, token });
+      try {
+        other.runtime.websocket.start = async () => undefined;
+        await other.daemon.start();
+        const sent = goOnline(other.runtime);
+        await connect(other.runtime);
+        assert.deepEqual(codingMessages(sent), [], `${label}: nothing of another pairing is sent`);
+        assert.doesNotMatch(JSON.stringify(sent), /private harness output|interrupted/, `${label}: not reported either`);
+        const scopes = await readdir(path.join(stateDirectory, CODING_STATE_DIRECTORY)).catch((): string[] => []);
+        for (const scope of previousScopes) {
+          if (scope !== codingStateScope(wsUrl, token)) assert.equal(scopes.includes(scope), false, `${label}: the other pairing's files are deleted`);
+        }
+        writeTurns(other, label === "another token" ? "b" : "c");
+      } finally {
+        await shutDown(other.daemon);
+      }
+    }
+    assert.equal(isProcessAlive(pairedLeftover.pid!), false, "a verified leftover of another pairing is stopped");
+    assert.equal(isProcessAlive(legacyLeftover.pid!), false, "a verified leftover of the unscoped first version is stopped");
+    const remaining = await readdir(stateDirectory);
+    assert.equal(remaining.includes(CODING_OUTBOX_DIRECTORY), false, "the unscoped outbox is deleted");
+    assert.equal(remaining.includes(CODING_TURNS_FILE), false, "the unscoped registry is deleted");
+    assert.equal(remaining.includes("agents-sync.json"), true, "nothing else in the state directory is touched");
+    assert.deepEqual(await readdir(path.join(stateDirectory, CODING_STATE_DIRECTORY)), [codingStateScope(otherUrl, "token-b")]);
+  } finally {
+    for (const child of children) child.kill("SIGKILL");
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+});
+
+test("a completion handed to a socket that never delivers it is sent again on each connect and after a restart, until its ack", async () => {
+  const stateDirectory = await mkdtemp(path.join(os.tmpdir(), "clero-ack-"));
+  const task = codingTask("codex_unconfirmed");
+  const first = makeDaemon({ stateDirectory });
+  try {
+    goOnline(first.runtime); // Half-open: the send returns, the server never sees it.
+    emitEvent(first.runtime, task, 0);
+    complete(first.runtime, task);
+    assert.deepEqual(outboxRecords(stateDirectory).map(record => [record.message.type, record.sent_at !== null]), [["local_task_completed", true]]);
+    const sent = goOnline(first.runtime);
+    await connect(first.runtime);
+    assert.deepEqual(codingMessages(sent).map(message => [message.type, message.seq, message.ack]), [["local_task_completed", 2, true]]);
+  } finally {
+    await shutDown(first.daemon);
+  }
+
+  const warnings: string[] = [];
+  const second = makeDaemon({ stateDirectory, logger: { ...logger, warn: (message: string) => { warnings.push(message); } } });
+  try {
+    second.runtime.websocket.start = async () => undefined;
+    await second.daemon.start();
+    const { router } = fakeRouter();
+    second.runtime.codingAgentAdapter = router;
+    const sent = goOnline(second.runtime);
+    await connect(second.runtime);
+    assert.deepEqual(codingMessages(sent).map(message => [message.task_id, message.seq]), [["codex_unconfirmed", 2]], "sent again after a restart");
+
+    // The restarted daemon's router does not know the turn; the kept completion answers.
+    const answer = await reconcileCall(second.runtime, "reconcile-kept", { tasks: [{ task_id: "codex_unconfirmed", last_seq: 1 }] });
+    const kept = answer[0]!.result.tasks[0];
+    assert.deepEqual({ ...kept, completion: null }, {
+      task_id: "codex_unconfirmed", known: true, status: "completed", last_seq: 2, provider_session_id: null, completion: null
+    });
+    assert.equal(kept.completion.seq, 2);
+    assert.equal(kept.completion.status, "completed");
+
+    // The ack is a known message.
+    await acknowledge(second.runtime, "codex_unconfirmed");
+    assert.deepEqual(warnings.filter(message => /ignored unknown runtime message/.test(message)), []);
+    assert.deepEqual(outboxRecords(stateDirectory), [], "gone from disk after the ack");
+    const afterAck = goOnline(second.runtime);
+    await connect(second.runtime);
+    assert.deepEqual(codingMessages(afterAck), [], "not sent again after the ack");
+    const unknown = await reconcileCall(second.runtime, "reconcile-gone", { tasks: [{ task_id: "codex_unconfirmed", last_seq: 2 }] });
+    assert.deepEqual(unknown[0]!.result.tasks, [{ task_id: "codex_unconfirmed", known: false }]);
+  } finally {
+    await shutDown(second.daemon);
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+
+  // Without a state directory the same holds in memory; an old server that never acks gets it on every connect.
+  const memory = makeDaemon();
+  try {
+    goOnline(memory.runtime);
+    complete(memory.runtime, codingTask("codex_in_memory"));
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const sent = goOnline(memory.runtime);
+      await connect(memory.runtime);
+      emitEvent(memory.runtime, codingTask("codex_live"), attempt);
+      assert.deepEqual(codingMessages(sent).map(message => [message.task_id, message.type]), [
+        ["codex_in_memory", "local_task_completed"],
+        ["codex_live", "local_task_event"]
+      ], `connect ${attempt + 1}: the unconfirmed completion again, live events unaffected`);
+    }
+    await acknowledge(memory.runtime, "codex_in_memory");
+    const sent = goOnline(memory.runtime);
+    await connect(memory.runtime);
+    assert.deepEqual(codingMessages(sent), []);
+  } finally {
+    await shutDown(memory.daemon);
+  }
+});
+
+test("a kept completion is dropped on not_found after the retries, and when older than the retention", async () => {
+  const stateDirectory = await mkdtemp(path.join(os.tmpdir(), "clero-ack-drop-"));
+  const { daemon, runtime } = makeDaemon({ stateDirectory });
+  try {
+    goOnline(runtime);
+    const refused = codingTask("codex_refused");
+    complete(runtime, refused);
+    runtime.handleBackendError({ type: "error", error_code: "not_found", task_id: refused.task_id });
+    assert.equal(runtime.codingTurns.outbox.hasCompletion(refused.task_id), true, "kept while retries remain");
+    const pending = runtime.pendingLocalTaskCompletions.get(refused.task_id)!;
+    runtime.clearLocalTaskCompletionTimers(pending);
+    pending.retryCount = 3;
+    runtime.handleBackendError({ type: "error", error_code: "not_found", task_id: refused.task_id });
+    assert.equal(runtime.codingTurns.outbox.hasCompletion(refused.task_id), false, "dropped after the last retry");
+    const sent = goOnline(runtime);
+    await connect(runtime);
+    assert.deepEqual(codingMessages(sent), []);
+    assert.deepEqual(outboxRecords(stateDirectory), []);
+  } finally {
+    await shutDown(daemon);
+  }
+
+  const expiring = makeDaemon({ stateDirectory, codingTurnLimits: { completionRetentionMs: 50 } });
+  try {
+    goOnline(expiring.runtime);
+    complete(expiring.runtime, codingTask("codex_expired"));
+    await new Promise(resolve => setTimeout(resolve, 80));
+    const sent = goOnline(expiring.runtime);
+    await connect(expiring.runtime);
+    assert.deepEqual(codingMessages(sent), [], "one older than the retention is not sent again");
+    assert.deepEqual(outboxRecords(stateDirectory), []);
+  } finally {
+    await shutDown(expiring.daemon);
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+});
+
+test("replay is strictly by seq: an event numbered after its completion goes after it", async () => {
+  const { daemon, runtime } = makeDaemon();
+  try {
+    goOffline(runtime);
+    const task = codingTask("codex_blocked");
+    emitEvent(runtime, task, 0);
+    complete(runtime, task, "blocked");
+    // As a blocked or cancelled harness does: process.closed after the terminal notification.
+    runtime.sendCodingTaskEvent(task, { index: 1, at: new Date().toISOString(), source: "process", type: "process.closed", data: { status: "blocked" } }, "Local coding task blocked.");
+    const sent = goOnline(runtime);
+    await connect(runtime);
+    assert.deepEqual(codingMessages(sent).map(message => [message.seq, message.type]), [
+      [1, "local_task_event"],
+      [2, "local_task_completed"],
+      [3, "local_task_event"]
+    ]);
+  } finally {
+    await shutDown(daemon);
+  }
+});
+
+test("a leftover process is killed only while its start time still matches", async () => {
+  const children: ChildProcess[] = [];
+  try {
+    // Ignores SIGTERM, so the escalation is reached.
+    const stubborn = await startIdleChild(children, "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)");
+    let reads = 0;
+    const reused = await stopLeftoverProcess({ pid: stubborn.pid!, pid_started_at: "start-1" }, {
+      terminateTimeoutMs: 200,
+      readStartTime: async () => (++reads === 1 ? "start-1" : "start-2")
+    });
+    assert.equal(reused, "gone", "the pid now belongs to another process");
+    assert.ok(reads >= 2, "the start time was read again before the escalation");
+    assert.equal(isProcessAlive(stubborn.pid!), true, "nothing was killed");
+
+    const same = await stopLeftoverProcess({ pid: stubborn.pid!, pid_started_at: "start-1" }, {
+      terminateTimeoutMs: 200,
+      readStartTime: async () => "start-1"
+    });
+    assert.equal(same, "stopped");
+    await until(() => !isProcessAlive(stubborn.pid!), "SIGKILL of the verified process");
+  } finally {
+    for (const child of children) child.kill("SIGKILL");
+  }
+});
+
+test("coding_agent.reconcile is refused for another socket session; without session_id it works as before", async () => {
+  const { daemon, runtime } = makeDaemon();
+  try {
+    const schema = runtime.registry.list().find(definition => definition.name === "coding_agent.reconcile")!.inputSchema as { properties: { session_id: { type: string } } };
+    assert.equal(schema.properties.session_id.type, "string");
+    const { router } = fakeRouter();
+    runtime.codingAgentAdapter = router;
+    const taskId = String((await router.startTask({ prompt: "a" }, codingContext)).task_id);
+    goOnline(runtime);
+    const task = codingTask(taskId);
+    emitEvent(runtime, task, 0);
+    emitEvent(runtime, task, 1);
+    const tasks = [{ task_id: taskId, last_seq: 0 }];
+    const pendingResends = (runtime.codingTurns as unknown as { pendingResends: Map<string, unknown> }).pendingResends;
+
+    const beforeConnect = await reconcileCall(runtime, "before-connect", { tasks, session_id: "session-7" });
+    assert.equal(beforeConnect[0]!.error_code, "approval_denied", "no session yet");
+    await connect(runtime); // session-7
+    for (const [requestId, sessionId] of [["stale", "session-6"], ["empty", ""]] as const) {
+      const refused = await reconcileCall(runtime, requestId, { tasks, session_id: sessionId });
+      assert.equal(refused.length, 1, `${requestId}: nothing re-sent`);
+      assert.equal(refused[0]!.status, "error");
+      assert.equal(refused[0]!.error_code, "approval_denied");
+      assert.equal(refused[0]!.result, undefined, `${requestId}: no answer content`);
+    }
+    assert.equal(pendingResends.size, 0);
+    const current = await reconcileCall(runtime, "current", { tasks, session_id: "session-7" });
+    assert.equal(current[0]!.status, "ok");
+    assert.deepEqual(current.slice(1).map(message => message.seq), [1, 2]);
+    const older = await reconcileCall(runtime, "older-server", { tasks });
+    assert.equal(older[0]!.status, "ok", "an older server sends no session_id");
+    assert.deepEqual(older.slice(1).map(message => message.seq), [1, 2]);
+  } finally {
+    await shutDown(daemon);
+  }
+});
+
+test("an unconfirmed completion is sent on at most five connects; the count survives a restart and an ack ends it at once", async () => {
+  const stateDirectory = await mkdtemp(path.join(os.tmpdir(), "clero-max-sends-"));
+  const sendsOf = (taskId: string) => outboxRecords(stateDirectory).find(record => record.message.task_id === taskId)?.sends;
+  const infos: { message: string; context?: Sent }[] = [];
+  const recordingLogger = { ...logger, info: (message: string, context?: Sent) => { infos.push({ message, context }); } };
+  const task = codingTask("codex_never_acked");
+  const first = makeDaemon({ stateDirectory });
+  try {
+    goOffline(first.runtime);
+    complete(first.runtime, task);
+    assert.equal(sendsOf(task.task_id), 0, "buffered, not sent yet");
+    // A send that throws does not count.
+    first.runtime.websocket.send = (message: RuntimeMessage) => {
+      if (message.type === "local_task_completed") throw new Error("WebSocket is not connected");
+    };
+    await connect(first.runtime);
+    assert.equal(sendsOf(task.task_id), 0);
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const sent = goOnline(first.runtime);
+      await connect(first.runtime);
+      assert.equal(codingMessages(sent).length, 1, `connect ${attempt} sends it`);
+      assert.equal(sendsOf(task.task_id), attempt);
+    }
+  } finally {
+    await shutDown(first.daemon);
+  }
+
+  const second = makeDaemon({ stateDirectory, logger: recordingLogger });
+  try {
+    second.runtime.websocket.start = async () => undefined;
+    await second.daemon.start();
+    assert.equal(sendsOf(task.task_id), 3, "the count survives a restart");
+    const { router } = fakeRouter();
+    second.runtime.codingAgentAdapter = router;
+    for (const attempt of [4, 5]) {
+      const sent = goOnline(second.runtime);
+      await connect(second.runtime);
+      assert.equal(codingMessages(sent).length, 1, `connect ${attempt} sends it`);
+    }
+    // Still kept: reconcile answers from it, and answering does not drop it.
+    const answer = await reconcileCall(second.runtime, "reconcile-capped", { tasks: [{ task_id: task.task_id, last_seq: 0 }] });
+    assert.equal(answer[0]!.result.tasks[0].known, true);
+    assert.equal(answer[0]!.result.tasks[0].completion.task_id, task.task_id);
+    assert.equal(sendsOf(task.task_id), 5);
+
+    const sixth = goOnline(second.runtime);
+    await connect(second.runtime);
+    assert.deepEqual(codingMessages(sixth), [], "not sent on the sixth connect");
+    assert.deepEqual(outboxRecords(stateDirectory), [], "its record is gone from disk");
+    assert.deepEqual(
+      infos.filter(entry => /maximum number of times/.test(entry.message)).map(entry => entry.context?.taskId),
+      [task.task_id],
+      "one info line names the task"
+    );
+
+    // An ack after the second send ends it at once.
+    const acked = codingTask("codex_acked_early");
+    goOnline(second.runtime);
+    complete(second.runtime, acked);
+    await connect(second.runtime);
+    assert.equal(sendsOf(acked.task_id), 2);
+    await acknowledge(second.runtime, acked.task_id);
+    assert.deepEqual(outboxRecords(stateDirectory), []);
+    const after = goOnline(second.runtime);
+    await connect(second.runtime);
+    assert.deepEqual(codingMessages(after), []);
+  } finally {
+    await shutDown(second.daemon);
+    await rm(stateDirectory, { recursive: true, force: true });
   }
 });

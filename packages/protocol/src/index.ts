@@ -220,6 +220,8 @@ export type LocalTaskCompletedMessage = {
   result: JsonObject;
   /** Coding turns: per-turn message number, contiguous from 1; none on an interrupted report after a restart. */
   seq?: number;
+  /** Coding turns: the daemon keeps the completion until `local_task_completed_ack` confirms it. */
+  ack?: boolean;
 };
 
 export type LocalTaskEventMessage = {

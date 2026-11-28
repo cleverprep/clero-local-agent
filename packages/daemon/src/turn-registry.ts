@@ -181,36 +181,46 @@ export function isProcessAlive(pid: number): boolean {
 
 /**
  * Stops a leftover harness from a previous daemon instance, but only when it
- * is verifiably the same process (pid and start time match).
+ * is verifiably the same process (pid and start time match). The start time
+ * is read again before each kill, as the pid can be reused meanwhile.
  */
 export async function stopLeftoverProcess(
   entry: Pick<CodingTurnEntry, "pid" | "pid_started_at">,
-  options: { terminateTimeoutMs?: number } = {}
+  options: { terminateTimeoutMs?: number; readStartTime?: (pid: number) => Promise<string | null> } = {}
 ): Promise<LeftoverProcessState> {
-  if (entry.pid === null || !isProcessAlive(entry.pid)) {
+  const readStartTime = options.readStartTime ?? readProcessStartTime;
+  const pid = entry.pid;
+  const expected = entry.pid_started_at;
+  if (pid === null || !isProcessAlive(pid)) {
     return "gone";
   }
-  if (!entry.pid_started_at) {
+  if (!expected) {
     return "unverified";
   }
-  const startedAt = await readProcessStartTime(entry.pid);
+  const startedAt = await readStartTime(pid);
   if (!startedAt) {
-    return isProcessAlive(entry.pid) ? "unverified" : "gone";
+    return isProcessAlive(pid) ? "unverified" : "gone";
   }
-  if (startedAt !== entry.pid_started_at) {
+  if (startedAt !== expected) {
     // The pid now belongs to another process; ours is gone.
     return "gone";
   }
-  await terminateProcessById(entry.pid, options.terminateTimeoutMs ?? 3_000);
-  return "stopped";
+  return terminateProcessById(pid, options.terminateTimeoutMs ?? 3_000, async () => (await readStartTime(pid)) === expected);
 }
 
 /** Stops a process this instance did not spawn: its whole tree on Windows, SIGTERM then SIGKILL elsewhere. */
-async function terminateProcessById(pid: number, timeoutMs: number): Promise<void> {
+async function terminateProcessById(
+  pid: number,
+  timeoutMs: number,
+  stillSame: () => Promise<boolean>
+): Promise<LeftoverProcessState> {
+  // A pid that now belongs to another process is left alone.
+  const notOurs = (): LeftoverProcessState => (isProcessAlive(pid) ? "gone" : "stopped");
   if (process.platform === "win32") {
     const systemRoot = process.env.SystemRoot?.trim();
     const executable = systemRoot ? path.win32.join(systemRoot, "System32", "taskkill.exe") : undefined;
     if (executable) {
+      if (!(await stillSame())) return notOurs();
       await new Promise<void>(resolve => {
         try {
           const taskkill = spawn(executable, ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
@@ -221,7 +231,7 @@ async function terminateProcessById(pid: number, timeoutMs: number): Promise<voi
         }
       });
       if (!isProcessAlive(pid)) {
-        return;
+        return "stopped";
       }
     }
   }
@@ -230,10 +240,12 @@ async function terminateProcessById(pid: number, timeoutMs: number): Promise<voi
   while (Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 50));
     if (!isProcessAlive(pid)) {
-      return;
+      return "stopped";
     }
   }
+  if (!(await stillSame())) return notOurs();
   signal(pid, "SIGKILL");
+  return "stopped";
 }
 
 function signal(pid: number, name: NodeJS.Signals): void {

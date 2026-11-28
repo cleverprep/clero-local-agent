@@ -14,15 +14,30 @@ export type CodingOutboxLimits = {
   bytesPerTurn: number;
   /** Bytes kept across all turns; the oldest turns' events go first. */
   totalBytes: number;
+  /** A completion sent but never confirmed is dropped after this long. */
+  completionRetentionMs: number;
+  /** A completion handed to the socket this many times without a confirmation is dropped. */
+  completionMaxSends: number;
 };
 
 export const DEFAULT_CODING_OUTBOX_LIMITS: CodingOutboxLimits = {
   eventsPerTurn: 200,
   bytesPerTurn: 2 * 1024 * 1024,
-  totalBytes: 20 * 1024 * 1024
+  totalBytes: 20 * 1024 * 1024,
+  completionRetentionMs: 7 * 24 * 60 * 60 * 1_000,
+  completionMaxSends: 5
 };
 
-type OutboxItem = { message: CodingTurnMessage; line: string; bytes: number };
+type OutboxItem = {
+  message: CodingTurnMessage;
+  bufferedAt: number;
+  /** Set once a completion was handed to the socket; events are removed instead. */
+  sentAt: number | null;
+  /** How many times a completion was handed to the socket (sends that threw do not count). */
+  sends: number;
+  line: string;
+  bytes: number;
+};
 
 type OutboxTurn = {
   taskId: string;
@@ -32,10 +47,12 @@ type OutboxTurn = {
 };
 
 /**
- * Coding turn messages that could not be sent, one JSON line per message and
- * one file per turn under `<stateDirectory>/coding-outbox/`. Memory holds the
- * same content and is what replay reads; the files carry it across a
- * restart. Without a state directory nothing is written.
+ * Coding turn messages not yet delivered, one JSON line per message and one
+ * file per turn under `<stateDirectory>/coding-outbox/`: events that could
+ * not be sent, and every completion until the server confirms it (marked
+ * sent, with a send count, once handed to the socket). Memory holds the same content and is what
+ * replay reads; the files carry it across a restart. Without a state
+ * directory nothing is written.
  */
 export class CodingTurnOutbox {
   private readonly turns = new Map<string, OutboxTurn>();
@@ -51,12 +68,18 @@ export class CodingTurnOutbox {
     this.load();
   }
 
-  has(taskId: string): boolean {
-    return this.turns.has(taskId);
+  /** True while the turn has a message that was never handed to the socket. */
+  hasUnsent(taskId: string): boolean {
+    return this.turns.get(taskId)?.items.some(item => item.sentAt === null) ?? false;
   }
 
   hasCompletion(taskId: string): boolean {
-    return this.turns.get(taskId)?.items.some(item => isCompletion(item.message)) ?? false;
+    return this.completion(taskId) !== null;
+  }
+
+  completion(taskId: string): LocalTaskCompletedMessage | null {
+    const item = this.turns.get(taskId)?.items.find(candidate => isCompletion(candidate.message));
+    return item ? item.message as LocalTaskCompletedMessage : null;
   }
 
   /** Task ids, the turn buffered first coming first. */
@@ -64,7 +87,7 @@ export class CodingTurnOutbox {
     return [...this.turns.keys()];
   }
 
-  /** A turn's messages in replay order: events by seq, then the completion. */
+  /** A turn's messages in replay order: by seq, a message without seq last. */
   messages(taskId: string): CodingTurnMessage[] {
     return orderedItems(this.turns.get(taskId)?.items ?? []).map(item => item.message);
   }
@@ -78,8 +101,7 @@ export class CodingTurnOutbox {
       turn = { taskId: message.task_id, file: this.newTurnFile(message.task_id), items: [], bytes: 0 };
       this.turns.set(message.task_id, turn);
     }
-    const line = `${JSON.stringify(message)}\n`;
-    const item = { message, line, bytes: Buffer.byteLength(line) };
+    const item = outboxItem(message, Date.now(), null, 0);
     turn.items.push(item);
     turn.bytes += item.bytes;
     this.totalBytes += item.bytes;
@@ -87,25 +109,64 @@ export class CodingTurnOutbox {
     const trimmed = this.enforceLimits(turn);
     // A trimmed turn is rewritten whole, the new line included.
     if (!trimmed.has(turn)) {
-      this.appendLine(turn, line);
+      this.appendLine(turn, item.line);
     }
     for (const changed of trimmed) {
       this.rewrite(changed);
     }
   }
 
-  /** Drops messages whose send returned; the rest stays for the next connection. */
-  removeSent(taskId: string, sent: CodingTurnMessage[]): void {
+  /** After sends that returned: events leave the outbox, completions stay marked sent. */
+  settleSent(taskId: string, sent: CodingTurnMessage[]): void {
     const turn = this.turns.get(taskId);
     if (!turn || sent.length === 0) {
       return;
     }
     const done = new Set(sent);
-    const kept = turn.items.filter(item => !done.has(item.message));
-    const removedBytes = turn.items.reduce((total, item) => total + (done.has(item.message) ? item.bytes : 0), 0);
-    turn.items = kept;
-    turn.bytes -= removedBytes;
-    this.totalBytes -= removedBytes;
+    const now = Date.now();
+    const kept: OutboxItem[] = [];
+    for (const item of turn.items) {
+      if (!done.has(item.message)) {
+        kept.push(item);
+      } else if (isCompletion(item.message)) {
+        kept.push(outboxItem(item.message, item.bufferedAt, item.sentAt ?? now, item.sends + 1));
+      }
+    }
+    this.replaceItems(turn, kept);
+  }
+
+  /** Forgets a turn's completion: confirmed by the server, refused by it, or expired. */
+  removeCompletion(taskId: string): boolean {
+    const turn = this.turns.get(taskId);
+    if (!turn || !turn.items.some(item => isCompletion(item.message))) {
+      return false;
+    }
+    this.replaceItems(turn, turn.items.filter(item => !isCompletion(item.message)));
+    return true;
+  }
+
+  /** Drops completions never confirmed: sent the maximum number of times, or sent and older than the retention. */
+  dropExpiredCompletions(now = Date.now()): { taskId: string; reason: "max_sends" | "retention" }[] {
+    const expired: { taskId: string; reason: "max_sends" | "retention" }[] = [];
+    for (const turn of [...this.turns.values()]) {
+      const item = turn.items.find(candidate => isCompletion(candidate.message));
+      if (!item) continue;
+      const reason = item.sends >= this.limits.completionMaxSends
+        ? "max_sends"
+        : item.sentAt !== null && now - item.bufferedAt > this.limits.completionRetentionMs ? "retention" : null;
+      if (reason) {
+        expired.push({ taskId: turn.taskId, reason });
+        this.removeCompletion(turn.taskId);
+      }
+    }
+    return expired;
+  }
+
+  private replaceItems(turn: OutboxTurn, items: OutboxItem[]): void {
+    const bytes = items.reduce((total, item) => total + item.bytes, 0);
+    this.totalBytes += bytes - turn.bytes;
+    turn.items = items;
+    turn.bytes = bytes;
     this.rewrite(turn);
   }
 
@@ -218,8 +279,9 @@ export class CodingTurnOutbox {
       }
       let owned = false;
       for (const raw of content.split("\n")) {
-        const message = parseTurnMessage(raw);
-        if (!message) continue;
+        const stored = parseStoredLine(raw);
+        if (!stored) continue;
+        const message = stored.message;
         let turn = this.turns.get(message.task_id);
         if (!turn) {
           turn = { taskId: message.task_id, file, items: [], bytes: 0 };
@@ -228,11 +290,10 @@ export class CodingTurnOutbox {
         if (turn.file === file) owned = true;
         else merged.add(turn);
         if (isDuplicate(turn, message)) continue;
-        const line = `${JSON.stringify(message)}\n`;
-        const bytes = Buffer.byteLength(line);
-        turn.items.push({ message, line, bytes });
-        turn.bytes += bytes;
-        this.totalBytes += bytes;
+        const item = outboxItem(message, stored.bufferedAt, stored.sentAt, stored.sends);
+        turn.items.push(item);
+        turn.bytes += item.bytes;
+        this.totalBytes += item.bytes;
       }
       if (!owned) {
         rmSync(file, { force: true });
@@ -242,6 +303,11 @@ export class CodingTurnOutbox {
       this.rewrite(turn);
     }
   }
+}
+
+function outboxItem(message: CodingTurnMessage, bufferedAt: number, sentAt: number | null, sends: number): OutboxItem {
+  const line = `${JSON.stringify({ buffered_at: bufferedAt, sent_at: sentAt, sends, message })}\n`;
+  return { message, bufferedAt, sentAt, sends, line, bytes: Buffer.byteLength(line) };
 }
 
 function belowBound(limit: number): number {
@@ -263,23 +329,31 @@ function isDuplicate(turn: OutboxTurn, message: CodingTurnMessage): boolean {
   return message.seq !== undefined && turn.items.some(item => !isCompletion(item.message) && item.message.seq === message.seq);
 }
 
+/** Strictly by seq, whatever the type (an event may follow its completion); no seq goes last. */
 function orderedItems(items: OutboxItem[]): OutboxItem[] {
-  const events = items.filter(item => !isCompletion(item.message));
-  const completions = items.filter(item => isCompletion(item.message));
-  events.sort((left, right) => (left.message.seq ?? Number.MAX_SAFE_INTEGER) - (right.message.seq ?? Number.MAX_SAFE_INTEGER));
-  return [...events, ...completions];
+  return [...items].sort((left, right) => (left.message.seq ?? Number.MAX_SAFE_INTEGER) - (right.message.seq ?? Number.MAX_SAFE_INTEGER));
 }
 
-function parseTurnMessage(raw: string): CodingTurnMessage | null {
+function parseStoredLine(raw: string): { message: CodingTurnMessage; bufferedAt: number; sentAt: number | null; sends: number } | null {
   if (!raw.trim()) return null;
   try {
     const value: unknown = JSON.parse(raw);
+    if (typeof value !== "object" || value === null) return null;
+    const stored = value as { buffered_at?: unknown; sent_at?: unknown; sends?: unknown; message?: unknown };
+    const message = stored.message as { type?: unknown; task_id?: unknown } | undefined;
     if (
-      typeof value === "object" && value !== null &&
-      ((value as { type?: unknown }).type === "local_task_event" || (value as { type?: unknown }).type === "local_task_completed") &&
-      typeof (value as { task_id?: unknown }).task_id === "string"
+      typeof message === "object" && message !== null &&
+      (message.type === "local_task_event" || message.type === "local_task_completed") &&
+      typeof message.task_id === "string"
     ) {
-      return value as CodingTurnMessage;
+      return {
+        message: message as CodingTurnMessage,
+        bufferedAt: typeof stored.buffered_at === "number" ? stored.buffered_at : Date.now(),
+        sentAt: typeof stored.sent_at === "number" ? stored.sent_at : null,
+        sends: typeof stored.sends === "number" && Number.isSafeInteger(stored.sends) && stored.sends >= 0
+          ? stored.sends
+          : typeof stored.sent_at === "number" ? 1 : 0
+      };
     }
   } catch {
     // A line cut short by a crash.

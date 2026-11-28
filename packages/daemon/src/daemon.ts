@@ -85,7 +85,7 @@ import { LeaseManager } from "./lease-manager.ts";
 import { ConsoleLogger, type Logger } from "./logger.ts";
 import { RuntimeWebSocketClient } from "./websocket-client.ts";
 import { saveAgentsSyncSnapshot } from "./runtime-config.ts";
-import { CodingTurnTracker, type CodingTurnLimits } from "./coding-turns.ts";
+import { CodingTurnTracker, codingStateScope, isCompletionAckMessage, type CodingTurnLimits } from "./coding-turns.ts";
 
 export type LocalRuntimeDaemonOptions = {
   wsUrl: string;
@@ -539,6 +539,7 @@ export class LocalRuntimeDaemon {
     });
     this.codingTurns = new CodingTurnTracker({
       stateDirectory: options.stateDirectory,
+      scope: codingStateScope(options.wsUrl, options.token),
       limits: options.codingTurnLimits,
       logger: this.logger,
       send: message => this.websocket.send(message),
@@ -608,7 +609,7 @@ export class LocalRuntimeDaemon {
       });
       this.sendHello();
       this.flushPendingRuntimeMessages();
-      this.codingTurns.replay();
+      this.codingTurns.connected(message.session_id);
       this.startHeartbeat();
       this.startConnectionRefresh();
       return;
@@ -634,6 +635,11 @@ export class LocalRuntimeDaemon {
 
     if (isBackendErrorMessage(message)) {
       this.handleBackendError(message);
+      return;
+    }
+
+    if (isCompletionAckMessage(message)) {
+      this.codingTurns.acknowledge(message.task_id);
       return;
     }
 
@@ -1017,6 +1023,10 @@ export class LocalRuntimeDaemon {
     if (message.error_code === "not_found" && message.task_id && this.retryLocalTaskCompletion(message.task_id)) {
       return;
     }
+    // A kept coding completion the server does not know, with no retry left.
+    if (message.error_code === "not_found" && message.task_id) {
+      this.codingTurns.dropCompletion(message.task_id);
+    }
 
     this.logger.warn("local runtime backend error", {
       errorCode: message.error_code,
@@ -1067,7 +1077,8 @@ export class LocalRuntimeDaemon {
         taskId,
         attempts: pending.retryCount + 1
       });
-      return true;
+      // Not handled here: the caller drops a kept coding completion on not_found.
+      return false;
     }
 
     pending.retryCount += 1;
