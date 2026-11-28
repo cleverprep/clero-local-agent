@@ -1,0 +1,1205 @@
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { ApprovalProvider } from "@clero-local-agent/approvals";
+import { ToolExecutionError } from "@clero-local-agent/mcp-runtime";
+import type { JsonObject } from "@clero-local-agent/protocol";
+import {
+  GIT_KILL_GRACE_MS,
+  GIT_NETWORK_TIMEOUT_MS,
+  GIT_READ_TIMEOUT_MS,
+  GIT_WORKTREE_ADD_TIMEOUT_MS,
+  runGit,
+  type GitCommandResult
+} from "./run-git.ts";
+
+/** The tools that make up worktree support; git.status reports worktrees_supported only when all are registered. */
+export const GIT_WORKTREE_TOOL_NAMES = [
+  "git.fetch",
+  "git.worktree_list",
+  "git.worktree_add",
+  "git.worktree_remove"
+] as const;
+
+/** Branches Clero may create without asking: its own namespace only. */
+export const CLERO_WORKTREE_BRANCH_PATTERN = /^clero\/[A-Za-z0-9._-]{1,120}$/;
+const REMOTE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const MANAGED_DIRECTORY_NAME = ".clero-worktrees";
+/** Bound for git worktree remove, which deletes a whole checkout. */
+const GIT_WORKTREE_REMOVE_TIMEOUT_MS = 120_000;
+/** Part of the worktree_add budget kept for cleaning up after a failed or stopped checkout. */
+const CLEANUP_RESERVE_MS = 15_000;
+const WINDOWS_RESERVED_NAMES = new Set([
+  "CON", "PRN", "AUX", "NUL",
+  ..."0123456789¹²³".split("").flatMap((digit) => [`COM${digit}`, `LPT${digit}`]),
+  "CONIN$", "CONOUT$"
+]);
+
+export type WorktreeLogger = {
+  warn(message: string, metadata?: Record<string, unknown>): void;
+};
+
+export type WorktreeOperationOptions = {
+  /** Bound for a fetch; defaults to 60 s (and never more than what is left of the worktree_add budget). */
+  fetchTimeoutMs?: number;
+  /** Bound for one whole git.worktree_add call; defaults to 180 s. */
+  addTimeoutMs?: number;
+  /** Bound for each read-only local git command; defaults to 30 s. */
+  readTimeoutMs?: number;
+  /** Time a stopped git command gets between SIGTERM and SIGKILL. */
+  killGraceMs?: number;
+  /** Where raw git output of a failure goes; it never goes to the server. */
+  logger?: WorktreeLogger;
+};
+
+export type RepositoryContext = {
+  /** Top level of the repository's MAIN worktree (the parent of its `.git` directory), symlinks resolved. */
+  root: string;
+  /** Top level of the checkout cwd belongs to: root itself, or one of its linked worktrees. */
+  checkoutTop: string;
+  /** The repository's common git directory: `<root>/.git`. */
+  commonDir: string;
+  /** `<dirname(root)>/.clero-worktrees/<basename(root)>`: where Clero's worktrees of this repository live. */
+  managedDirectory: string;
+};
+
+type WorktreeEntry = {
+  path: string;
+  head: string | null;
+  branchRef: string | null;
+  detached: boolean;
+  bare: boolean;
+  locked: boolean;
+  prunable: boolean;
+};
+
+type StartPoint = { base: string; commit: string; fullRef: string };
+
+/**
+ * Every git command of this module runs with these settings, so nothing from
+ * the checked-out content or the person's hook setup runs without approval:
+ * no fsmonitor (a relative core.fsmonitor would run a program from the new
+ * checkout), no hooks (post-checkout, reference-transaction, post-merge: an
+ * empty hooks directory outside every worktree), no submodule recursion
+ * (.gitmodules comes from the checked-out content) and no automatic gc or
+ * maintenance (which would outlive the bound).
+ */
+function protectiveConfig(): string[] {
+  return [
+    "-c", "core.fsmonitor=false",
+    "-c", `core.hooksPath=${emptyHooksDirectory()}`,
+    "-c", "submodule.recurse=false",
+    "-c", "gc.auto=0",
+    "-c", "maintenance.auto=false"
+  ];
+}
+
+let hooksDirectory: string | null = null;
+
+function emptyHooksDirectory(): string {
+  if (hooksDirectory && isEmptyRealDirectory(hooksDirectory)) return hooksDirectory;
+  try {
+    hooksDirectory = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), "clero-no-hooks-")));
+    return hooksDirectory;
+  } catch {
+    // A hooks path that is not a directory has no hooks either.
+    return os.devNull;
+  }
+}
+
+class Deadline {
+  readonly endsAt: number;
+
+  constructor(totalMs: number) {
+    this.endsAt = Date.now() + totalMs;
+  }
+
+  remaining(): number {
+    return this.endsAt - Date.now();
+  }
+}
+
+/** Runs this module's git commands: protective settings, prompts off, and every command bounded. */
+class WorktreeGit {
+  readonly options: WorktreeOperationOptions;
+  readonly deadline: Deadline | null;
+
+  constructor(options: WorktreeOperationOptions, deadline: Deadline | null = null) {
+    this.options = options;
+    this.deadline = deadline;
+  }
+
+  get readTimeoutMs(): number {
+    return this.options.readTimeoutMs ?? GIT_READ_TIMEOUT_MS;
+  }
+
+  /** A bound no later than the call's deadline (keeping `reserveMs` of it), and at least 1 ms. */
+  bound(maxMs: number, reserveMs = 0): number {
+    if (!this.deadline) return maxMs;
+    return Math.max(1, Math.min(maxMs, this.deadline.remaining() - reserveMs));
+  }
+
+  read(cwd: string, args: string[]): Promise<GitCommandResult> {
+    return this.run(cwd, args, this.bound(this.readTimeoutMs), { GIT_OPTIONAL_LOCKS: "0" });
+  }
+
+  run(cwd: string, args: string[], timeoutMs: number, env?: Record<string, string>): Promise<GitCommandResult> {
+    return runGit(cwd, [...protectiveConfig(), ...args], {
+      timeoutMs,
+      killGraceMs: this.options.killGraceMs ?? GIT_KILL_GRACE_MS,
+      env
+    });
+  }
+
+  log(message: string, result: GitCommandResult | null, metadata: Record<string, unknown> = {}): void {
+    try {
+      this.options.logger?.warn(message, {
+        ...metadata,
+        ...(result ? { exit_code: result.exit_code, timed_out: result.timed_out === true, stderr: result.stderr.slice(0, 4000) } : {})
+      });
+    } catch {
+      // Logging never changes the outcome.
+    }
+  }
+}
+
+/** A failure the server may show: a reason code and a fixed sentence, never git's raw output. */
+function failure(reason: string, message: string, details: JsonObject = {}): ToolExecutionError {
+  return new ToolExecutionError("tool_failed", message, { reason, ...details });
+}
+
+function invalid(reason: string, message: string, details: JsonObject = {}): ToolExecutionError {
+  return new ToolExecutionError("invalid_arguments", message, { reason, ...details });
+}
+
+/** Facts git.status adds for a repository: its top level, its default branch, whether it is a linked worktree, and the managed directory. */
+export async function repositoryStatusFacts(cwd: string, options: WorktreeOperationOptions = {}): Promise<JsonObject> {
+  const git = new WorktreeGit(options);
+  const [top, dirs, originHead] = await Promise.all([
+    git.read(cwd, ["rev-parse", "--show-toplevel"]),
+    git.read(cwd, ["rev-parse", "--git-dir", "--git-common-dir"]),
+    git.read(cwd, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+  ]);
+  const root = top.exit_code === 0 ? canonicalExistingPath(path.resolve(cwd, outputPath(top.stdout))) : null;
+  let worktree = false;
+  if (dirs.exit_code === 0) {
+    const [gitDir = "", commonDir = ""] = dirs.stdout.split(/\r?\n/);
+    if (gitDir && commonDir) {
+      worktree = !samePath(
+        canonicalExistingPath(path.resolve(cwd, gitDir)),
+        canonicalExistingPath(path.resolve(cwd, commonDir))
+      );
+    }
+  }
+  let managedDirectory: string | null = null;
+  if (root) {
+    try {
+      managedDirectory = (await repositoryContext(cwd, options)).managedDirectory;
+    } catch {
+      managedDirectory = null;
+    }
+  }
+  return {
+    root,
+    worktree,
+    managed_directory: managedDirectory,
+    default_branch: originHead.exit_code === 0 ? remoteBranchName(originHead.stdout.trim(), "origin") : null
+  };
+}
+
+export async function fetchRemote(
+  cwd: string,
+  remoteArgument: string | undefined,
+  options: WorktreeOperationOptions = {}
+): Promise<JsonObject> {
+  const remote = remoteArgument ?? "origin";
+  if (!REMOTE_NAME_PATTERN.test(remote)) {
+    throw new ToolExecutionError("invalid_arguments", `Invalid Git remote name: ${remote}`);
+  }
+  const git = new WorktreeGit(options);
+  const repository = await git.read(cwd, ["rev-parse", "--git-dir"]);
+  if (repository.exit_code !== 0) {
+    return fetchResult(remote, repository);
+  }
+  const url = await git.read(cwd, ["remote", "get-url", remote]);
+  if (url.exit_code !== 0) {
+    return fetchResult(remote, {
+      ...url,
+      stderr: url.stderr.trim() ? url.stderr : `No Git remote named ${remote} is configured.\n`
+    });
+  }
+  return fetchResult(remote, await git.run(cwd, ["fetch", "--no-recurse-submodules", remote], options.fetchTimeoutMs ?? GIT_NETWORK_TIMEOUT_MS));
+}
+
+export async function listWorktrees(cwd: string, options: WorktreeOperationOptions = {}): Promise<JsonObject> {
+  const git = new WorktreeGit(options);
+  const context = await repositoryContext(cwd, options);
+  const entries = await worktreeEntries(context.root, git);
+  return {
+    root: context.root,
+    managed_directory: context.managedDirectory,
+    worktrees: entries
+      .filter((entry) => !entry.bare)
+      .map((entry) => ({
+        path: entry.path,
+        branch: entry.branchRef ? shortBranchName(entry.branchRef) : null,
+        head_sha: entry.head,
+        detached: entry.detached,
+        managed: isStrictlyInside(canonicalPathOrSelf(entry.path), context.managedDirectory),
+        prunable: entry.prunable,
+        locked: entry.locked
+      }))
+  };
+}
+
+export async function addWorktree(
+  cwd: string,
+  args: JsonObject,
+  options: WorktreeOperationOptions = {}
+): Promise<JsonObject> {
+  const branch = stringArgument(args, "branch");
+  if (!CLERO_WORKTREE_BRANCH_PATTERN.test(branch)) {
+    throw new ToolExecutionError(
+      "invalid_arguments",
+      "branch must be a Clero task branch: clero/ followed by 1 to 120 letters, digits, dots, underscores or hyphens."
+    );
+  }
+  const requestedPath = absolutePathArgument(args, "path");
+  const startPoint = optionalStringArgument(args, "start_point");
+  if (startPoint !== undefined && (!startPoint || startPoint.startsWith("-") || hasControlCharacters(startPoint))) {
+    throw new ToolExecutionError("invalid_arguments", `Invalid start_point: ${startPoint}`);
+  }
+  if (args.fetch !== undefined && typeof args.fetch !== "boolean") {
+    throw new ToolExecutionError("invalid_arguments", "fetch must be a boolean");
+  }
+  const shouldFetch = args.fetch !== false;
+  const totalMs = options.addTimeoutMs ?? GIT_WORKTREE_ADD_TIMEOUT_MS;
+  const deadline = new Deadline(totalMs);
+  const reserveMs = Math.min(CLEANUP_RESERVE_MS, Math.floor(totalMs / 4));
+  const git = new WorktreeGit(options, deadline);
+  const expired = () => deadline.remaining() <= reserveMs;
+  const timedOut = () => failure("timed_out", `Creating the worktree of ${branch} took too long and was stopped.`);
+
+  const context = await repositoryContext(cwd, options, git);
+  const branchFormat = await git.read(context.root, ["check-ref-format", "--branch", branch]);
+  if (branchFormat.exit_code !== 0) {
+    throw new ToolExecutionError("invalid_arguments", `Invalid Git branch name: ${branch}`);
+  }
+  const target = managedTargetPath(requestedPath, context);
+  const subdirectory = checkoutSubdirectory(context, cwd);
+
+  // A first, read-only look: an existing worktree is returned as it is when no start point is asked for.
+  const firstLook = await planAdd(context, branch, target, git);
+  if (firstLook.kind === "existing" && startPoint === undefined) {
+    assertPlacedInside(target, context);
+    const start = await resolveStartPoint(context.root, undefined, git).catch(() => null);
+    return worktreeAddResult({
+      target, subdirectory, branch,
+      base: start?.base ?? null, baseCommit: start?.commit ?? null,
+      created: false, updated: false, fetched: false, root: context.root
+    });
+  }
+  if (expired()) throw timedOut();
+
+  let fetched = false;
+  if (shouldFetch && (await git.read(context.root, ["remote", "get-url", "origin"])).exit_code === 0) {
+    const fetch = await git.run(
+      context.root,
+      ["fetch", "--no-recurse-submodules", "origin"],
+      git.bound(options.fetchTimeoutMs ?? GIT_NETWORK_TIMEOUT_MS, reserveMs)
+    );
+    fetched = fetch.exit_code === 0;
+    if (!fetched) git.log("git.worktree_add: fetching origin failed; continuing without it", fetch);
+  }
+  if (expired()) throw timedOut();
+
+  // The fetch may have taken a minute: everything is checked again, now authoritatively.
+  if (managedTargetPath(requestedPath, context) !== target) {
+    throw invalid("outside_managed_directory", `The worktree path changed while fetching: ${requestedPath}`);
+  }
+  const plan = await planAdd(context, branch, target, git);
+
+  if (plan.kind === "existing") {
+    assertPlacedInside(target, context);
+    // startPoint is set here (otherwise the first look returned).
+    const start = await resolveStartPoint(context.root, startPoint, git);
+    let updated = false;
+    if (plan.entry.head !== start.commit) {
+      if ((await worktreeChanges(target, git)).uncommitted) {
+        throw failure("uncommitted", `The worktree of ${branch} has uncommitted changes, so it was not moved to ${startPoint}.`);
+      }
+      if (!plan.entry.head || !(await isAncestor(context.root, plan.entry.head, start.commit, git))) {
+        throw failure("diverged", `The worktree of ${branch} has commits that ${startPoint} does not contain.`);
+      }
+      if (expired()) throw timedOut();
+      const forward = await git.run(target, ["merge", "--ff-only", "--no-stat", "--quiet", start.commit], git.bound(deadline.remaining() - reserveMs));
+      if (forward.exit_code !== 0) {
+        git.log("git.worktree_add: fast-forwarding the worktree failed", forward, { target });
+        throw failure(forward.timed_out ? "timed_out" : "update_failed", `The worktree of ${branch} could not be moved to ${startPoint}.`);
+      }
+      updated = true;
+    }
+    return worktreeAddResult({
+      target, subdirectory, branch, base: start.base, baseCommit: start.commit,
+      created: false, updated, fetched, root: context.root
+    });
+  }
+
+  const branchRef = `refs/heads/${branch}`;
+  const localBranch = await git.read(context.root, ["rev-parse", "--verify", "--quiet", `${branchRef}^{commit}`]);
+  const branchExisted = localBranch.exit_code === 0 && localBranch.stdout.trim().length > 0;
+  let base: string;
+  let baseCommit: string;
+  let addArgs: string[];
+  let movedFrom: string | null = null;
+  let tracking = false;
+  if (branchExisted) {
+    const branchCommit = localBranch.stdout.trim();
+    if (startPoint !== undefined) {
+      const start = await resolveStartPoint(context.root, startPoint, git);
+      if (start.commit !== branchCommit) {
+        if (!(await isAncestor(context.root, branchCommit, start.commit, git))) {
+          throw failure("diverged", `The local branch ${branch} has commits that ${startPoint} does not contain.`);
+        }
+        movedFrom = branchCommit;
+      }
+      base = start.base;
+      baseCommit = start.commit;
+    } else {
+      base = branch;
+      baseCommit = branchCommit;
+    }
+    addArgs = ["worktree", "add", "--", target, branch];
+  } else {
+    const start = await resolveStartPoint(context.root, startPoint, git);
+    base = start.base;
+    baseCommit = start.commit;
+    tracking = start.fullRef === `refs/remotes/origin/${branch}`;
+    addArgs = tracking
+      ? ["worktree", "add", "--track", "-b", branch, "--", target, start.fullRef]
+      : ["worktree", "add", "--no-track", "-b", branch, "--", target, start.commit];
+  }
+  if (expired()) throw timedOut();
+
+  // Immediately before git creates anything: the managed directory is made
+  // here (real directories, no symlink followed) and the target checked again.
+  prepareManagedDirectory(context);
+  if (managedTargetPath(requestedPath, context) !== target) {
+    throw invalid("outside_managed_directory", `The worktree path is not inside the managed directory: ${requestedPath}`);
+  }
+  const targetExisted = pathExists(target);
+  if (targetExisted && !isEmptyRealDirectory(target)) {
+    throw failure("path_occupied", `The worktree path is already occupied: ${target}`, { path: target });
+  }
+  if (plan.staleEntry) {
+    // The target's own entry, whose folder is gone: only that entry is dropped, never anyone else's.
+    const dropped = await git.run(context.root, ["worktree", "remove", "--", target], git.bound(git.readTimeoutMs));
+    if (dropped.exit_code !== 0) {
+      git.log("git.worktree_add: dropping the stale worktree entry failed", dropped, { target });
+      throw failure("broken_worktree", `A stale worktree entry for ${target} could not be cleared.`, { path: target });
+    }
+  }
+  if (movedFrom) {
+    const moved = await git.run(
+      context.root,
+      ["update-ref", "-m", "clero: fast-forward to the start point", branchRef, baseCommit, movedFrom],
+      git.bound(git.readTimeoutMs)
+    );
+    if (moved.exit_code !== 0) {
+      git.log("git.worktree_add: fast-forwarding the branch failed", moved);
+      throw failure("update_failed", `The local branch ${branch} could not be moved to ${startPoint}.`);
+    }
+  }
+
+  const adminBefore = adminDirectoryNames(context.commonDir);
+  const refLock = path.join(context.commonDir, ...branchRef.split("/")) + ".lock";
+  const refLockExisted = pathExists(refLock);
+  const added = await git.run(context.root, addArgs, git.bound(deadline.remaining() - reserveMs));
+  if (added.exit_code !== 0) {
+    git.log("git.worktree_add: git worktree add failed", added, { target });
+    await cleanUpFailedAdd({
+      context, git, target, targetExisted, branchRef, branch, branchExisted, tracking,
+      startCommit: baseCommit, movedFrom, adminBefore, refLock, refLockExisted, killed: added.timed_out === true
+    });
+    throw added.timed_out
+      ? timedOut()
+      : failure("add_failed", `Git could not create the worktree of ${branch}.`);
+  }
+
+  // Where did it land? A directory swapped for a symlink between the check and git's mkdir would show here.
+  if (!placedInside(target, context)) {
+    git.log("git.worktree_add: the new worktree is not where it was meant to be; removing it", null, { target });
+    await cleanUpFailedAdd({
+      context, git, target, targetExisted, branchRef, branch, branchExisted, tracking,
+      startCommit: baseCommit, movedFrom, adminBefore, refLock, refLockExisted, killed: false
+    });
+    throw failure("outside_managed_directory", `The new worktree was not inside the managed directory and was removed.`);
+  }
+  return worktreeAddResult({
+    target, subdirectory, branch, base, baseCommit,
+    created: true, updated: movedFrom !== null, fetched, root: context.root
+  });
+}
+
+export async function removeWorktree(
+  cwd: string,
+  args: JsonObject,
+  approvalProvider: ApprovalProvider,
+  options: WorktreeOperationOptions = {}
+): Promise<JsonObject> {
+  const requestedPath = absolutePathArgument(args, "path");
+  if (args.force !== undefined && typeof args.force !== "boolean") {
+    throw new ToolExecutionError("invalid_arguments", "force must be a boolean");
+  }
+  const force = args.force === true;
+  const approvalToken = optionalStringArgument(args, "approval_token");
+  const git = new WorktreeGit(options);
+  const context = await repositoryContext(cwd, options, git);
+  const target = managedTargetPath(requestedPath, context);
+
+  const entries = await worktreeEntries(context.root, git);
+  const entry = entries.find((candidate) => samePath(canonicalPathOrSelf(candidate.path), target));
+  if (!pathExists(target)) {
+    if (entry && !entry.locked) {
+      // Only the target's own stale entry is dropped; other worktrees whose
+      // folders are absent right now (an unplugged drive) are left alone.
+      const dropped = await git.run(context.root, ["worktree", "remove", "--", target], git.readTimeoutMs);
+      if (dropped.exit_code !== 0) git.log("git.worktree_remove: dropping the stale worktree entry failed", dropped, { target });
+    }
+    return { removed: false, reason: "missing", uncommitted: false, unpushed: false };
+  }
+  if (!entry) {
+    throw invalid("not_a_worktree", `Not a worktree of this repository: ${target}`);
+  }
+  if (entry.prunable) {
+    throw failure("broken_worktree", `Git no longer recognises the folder ${target} as a worktree.`, { path: target });
+  }
+
+  const { uncommitted } = await worktreeChanges(target, git);
+  // Unpushed: HEAD has commits that no remote-tracking branch contains (also true without any remote).
+  const notOnRemotes = await git.read(target, ["rev-list", "--count", "HEAD", "--not", "--remotes"]);
+  const unpushed = notOnRemotes.exit_code !== 0 || Number(notOnRemotes.stdout.trim()) > 0;
+
+  if (!force && entry.locked) {
+    return { removed: false, reason: "locked", uncommitted, unpushed };
+  }
+  if (!force && (uncommitted || unpushed)) {
+    return { removed: false, reason: uncommitted ? "uncommitted" : "unpushed", uncommitted, unpushed };
+  }
+  if (force) {
+    const metadata: JsonObject = { cwd, path: target, force: true, uncommitted, unpushed };
+    if (approvalToken) metadata.approval_token = approvalToken;
+    const approval = await approvalProvider.requestApproval({
+      tool: "git.worktree_remove",
+      summary: [
+        `Remove the worktree ${target}`,
+        uncommitted ? " and discard its uncommitted changes" : "",
+        unpushed ? " (its branch keeps the unpushed commits)" : ""
+      ].join(""),
+      metadata
+    });
+    if (!approval.approved) {
+      throw new ToolExecutionError("approval_denied", `Approval denied: ${approval.reason ?? "No reason provided"}`);
+    }
+  }
+
+  const forceArgs = force ? (entry.locked ? ["--force", "--force"] : ["--force"]) : [];
+  const removed = await git.run(context.root, ["worktree", "remove", ...forceArgs, "--", target], GIT_WORKTREE_REMOVE_TIMEOUT_MS);
+  if (removed.exit_code !== 0) {
+    git.log("git.worktree_remove: git worktree remove failed", removed, { target });
+    throw failure(removed.timed_out ? "timed_out" : "remove_failed", `Git could not remove the worktree ${target}.`);
+  }
+  return { removed: true, uncommitted, unpushed };
+}
+
+/**
+ * The repository cwd belongs to. The managed directory is derived from the
+ * MAIN worktree (the parent of the common `.git` directory), so a crafted
+ * `.git` file or `core.worktree` cannot steer it: the common git directory must
+ * be a real directory named `.git` directly inside that root, `core.worktree`
+ * must be unset, the repository must not be bare, and cwd must be inside the
+ * main checkout or one of its linked worktrees.
+ */
+export async function repositoryContext(
+  cwd: string,
+  options: WorktreeOperationOptions = {},
+  gitRunner?: WorktreeGit
+): Promise<RepositoryContext> {
+  const git = gitRunner ?? new WorktreeGit(options);
+  const bare = await git.read(cwd, ["rev-parse", "--is-bare-repository"]);
+  if (bare.exit_code !== 0) {
+    throw invalid("not_a_repository", `Not a git repository: ${cwd}`);
+  }
+  if (bare.stdout.trim() === "true") {
+    throw invalid("bare_repository", `Worktrees are not created from a bare repository: ${cwd}`);
+  }
+  const inside = await git.read(cwd, ["rev-parse", "--is-inside-work-tree"]);
+  if (inside.exit_code !== 0 || inside.stdout.trim() !== "true") {
+    throw invalid("not_a_repository", `cwd is not inside a git working tree: ${cwd}`);
+  }
+  const worktreeSetting = await git.read(cwd, ["config", "--get", "core.worktree"]);
+  if (worktreeSetting.exit_code === 0) {
+    throw invalid("unsupported_repository_layout", `Worktrees are not created for a repository with core.worktree set: ${cwd}`);
+  }
+  let dirs = await git.read(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]);
+  if (dirs.exit_code !== 0) {
+    // git older than 2.31 has no --path-format; --show-toplevel is absolute and --git-common-dir relative to cwd.
+    dirs = await git.read(cwd, ["rev-parse", "--show-toplevel", "--git-common-dir"]);
+  }
+  const [topOutput = "", commonOutput = ""] = dirs.exit_code === 0 ? dirs.stdout.split(/\r?\n/) : [];
+  if (!topOutput || !commonOutput) {
+    throw invalid("not_a_repository", `Could not find the top level of the repository: ${cwd}`);
+  }
+  const checkoutTop = canonicalExistingPath(path.resolve(cwd, topOutput));
+  const rawCommon = path.resolve(cwd, commonOutput);
+  let root: string;
+  try {
+    root = realpathSync.native(path.dirname(rawCommon));
+  } catch {
+    throw invalid("unsupported_repository_layout", `The repository's git directory cannot be resolved: ${cwd}`);
+  }
+  const commonDir = path.join(root, path.basename(rawCommon));
+  if (path.basename(rawCommon) !== ".git" || !isRealDirectory(commonDir)) {
+    throw invalid(
+      "unsupported_repository_layout",
+      `Worktrees are only created for a repository whose git directory is a .git folder inside its main checkout: ${cwd}`
+    );
+  }
+  const parent = path.dirname(root);
+  if (parent === root) {
+    throw invalid("unsupported_repository_layout", `A repository at a filesystem root has no managed worktree directory: ${root}`);
+  }
+  const entries = await worktreeEntries(root, git);
+  const main = entries[0];
+  if (!main || main.bare || !samePath(canonicalPathOrSelf(main.path), root)) {
+    throw invalid("unsupported_repository_layout", `The repository's main checkout is not where its .git folder is: ${cwd}`);
+  }
+  const known = entries.some((entry) => !entry.bare && !entry.prunable && samePath(canonicalPathOrSelf(entry.path), checkoutTop));
+  if (!known) {
+    throw invalid("not_a_checkout", `The folder is not a checkout of the repository it points at: ${cwd}`);
+  }
+  return {
+    root,
+    checkoutTop,
+    commonDir,
+    managedDirectory: path.join(parent, MANAGED_DIRECTORY_NAME, path.basename(root))
+  };
+}
+
+/**
+ * The canonical form of a requested worktree path, accepted only as a direct
+ * child of the managed directory. Symlinks are resolved through the nearest
+ * existing ancestor (a dangling link is refused), so neither `..`, an absolute
+ * path elsewhere, nor a symlink inside the managed directory or in its place
+ * can point the worktree outside it. The canonical path is what git is given.
+ */
+export function managedTargetPath(requestedPath: string, context: Pick<RepositoryContext, "managedDirectory">): string {
+  const lexical = path.resolve(requestedPath);
+  const formProblem = targetPathProblem(lexical, process.platform === "win32" ? path.win32 : path.posix);
+  if (formProblem) {
+    throw invalid("invalid_path", `The worktree path is not allowed (${formProblem}): ${requestedPath}`);
+  }
+  if (isSymbolicLink(lexical)) {
+    throw invalid("invalid_path", `The worktree path is a symbolic link: ${requestedPath}`);
+  }
+  let canonical: string;
+  try {
+    canonical = canonicalPath(lexical);
+  } catch {
+    throw invalid("invalid_path", `The worktree path cannot be resolved: ${requestedPath}`);
+  }
+  if (!isDirectChild(canonical, context.managedDirectory)) {
+    throw invalid(
+      "outside_managed_directory",
+      `The worktree path must be a folder directly inside ${context.managedDirectory}: ${requestedPath}`,
+      { managed_directory: context.managedDirectory }
+    );
+  }
+  return canonical;
+}
+
+/**
+ * Why a worktree folder name is refused, or null. Applied on every platform:
+ * the names Windows cannot hold (a trailing dot or space, which Windows
+ * strips; a colon, which names an alternate data stream; a reserved device
+ * name with or without an extension; characters Windows forbids).
+ */
+export function worktreeNameProblem(name: string): string | null {
+  if (!name || name === "." || name === "..") return "an empty or relative name";
+  if (hasControlCharacters(name) || /[<>:"|?*\\/]/.test(name)) return "a character that is not allowed in a folder name";
+  if (/[. ]$/.test(name)) return "a name that ends in a dot or a space";
+  const stem = (name.split(".")[0] ?? "").replace(/ +$/, "").toUpperCase();
+  if (WINDOWS_RESERVED_NAMES.has(stem)) return "a reserved device name";
+  return null;
+}
+
+/**
+ * Why an absolute target path is refused, or null. With path.win32 it also
+ * checks every component: a colon after the drive letter, a device namespace
+ * (`\\?\`, `\\.\`), and components Windows would rewrite or treat as devices.
+ */
+export function targetPathProblem(absolutePath: string, pathModule: typeof path.posix | typeof path.win32 = path): string | null {
+  const nameProblem = worktreeNameProblem(pathModule.basename(absolutePath));
+  if (nameProblem) return nameProblem;
+  if (pathModule !== path.win32) return null;
+  if (/^[\\/]{2}[?.][\\/]/.test(absolutePath)) return "a device namespace path";
+  const { root } = path.win32.parse(absolutePath);
+  const rest = absolutePath.slice(root.length);
+  if (rest.includes(":")) return "a colon after the drive letter";
+  for (const component of rest.split(/[\\/]+/).filter(Boolean)) {
+    if (/[. ]$/.test(component) && component !== "." && component !== "..") return "a component that ends in a dot or a space";
+    const stem = (component.split(".")[0] ?? "").replace(/ +$/, "").toUpperCase();
+    if (WINDOWS_RESERVED_NAMES.has(stem)) return "a reserved device name";
+  }
+  return null;
+}
+
+/** candidate is exactly one component below parent; case-insensitive with path.win32. */
+export function isDirectChild(candidate: string, parent: string, pathModule: typeof path.posix | typeof path.win32 = path): boolean {
+  const relative = pathModule.relative(parent, candidate);
+  return relative.length > 0 &&
+    !pathModule.isAbsolute(relative) &&
+    relative !== ".." &&
+    !relative.startsWith(`..${pathModule.sep}`) &&
+    !relative.includes(pathModule.sep) &&
+    (pathModule.sep !== "\\" || !relative.includes("/"));
+}
+
+type AddPlan =
+  | { kind: "existing"; entry: WorktreeEntry }
+  | { kind: "new"; staleEntry: WorktreeEntry | null };
+
+async function planAdd(context: RepositoryContext, branch: string, target: string, git: WorktreeGit): Promise<AddPlan> {
+  const branchRef = `refs/heads/${branch}`;
+  const conflict = await branchCaseConflict(context.root, branchRef, git);
+  if (conflict) {
+    throw failure(
+      "branch_case_conflict",
+      `A local branch differs from ${branch} only in letter case (${shortBranchName(conflict)}); on this computer they would be the same branch.`
+    );
+  }
+  const entries = await worktreeEntries(context.root, git);
+  const lowerRef = branchRef.toLowerCase();
+  const atTarget = entries.find((entry) => samePath(canonicalPathOrSelf(entry.path), target)) ?? null;
+  const withBranch = entries.find((entry) => entry.branchRef?.toLowerCase() === lowerRef) ?? null;
+  let staleEntry: WorktreeEntry | null = null;
+  if (atTarget) {
+    if (atTarget.locked) {
+      throw failure(
+        "worktree_locked",
+        `The worktree at ${target} is locked (an unfinished or interrupted checkout, or locked by hand); it was left as it is.`,
+        { path: target }
+      );
+    }
+    if (atTarget.prunable) {
+      if (pathExists(target)) {
+        throw failure("broken_worktree", `Git no longer recognises the folder ${target} as a worktree.`, { path: target });
+      }
+      staleEntry = atTarget;
+    }
+  }
+  if (withBranch && withBranch !== atTarget) {
+    const elsewhere = canonicalPathOrSelf(withBranch.path);
+    throw failure(
+      "branch_checked_out",
+      isStrictlyInside(elsewhere, context.managedDirectory)
+        ? `Branch ${branch} is already checked out in another worktree: ${elsewhere}`
+        : `Branch ${branch} is already checked out in another worktree outside Clero's managed directory.`,
+      isStrictlyInside(elsewhere, context.managedDirectory) ? { worktree_path: elsewhere } : {}
+    );
+  }
+  if (withBranch && !staleEntry) {
+    return { kind: "existing", entry: withBranch };
+  }
+  if (atTarget && !staleEntry) {
+    throw failure(
+      "path_occupied",
+      `The worktree path is already used by a worktree of ${atTarget.branchRef ? shortBranchName(atTarget.branchRef) : "a detached HEAD"}: ${target}`,
+      { path: target }
+    );
+  }
+  if (pathExists(target) && !isEmptyRealDirectory(target)) {
+    throw failure("path_occupied", `The worktree path is already occupied: ${target}`, { path: target });
+  }
+  return { kind: "new", staleEntry };
+}
+
+/**
+ * A local branch whose name equals the requested one except for letter case,
+ * or that lies in a differently cased `clero/` namespace. On a case-insensitive
+ * filesystem both are the same loose ref file, so the task would move the
+ * person's branch.
+ */
+async function branchCaseConflict(root: string, branchRef: string, git: WorktreeGit): Promise<string | null> {
+  const listed = await git.read(root, ["for-each-ref", "--format=%(refname)", "refs/heads/"]);
+  if (listed.exit_code !== 0) {
+    git.log("git.worktree_add: listing branches failed", listed);
+    throw failure("list_failed", "Could not list the repository's branches.");
+  }
+  const lower = branchRef.toLowerCase();
+  const namespace = branchRef.slice(0, branchRef.lastIndexOf("/") + 1);
+  for (const ref of listed.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)) {
+    if (ref === branchRef) continue;
+    const refLower = ref.toLowerCase();
+    if (refLower === lower) return ref;
+    if (refLower.startsWith(namespace.toLowerCase()) && !ref.startsWith(namespace)) return ref;
+    if (refLower === namespace.slice(0, -1).toLowerCase()) return ref;
+  }
+  return null;
+}
+
+/**
+ * Whether a worktree has work that removing it would lose. It does not depend
+ * on the person's settings that hide changes: untracked files are always
+ * listed (status.showUntrackedFiles), submodules always compared
+ * (diff.ignoreSubmodules, submodule.*.ignore), stat information always used
+ * (core.ignoreStat), and files marked assume-unchanged or skip-worktree that
+ * exist on disk count as changes. Git-ignored files do not count.
+ */
+async function worktreeChanges(target: string, git: WorktreeGit): Promise<{ uncommitted: boolean }> {
+  const status = await git.read(target, [
+    "-c", "core.ignoreStat=false",
+    "-c", "status.showUntrackedFiles=all",
+    "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"
+  ]);
+  if (status.exit_code !== 0) {
+    git.log("git worktree tools: reading the worktree status failed", status, { target });
+    throw failure(status.timed_out ? "timed_out" : "status_failed", `Could not read the status of the worktree ${target}.`);
+  }
+  if (status.stdout.trim().length > 0) return { uncommitted: true };
+  const flagged = await git.read(target, ["ls-files", "-v", "-z"]);
+  if (flagged.exit_code !== 0) {
+    git.log("git worktree tools: listing the worktree's files failed", flagged, { target });
+    throw failure(flagged.timed_out ? "timed_out" : "status_failed", `Could not read the status of the worktree ${target}.`);
+  }
+  for (const record of flagged.stdout.split("\0")) {
+    if (record.length < 3) continue;
+    const tag = record[0] ?? "";
+    const file = record.slice(2);
+    // Lower-case tags are assume-unchanged entries: git does not look at them.
+    if (tag !== tag.toUpperCase()) return { uncommitted: true };
+    if (tag === "S" && pathExists(path.join(target, file))) return { uncommitted: true };
+  }
+  return { uncommitted: false };
+}
+
+async function isAncestor(root: string, ancestor: string, descendant: string, git: WorktreeGit): Promise<boolean> {
+  const result = await git.read(root, ["merge-base", "--is-ancestor", ancestor, descendant]);
+  if (result.exit_code === 0) return true;
+  if (result.exit_code === 1) return false;
+  git.log("git.worktree_add: comparing commits failed", result);
+  throw failure(result.timed_out ? "timed_out" : "list_failed", "Could not compare the branch with the start point.");
+}
+
+async function cleanUpFailedAdd(input: {
+  context: RepositoryContext;
+  git: WorktreeGit;
+  target: string;
+  targetExisted: boolean;
+  branchRef: string;
+  branch: string;
+  branchExisted: boolean;
+  tracking: boolean;
+  startCommit: string;
+  movedFrom: string | null;
+  adminBefore: Set<string>;
+  refLock: string;
+  refLockExisted: boolean;
+  killed: boolean;
+}): Promise<void> {
+  const { context, git, target } = input;
+  const bound = () => git.bound(git.readTimeoutMs);
+  try {
+    // Admin directories this call created for the target: a lock file in one of them is this call's.
+    const created = [...adminDirectoryNames(context.commonDir)]
+      .filter((name) => !input.adminBefore.has(name))
+      .map((name) => {
+        const adminDir = path.join(context.commonDir, "worktrees", name);
+        return { adminDir, recorded: adminDirectoryWorktree(adminDir) };
+      })
+      .filter((item): item is { adminDir: string; recorded: string } =>
+        item.recorded !== null && (samePath(item.recorded, target) || samePath(canonicalPathOrSelf(item.recorded), target)));
+    for (const { adminDir, recorded } of created) {
+      removeFileIfPresent(path.join(adminDir, "index.lock"));
+      // Double force: the entry is still locked "initializing" when git was stopped mid-checkout.
+      const removed = await git.run(context.root, ["worktree", "remove", "--force", "--force", "--", recorded], bound());
+      if (removed.exit_code !== 0 && isRealDirectory(adminDir)) {
+        git.log("git.worktree_add: removing the failed worktree failed; removing its entry directly", removed, { target });
+        rmSync(adminDir, { recursive: true, force: true });
+      }
+    }
+    // The checkout folder, when this call made it (or it was the empty folder it was given) and it is still a real folder there.
+    if (pathExists(target) && isRealDirectory(target) && canonicalExistingPath(target) === target) {
+      if (!input.targetExisted) {
+        rmSync(target, { recursive: true, force: true });
+      } else {
+        for (const name of readdirSync(target)) rmSync(path.join(target, name), { recursive: true, force: true });
+      }
+    }
+    if (input.killed && !input.refLockExisted) {
+      removeFileIfPresent(input.refLock);
+    }
+    const current = await git.read(context.root, ["rev-parse", "--verify", "--quiet", `${input.branchRef}^{commit}`]);
+    const currentCommit = current.exit_code === 0 ? current.stdout.trim() : null;
+    if (!input.branchExisted && currentCommit === input.startCommit) {
+      // Delete the branch only if it still points where this call created it.
+      await git.run(context.root, ["update-ref", "-d", input.branchRef, input.startCommit], bound());
+      if (input.tracking) {
+        await git.run(context.root, ["config", "--remove-section", `branch.${input.branch}`], bound());
+      }
+    } else if (input.movedFrom && currentCommit === input.startCommit) {
+      await git.run(context.root, ["update-ref", input.branchRef, input.movedFrom, input.startCommit], bound());
+    }
+  } catch (error) {
+    git.log("git.worktree_add: cleaning up after a failed worktree add failed", null, {
+      target,
+      error: error instanceof Error ? error.message : String(error)
+    });
+  }
+}
+
+function adminDirectoryNames(commonDir: string): Set<string> {
+  try {
+    return new Set(readdirSync(path.join(commonDir, "worktrees")));
+  } catch {
+    return new Set();
+  }
+}
+
+/** The worktree folder an admin directory (`.git/worktrees/<id>`) records, as recorded, or null. */
+function adminDirectoryWorktree(adminDir: string): string | null {
+  try {
+    if (!isRealDirectory(adminDir)) return null;
+    const gitFile = readFileSync(path.join(adminDir, "gitdir"), "utf8").trim();
+    return gitFile ? path.dirname(path.resolve(adminDir, gitFile)) : null;
+  } catch {
+    return null;
+  }
+}
+
+function prepareManagedDirectory(context: RepositoryContext): void {
+  const container = path.dirname(context.managedDirectory);
+  for (const directory of [container, context.managedDirectory]) {
+    if (pathExists(directory)) {
+      if (!isRealDirectory(directory)) {
+        throw invalid("outside_managed_directory", `The managed worktree directory is not a plain folder: ${directory}`);
+      }
+      continue;
+    }
+    try {
+      mkdirSync(directory);
+    } catch {
+      throw failure("add_failed", `Could not create the managed worktree directory ${directory}.`);
+    }
+  }
+  if (canonicalExistingPath(context.managedDirectory) !== context.managedDirectory) {
+    throw invalid("outside_managed_directory", `The managed worktree directory resolves elsewhere: ${context.managedDirectory}`);
+  }
+}
+
+function placedInside(target: string, context: RepositoryContext): boolean {
+  return isRealDirectory(target) &&
+    canonicalExistingPath(target) === target &&
+    isDirectChild(target, context.managedDirectory) &&
+    canonicalExistingPath(context.managedDirectory) === context.managedDirectory;
+}
+
+function assertPlacedInside(target: string, context: RepositoryContext): void {
+  if (!placedInside(target, context)) {
+    throw failure("outside_managed_directory", `The worktree at ${target} is not inside the managed directory.`);
+  }
+}
+
+/** cwd relative to the top of its own checkout (the main one or a linked worktree). */
+function checkoutSubdirectory(context: RepositoryContext, cwd: string): string {
+  const relative = path.relative(context.checkoutTop, canonicalExistingPath(cwd));
+  return !relative || relative.startsWith("..") || path.isAbsolute(relative) ? "" : relative;
+}
+
+async function resolveStartPoint(root: string, startPoint: string | undefined, git: WorktreeGit): Promise<StartPoint> {
+  if (startPoint !== undefined) {
+    const commit = await revParseCommit(root, startPoint, git);
+    if (!commit) {
+      throw new ToolExecutionError("invalid_arguments", `start_point does not resolve to a commit: ${startPoint}`);
+    }
+    const fullName = await git.read(root, ["rev-parse", "--symbolic-full-name", startPoint]);
+    return {
+      base: startPoint,
+      commit,
+      fullRef: fullName.exit_code === 0 ? fullName.stdout.trim() : ""
+    };
+  }
+
+  const originHead = await git.read(root, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
+  const candidates = [
+    originHead.exit_code === 0 ? originHead.stdout.trim() : "",
+    "refs/remotes/origin/main",
+    "refs/remotes/origin/master"
+  ].filter((ref) => ref.startsWith("refs/remotes/origin/"));
+  for (const ref of candidates) {
+    const commit = await revParseCommit(root, ref, git);
+    if (commit) {
+      return { base: ref.slice("refs/remotes/".length), commit, fullRef: ref };
+    }
+  }
+
+  const commit = await revParseCommit(root, "HEAD", git);
+  if (!commit) {
+    throw failure("no_commits", "The repository has no commits to start a worktree from.");
+  }
+  const current = await git.read(root, ["symbolic-ref", "--quiet", "HEAD"]);
+  const currentRef = current.exit_code === 0 ? current.stdout.trim() : "";
+  return {
+    base: currentRef.startsWith("refs/heads/") ? shortBranchName(currentRef) : "HEAD",
+    commit,
+    fullRef: currentRef
+  };
+}
+
+async function revParseCommit(root: string, revision: string, git: WorktreeGit): Promise<string | null> {
+  const result = await git.read(root, ["rev-parse", "--verify", "--quiet", `${revision}^{commit}`]);
+  return result.exit_code === 0 && result.stdout.trim() ? result.stdout.trim() : null;
+}
+
+async function worktreeEntries(root: string, git: WorktreeGit): Promise<WorktreeEntry[]> {
+  const listed = await git.read(root, ["worktree", "list", "--porcelain"]);
+  if (listed.exit_code !== 0) {
+    git.log("git worktree tools: listing worktrees failed", listed);
+    throw failure(listed.timed_out ? "timed_out" : "list_failed", "Could not list Git worktrees.");
+  }
+  return parseWorktreeList(listed.stdout);
+}
+
+/** Parses `git worktree list --porcelain`, including the `locked` and `prunable` lines. */
+export function parseWorktreeList(stdout: string): WorktreeEntry[] {
+  const entries: WorktreeEntry[] = [];
+  let current: WorktreeEntry | null = null;
+  for (const line of stdout.split(/\r?\n/)) {
+    if (line.startsWith("worktree ")) {
+      current = {
+        path: path.resolve(line.slice("worktree ".length)),
+        head: null,
+        branchRef: null,
+        detached: false,
+        bare: false,
+        locked: false,
+        prunable: false
+      };
+      entries.push(current);
+      continue;
+    }
+    if (!current) continue;
+    if (line.startsWith("HEAD ")) {
+      const sha = line.slice("HEAD ".length).trim();
+      current.head = /^0+$/.test(sha) ? null : sha;
+    } else if (line.startsWith("branch ")) {
+      current.branchRef = line.slice("branch ".length).trim();
+    } else if (line === "detached") {
+      current.detached = true;
+    } else if (line === "bare") {
+      current.bare = true;
+    } else if (line === "locked" || line.startsWith("locked ")) {
+      current.locked = true;
+    } else if (line === "prunable" || line.startsWith("prunable ")) {
+      current.prunable = true;
+    }
+  }
+  return entries;
+}
+
+function worktreeAddResult(input: {
+  target: string;
+  subdirectory: string;
+  branch: string;
+  base: string | null;
+  baseCommit: string | null;
+  created: boolean;
+  updated: boolean;
+  fetched: boolean;
+  root: string;
+}): JsonObject {
+  return {
+    path: input.target,
+    cwd: mappedCwd(input.target, input.subdirectory),
+    branch: input.branch,
+    base: input.base,
+    base_commit: input.baseCommit,
+    created: input.created,
+    updated: input.updated,
+    fetched: input.fetched,
+    root: input.root
+  };
+}
+
+/**
+ * The same subdirectory inside the worktree, used only when every component is
+ * a real directory (no symlink, which the checked-out content controls) and it
+ * resolves strictly inside the worktree; otherwise the worktree's top.
+ */
+function mappedCwd(target: string, subdirectory: string): string {
+  if (!subdirectory) return target;
+  let realTop: string;
+  try {
+    realTop = realpathSync.native(target);
+  } catch {
+    return target;
+  }
+  let current = target;
+  for (const part of subdirectory.split(path.sep)) {
+    if (!part || part === "." || part === "..") return target;
+    current = path.join(current, part);
+    if (!isRealDirectory(current)) return target;
+  }
+  try {
+    return isStrictlyInside(realpathSync.native(current), realTop) ? current : target;
+  } catch {
+    return target;
+  }
+}
+
+function fetchResult(remote: string, result: GitCommandResult): JsonObject {
+  return {
+    fetched: result.exit_code === 0,
+    remote,
+    exit_code: result.exit_code,
+    stderr: withoutUrlCredentials(result.stderr),
+    timed_out: result.timed_out === true
+  };
+}
+
+function withoutUrlCredentials(text: string): string {
+  return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@'"]+@/gi, "$1");
+}
+
+function canonicalPath(absolutePath: string): string {
+  const missing: string[] = [];
+  let existing = absolutePath;
+  while (!pathExists(existing)) {
+    const parent = path.dirname(existing);
+    if (parent === existing) {
+      throw new Error(`No existing ancestor: ${absolutePath}`);
+    }
+    missing.unshift(path.basename(existing));
+    existing = parent;
+  }
+  // Throws for a dangling symlink, which is then refused.
+  return path.join(realpathSync.native(existing), ...missing);
+}
+
+function canonicalExistingPath(candidate: string): string {
+  try {
+    return realpathSync.native(candidate);
+  } catch {
+    return path.resolve(candidate);
+  }
+}
+
+function canonicalPathOrSelf(candidate: string): string {
+  try {
+    return canonicalPath(path.resolve(candidate));
+  } catch {
+    return path.resolve(candidate);
+  }
+}
+
+/** path.relative compares case-insensitively on Windows, case-sensitively elsewhere (paths here are canonical). */
+function isStrictlyInside(candidate: string, parent: string): boolean {
+  const relative = path.relative(parent, candidate);
+  return relative.length > 0 &&
+    !path.isAbsolute(relative) &&
+    relative.split(path.sep)[0] !== "..";
+}
+
+function samePath(left: string, right: string): boolean {
+  return path.relative(left, right) === "";
+}
+
+function pathExists(candidate: string): boolean {
+  try {
+    lstatSync(candidate);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isSymbolicLink(candidate: string): boolean {
+  try {
+    return lstatSync(candidate).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/** A directory that is not a symbolic link (lstat). */
+function isRealDirectory(candidate: string): boolean {
+  try {
+    return lstatSync(candidate).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isEmptyRealDirectory(candidate: string): boolean {
+  try {
+    return lstatSync(candidate).isDirectory() && readdirSync(candidate).length === 0;
+  } catch {
+    return false;
+  }
+}
+
+function removeFileIfPresent(candidate: string): void {
+  try {
+    if (lstatSync(candidate).isFile()) unlinkSync(candidate);
+  } catch {
+    // Not there.
+  }
+}
+
+function outputPath(stdout: string): string {
+  return stdout.replace(/\r?\n$/, "");
+}
+
+function shortBranchName(ref: string): string {
+  return ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
+}
+
+function remoteBranchName(ref: string, remote: string): string | null {
+  const prefix = `refs/remotes/${remote}/`;
+  return ref.startsWith(prefix) && ref.length > prefix.length ? ref.slice(prefix.length) : null;
+}
+
+function hasControlCharacters(value: string): boolean {
+  return [...value].some((character) => {
+    const codePoint = character.codePointAt(0) ?? 0;
+    return codePoint < 0x20 || codePoint === 0x7F;
+  });
+}
+
+function stringArgument(args: JsonObject, key: string): string {
+  const value = args[key];
+  if (typeof value !== "string" || value.length === 0) {
+    throw new ToolExecutionError("invalid_arguments", `${key} is required`);
+  }
+  return value;
+}
+
+function optionalStringArgument(args: JsonObject, key: string): string | undefined {
+  const value = args[key];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new ToolExecutionError("invalid_arguments", `${key} must be a string`);
+  }
+  return value;
+}
+
+function absolutePathArgument(args: JsonObject, key: string): string {
+  const value = stringArgument(args, key);
+  if (hasControlCharacters(value)) {
+    throw new ToolExecutionError("invalid_arguments", `${key} contains control characters`);
+  }
+  if (!path.isAbsolute(value)) {
+    throw new ToolExecutionError("invalid_arguments", `${key} must be an absolute path: ${value}`);
+  }
+  return value;
+}

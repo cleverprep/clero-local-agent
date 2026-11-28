@@ -55,7 +55,11 @@ Expected behavior:
 - reject paths outside allowed roots
 - normalize paths before checks
 - do not follow path traversal outside allowed roots
-- keep git write operations approval-gated
+- keep git write operations approval-gated, except three that run with no local approval: `git.fetch`, `git.worktree_add`, and `git.worktree_remove` without `force`. For those the device's own checks are the only protection, so they are restricted on the device:
+  - `git.worktree_add`: a `clero/` branch that no existing local branch matches case-insensitively without being identical; a path exactly one folder below `.clero-worktrees/<main checkout>/` beside the repository's main checkout, resolved through symlinks, checked again after the fetch and before Git runs, and verified after the checkout; no Windows-only path forms (trailing dot or space, colon, device names); a non-bare repository whose Git directory is a real `.git` folder in its main checkout and whose `core.worktree` is unset; no hooks, no `core.fsmonitor`, no submodule recursion and no automatic gc for any Git command the worktree tools run (filters the person configured in Git, such as Git LFS, still run during the checkout); an existing branch or worktree is only fast-forwarded, never reset; one bound of 180 seconds for the whole call (fetch 60, read-only commands 30), with a failed or stopped checkout cleaned up and Git stopped with SIGTERM before SIGKILL; no repository-wide `git worktree prune`.
+  - `git.worktree_remove` without `force`: removes only a worktree inside the managed directory with no staged, unstaged or untracked change (independent of the person's status settings and of assume-unchanged or skip-worktree flags) whose HEAD commits are all on a remote-tracking branch. Git-ignored files do not count: a worktree whose only extra content is ignored files is removed with them. The branch is always kept.
+  - `git.fetch`: bounded to 60 seconds, credentials are never prompted for, URL credentials are removed from the returned output.
+  - Errors from the worktree tools carry a reason code and a fixed sentence; raw Git, hook and filter output stays in the local log.
 
 ## Approvals
 
@@ -65,8 +69,11 @@ Risky actions require local approval. For MVP this includes:
 - `git.push`
 - `git.pull`
 - `git.abort_pull`
+- `git.worktree_remove` with `force` (removing a worktree that has uncommitted or unpushed work)
 - `shell.run` when requesting `workspace-write` or `danger-full-access`
 - coding-agent modes that can modify files or run with elevated sandbox permissions, unless the local settings already grant that access
+
+Not approval-gated (restricted on the device instead, see above): `git.fetch`, `git.worktree_add`, `git.worktree_remove` without `force`.
 
 For coding agents the local setting is the approval: when the computer's settings allow a mode, a task in that mode starts without a one-time prompt, whether the mode is the harness's default or requested by the task. This covers Codex, Cursor, and Antigravity `workspace-write` / `danger-full-access` and Claude Code `acceptEdits`. Claude Code `bypassPermissions` starts without a prompt only when Claude Code's own permission mode on this computer is `bypassPermissions` and the settings allow bypass (its own mode with several harnesses enabled, or the stored full-access grant with Claude Code alone; another harness's sandbox never allows it). A per-task bypass request on a computer whose Claude Code mode is something else still needs a one-time approval even when a full-access grant is stored (for example one left over from Codex), so an agent without one is denied. A mode the settings do not allow is refused outright, and Claude Code `auto` and `dontAsk` still ask for approval.
 

@@ -645,10 +645,31 @@ Git tools:
 - `git.push`
 - `git.pull`
 - `git.abort_pull`
+- `git.fetch`
+- `git.worktree_list`
+- `git.worktree_add`
+- `git.worktree_remove`
 
-Git write operations (`checkout`, `commit`, `push`, `pull`, and aborting a pull) require local approval. `git.status`, `git.diff`, and branch listing are read-only and do not require the active lease.
+Which Git tools ask for local approval:
 
-The standalone `clero-connector` always advertises these approval-gated Git write tools. No Git-write enable flag is required. The Clero desktop app keeps its own local permission setting.
+- Ask every time: `git.checkout`, `git.commit`, `git.push`, `git.pull`, `git.abort_pull`, and `git.worktree_remove` with `force: true`.
+- Never ask: `git.fetch`, `git.worktree_add`, and `git.worktree_remove` without `force`. They are Git write tools (they need the lease and follow the Git write setting), but the Connector runs them on a server request alone, so the limits below are the only protection for the repository and its files.
+- Read-only, no approval and no lease: `git.status`, `git.diff`, `git.list_branches`, `git.worktree_list`.
+
+Worktrees for Clero tasks live beside the repository's main checkout, in `<parent of the main checkout>/.clero-worktrees/<main checkout folder name>/` (also when the folder Clero was given is itself a linked worktree; `git.status` reports this directory as `managed_directory`). What limits `git.worktree_add`:
+
+- The branch must match `^clero/[A-Za-z0-9._-]{1,120}$`, and no existing local branch may differ from it only in letter case (on a case-insensitive disk `clero/x` and `Clero/x` are the same branch). A branch checked out in another worktree is refused.
+- The path must be one folder directly inside the managed directory, resolved through symlinks (no symlink escape, no deeper folder, no name Windows cannot hold: a trailing dot or space, a colon, a reserved device name). It is checked again after the fetch and immediately before Git runs, and the created worktree's real location is checked afterwards; one that is not where it was meant to be is removed.
+- The repository: not bare, `core.worktree` unset, and its Git directory a real `.git` folder inside the main checkout, so a crafted `.git` file or symlink cannot choose where worktrees go. A folder that is neither the main checkout nor one of its linked worktrees (for example a submodule) is refused.
+- Nothing from the checked-out content runs through Git: every Git command of these tools runs without hooks, without `core.fsmonitor`, without submodule recursion and without automatic gc. Clean and smudge filters that the person configured in Git (Git LFS, for example) still run during the checkout, selected by the branch's `.gitattributes`, as they would for the person's own checkout of that branch.
+- An existing branch or worktree is only moved forward: with a `start_point` ahead of it, it is fast-forwarded (`updated: true`); one with commits of its own (`diverged`) or uncommitted changes (`uncommitted`) is refused unchanged.
+- One call takes at most 180 seconds (the fetch at most 60 of them, each read-only Git command at most 30). A failed or stopped checkout is cleaned up: the worktree it created, its folder, and the branch it created when that still points at the start commit. A stopped Git gets SIGTERM, so it removes its lock files, and SIGKILL two seconds later.
+- Other worktrees are never pruned: a worktree whose folder is absent right now (an unplugged drive) keeps its index, HEAD and reflog.
+- Errors returned to Clero carry a reason code (`details.reason`) and a fixed sentence; Git's raw output, including hook or filter output, goes to the local log only.
+
+`git.worktree_remove` without `force` removes a worktree only when it has no staged, unstaged or untracked change (whatever `status.showUntrackedFiles`, `diff.ignoreSubmodules`, `core.ignoreStat` or assume-unchanged and skip-worktree flags would hide) and every commit of its HEAD is on a remote-tracking branch. Git-ignored files (`.env`, build output) do not count as work: a worktree whose only extra content is ignored files is removed together with those files. Otherwise it returns `removed: false` with `reason` `uncommitted`, `unpushed` or `locked`, and `force: true` asks for local approval. The branch is always kept. For a folder that is gone, only that worktree's own stale entry is dropped (`reason: "missing"`). `git.status` reports `worktrees_supported: true` only when the worktree tools are enabled. Git never prompts for credentials.
+
+The standalone `clero-connector` always advertises the Git write tools, including the worktree tools above (three of which run without approval). No Git-write enable flag is required. The Clero desktop app keeps its own local permission setting.
 
 ## Backend Integration Notes
 

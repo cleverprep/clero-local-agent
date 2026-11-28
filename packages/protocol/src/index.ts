@@ -60,6 +60,10 @@ export type ToolName =
   | "git.push"
   | "git.pull"
   | "git.abort_pull"
+  | "git.fetch"
+  | "git.worktree_list"
+  | "git.worktree_add"
+  | "git.worktree_remove"
   | `${string}.${string}`;
 
 export type ErrorCode =
@@ -406,7 +410,10 @@ export function toolRequiresLease(tool: string): boolean {
     tool === "git.commit" ||
     tool === "git.push" ||
     tool === "git.pull" ||
-    tool === "git.abort_pull"
+    tool === "git.abort_pull" ||
+    tool === "git.fetch" ||
+    tool === "git.worktree_add" ||
+    tool === "git.worktree_remove"
   );
 }
 
@@ -416,7 +423,8 @@ export function toolCapabilityAccess(tool: string): CapabilityAccess {
     tool === "git.commit" ||
     tool === "git.push" ||
     tool === "git.pull" ||
-    tool === "git.abort_pull"
+    tool === "git.abort_pull" ||
+    tool === "git.worktree_remove"
   ) {
     return "approval_required";
   }
@@ -792,6 +800,40 @@ export function inputSchemaForTool(tool: string): JsonSchema {
         cwd: stringSchema("Optional allowed git working directory. Prefer project unless the user provided an exact path."),
         approval_token: stringSchema("Internal one-time approval token supplied by Clero after explicit user confirmation.")
       });
+    case "git.fetch":
+      return objectSchema({
+        project: stringSchema("Preferred project key/name from workspace.list_projects. Use this instead of inventing absolute paths."),
+        cwd: stringSchema("Optional allowed git working directory. Prefer project unless the user provided an exact path."),
+        remote: stringSchema("Git remote name. Defaults to origin.")
+      });
+    case "git.worktree_list":
+      return objectSchema({
+        project: stringSchema("Preferred project key/name from workspace.list_projects. Use this instead of inventing absolute paths."),
+        cwd: stringSchema("Optional allowed git working directory. Prefer project unless the user provided an exact path.")
+      });
+    case "git.worktree_add":
+      return objectSchema(
+        {
+          project: stringSchema("Preferred project key/name from workspace.list_projects. Use this instead of inventing absolute paths."),
+          cwd: stringSchema("The person's folder in the repository (it may be a subdirectory). The result's cwd is the same subdirectory inside the new worktree."),
+          branch: stringSchema("Task branch to create or reuse. Must match ^clero/[A-Za-z0-9._-]{1,120}$."),
+          path: stringSchema("Absolute worktree path inside <parent of the repository>/.clero-worktrees/<repository folder name>/."),
+          start_point: stringSchema("Optional ref to start the branch from. Defaults to the default branch (origin/HEAD, origin/main, origin/master, else the current HEAD)."),
+          fetch: booleanSchema("Fetch origin first (bounded; a failure is tolerated). Defaults to true.")
+        },
+        ["branch", "path"]
+      );
+    case "git.worktree_remove":
+      return objectSchema(
+        {
+          project: stringSchema("Preferred project key/name from workspace.list_projects. Use this instead of inventing absolute paths."),
+          cwd: stringSchema("The person's folder in the repository the worktree belongs to."),
+          path: stringSchema("Absolute path of a worktree inside the repository's managed .clero-worktrees directory."),
+          force: booleanSchema("Remove even with uncommitted or unpushed work, after local approval. Defaults to false. The branch is always kept."),
+          approval_token: stringSchema("Internal one-time approval token supplied by Clero after explicit user confirmation.")
+        },
+        ["path"]
+      );
     default:
       return emptyObjectSchema();
   }
@@ -850,7 +892,11 @@ export function defaultCapabilities(): Capability[] {
     capability("git.commit", "Create a git commit in a discovered project after local approval. Prefer project over absolute cwd."),
     capability("git.push", "Push git commits from a discovered project after local approval. Prefer project over absolute cwd."),
     capability("git.pull", "Pull the configured upstream branch with rebase or merge after local approval."),
-    capability("git.abort_pull", "Abort an in-progress pull rebase or merge after local approval.")
+    capability("git.abort_pull", "Abort an in-progress pull rebase or merge after local approval."),
+    capability("git.fetch", "Fetch a remote (origin by default) with a bounded network time."),
+    capability("git.worktree_list", "List the git worktrees of a repository, marking those in Clero's managed directory."),
+    capability("git.worktree_add", "Create or reuse a worktree of a clero/ task branch in Clero's managed directory beside the repository."),
+    capability("git.worktree_remove", "Remove a worktree in Clero's managed directory; forcing past uncommitted or unpushed work needs local approval.")
   ];
 }
 
@@ -885,7 +931,7 @@ export function capabilityGroups(tool: string): string[] {
   }
   if (tool.startsWith("git.")) {
     const verb = tool.split(".", 2)[1];
-    return ["commit", "push", "pull", "abort_pull", "tag", "checkout", "reset", "merge", "rebase"].includes(verb)
+    return ["commit", "push", "pull", "abort_pull", "tag", "checkout", "reset", "merge", "rebase", "fetch", "worktree_add", "worktree_remove"].includes(verb)
       ? ["git_write"]
       : ["git_read"];
   }

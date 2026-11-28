@@ -1,20 +1,51 @@
-import { spawn } from "node:child_process";
 import { access } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import type { ApprovalProvider } from "@clero-local-agent/approvals";
 import { ToolExecutionError, type ToolDefinition } from "@clero-local-agent/mcp-runtime";
 import type { JsonObject } from "@clero-local-agent/protocol";
 import type { WorkspacePolicy } from "@clero-local-agent/workspace";
+import { GIT_COMMIT_TIMEOUT_MS, GIT_TRANSFER_TIMEOUT_MS, runGit } from "./run-git.ts";
+import {
+  addWorktree,
+  fetchRemote,
+  listWorktrees,
+  removeWorktree,
+  repositoryStatusFacts,
+  type WorktreeLogger,
+  type WorktreeOperationOptions
+} from "./worktrees.ts";
+
+export { GIT_NETWORK_TIMEOUT_MS, runGit, type GitCommandResult } from "./run-git.ts";
+export {
+  CLERO_WORKTREE_BRANCH_PATTERN,
+  GIT_WORKTREE_TOOL_NAMES,
+  isDirectChild,
+  parseWorktreeList,
+  targetPathProblem,
+  worktreeNameProblem,
+  type WorktreeLogger
+} from "./worktrees.ts";
+
+const NO_FSMONITOR = ["-c", "core.fsmonitor=false"];
 
 export type GitToolsOptions = {
   workspacePolicy: WorkspacePolicy;
   approvalProvider: ApprovalProvider;
-};
-
-type GitCommandResult = {
-  exit_code: number;
-  stdout: string;
-  stderr: string;
+  /** Bound for fetches; defaults to GIT_NETWORK_TIMEOUT_MS (60 s). */
+  fetchTimeoutMs?: number;
+  /** Bound for one whole git.worktree_add call; defaults to GIT_WORKTREE_ADD_TIMEOUT_MS (180 s). */
+  worktreeAddTimeoutMs?: number;
+  /** Bound for each read-only local command of the worktree tools; defaults to GIT_READ_TIMEOUT_MS (30 s). */
+  gitReadTimeoutMs?: number;
+  /** Time a stopped git command gets between SIGTERM and SIGKILL; defaults to GIT_KILL_GRACE_MS (2 s). */
+  gitKillGraceMs?: number;
+  /** Local log for raw git output of worktree tool failures (never sent to the server). */
+  logger?: WorktreeLogger;
+  /**
+   * Whether this daemon registered and enabled the worktree tools (git.fetch,
+   * git.worktree_*); reported by git.status as worktrees_supported. Defaults to true.
+   */
+  worktreesSupported?: () => boolean;
 };
 
 export class GitTools {
@@ -68,33 +99,67 @@ export class GitTools {
         name: "git.abort_pull",
         description: "Abort an in-progress pull rebase or merge after local approval.",
         handler: (args) => this.abortPull(args)
+      },
+      {
+        name: "git.fetch",
+        description: "Fetch a remote (origin by default) with a bounded network time. A failure or timeout is a result with fetched=false.",
+        handler: (args) => this.fetch(args)
+      },
+      {
+        name: "git.worktree_list",
+        description: "List the git worktrees of a repository and which ones are in Clero's managed directory beside it.",
+        requiresLease: false,
+        handler: (args) => this.worktreeList(args)
+      },
+      {
+        name: "git.worktree_add",
+        description: "Create (or reuse) a worktree of a clero/ task branch inside Clero's managed directory beside the repository. No local approval: the branch name and path are restricted on this device.",
+        handler: (args) => this.worktreeAdd(args)
+      },
+      {
+        name: "git.worktree_remove",
+        description: "Remove a worktree in Clero's managed directory. Uncommitted or unpushed work is kept unless force=true, which asks for local approval. The branch is always kept.",
+        handler: (args) => this.worktreeRemove(args)
       }
     ];
   }
 
   async status(args: JsonObject): Promise<JsonObject> {
     const cwd = this.cwd(args);
-    const status = await runGit(cwd, ["status", "--porcelain=v2", "--branch"]);
+    // No fsmonitor: the server reads a task worktree's status unattended, and a
+    // relative core.fsmonitor would run a program from the checked-out content.
+    const status = await runGit(cwd, [...NO_FSMONITOR, "status", "--porcelain=v2", "--branch"]);
     if (status.exit_code !== 0) {
       return {
         cwd,
         is_repository: false,
         clean: false,
+        default_branch: null,
+        root: null,
+        managed_directory: null,
+        worktree: false,
+        worktrees_supported: this.worktreesSupported(),
         ...status
       };
     }
 
-    const unstagedLines = await runGit(cwd, ["diff", "--numstat"]);
-    const stagedLines = await runGit(cwd, ["diff", "--cached", "--numstat"]);
+    const unstagedLines = await runGit(cwd, [...NO_FSMONITOR, "diff", "--numstat"]);
+    const stagedLines = await runGit(cwd, [...NO_FSMONITOR, "diff", "--cached", "--numstat"]);
     const remote = await runGit(cwd, ["remote", "get-url", "origin"]);
     const unstagedCounts = parseNumstat(unstagedLines.stdout, "unstaged");
     const stagedCounts = parseNumstat(stagedLines.stdout, "staged");
     const operation = await detectGitOperation(cwd);
+    const facts = await repositoryStatusFacts(cwd, this.worktreeOptions());
     return {
       cwd,
       is_repository: true,
       ...parsePorcelainStatus(status.stdout),
       operation,
+      default_branch: facts.default_branch ?? null,
+      root: facts.root ?? null,
+      managed_directory: facts.managed_directory ?? null,
+      worktree: facts.worktree === true,
+      worktrees_supported: this.worktreesSupported(),
       lines: {
         ...unstagedCounts,
         ...stagedCounts,
@@ -210,7 +275,7 @@ export class GitTools {
       await runGit(cwd, ["add", "--", ...paths]);
     }
 
-    const result = await runGit(cwd, ["commit", "-m", message]);
+    const result = await runGit(cwd, ["commit", "-m", message], { timeoutMs: GIT_COMMIT_TIMEOUT_MS });
     return { cwd, approved: true, ...result };
   }
 
@@ -236,7 +301,8 @@ export class GitTools {
       cwd,
       branch
         ? ["push", ...(setUpstream ? ["--set-upstream"] : []), "--", remote, branch]
-        : ["push", "--", remote]
+        : ["push", "--", remote],
+      { timeoutMs: GIT_TRANSFER_TIMEOUT_MS }
     );
     return { cwd, approved: true, ...result };
   }
@@ -288,7 +354,8 @@ export class GitTools {
       cwd,
       strategy === "rebase"
         ? ["pull", "--rebase"]
-        : ["pull", "--no-rebase", "--no-edit"]
+        : ["pull", "--no-rebase", "--no-edit"],
+      { timeoutMs: GIT_TRANSFER_TIMEOUT_MS }
     );
     if (result.exit_code === 0) {
       return {
@@ -355,6 +422,46 @@ export class GitTools {
       );
     }
     return { cwd, approved: true, aborted: true, operation, ...result };
+  }
+
+  async fetch(args: JsonObject): Promise<JsonObject> {
+    const cwd = this.cwd(args);
+    return { cwd, ...(await fetchRemote(cwd, optionalString(args, "remote"), this.worktreeOptions())) };
+  }
+
+  async worktreeList(args: JsonObject): Promise<JsonObject> {
+    return listWorktrees(this.cwd(args), this.worktreeOptions());
+  }
+
+  /**
+   * No approval: the person's Start click is the consent. The device restricts
+   * the call instead (a clero/ branch, a path inside the managed directory,
+   * not a bare repository, no hooks or fsmonitor, one overall time bound).
+   * The target path is not checked against the workspace policy: it is
+   * derived from a repository cwd that passed it, and the managed directory
+   * beside that repository usually lies outside the configured roots and does
+   * not exist yet.
+   */
+  async worktreeAdd(args: JsonObject): Promise<JsonObject> {
+    return addWorktree(this.cwd(args), args, this.worktreeOptions());
+  }
+
+  async worktreeRemove(args: JsonObject): Promise<JsonObject> {
+    return removeWorktree(this.cwd(args), args, this.options.approvalProvider, this.worktreeOptions());
+  }
+
+  private worktreeOptions(): WorktreeOperationOptions {
+    return {
+      fetchTimeoutMs: this.options.fetchTimeoutMs,
+      addTimeoutMs: this.options.worktreeAddTimeoutMs,
+      readTimeoutMs: this.options.gitReadTimeoutMs,
+      killGraceMs: this.options.gitKillGraceMs,
+      logger: this.options.logger
+    };
+  }
+
+  private worktreesSupported(): boolean {
+    return this.options.worktreesSupported ? this.options.worktreesSupported() : true;
   }
 
   private cwd(args: JsonObject): string {
@@ -486,34 +593,6 @@ function sanitizeRemoteUrl(value: string): string {
   } catch {
     return "";
   }
-}
-
-async function runGit(cwd: string, args: string[]): Promise<GitCommandResult> {
-  return new Promise((resolve) => {
-    const child = spawn("git", args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
-    });
-    child.on("close", (code) => {
-      resolve({
-        exit_code: code ?? -1,
-        stdout,
-        stderr
-      });
-    });
-    child.on("error", (error) => {
-      resolve({
-        exit_code: -1,
-        stdout,
-        stderr: `${stderr}${error.message}\n`
-      });
-    });
-  });
 }
 
 async function detectGitOperation(cwd: string): Promise<"rebase" | "merge" | null> {
