@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import os from "node:os";
@@ -1405,6 +1405,241 @@ test("13: a start_point ahead of an existing branch or worktree fast-forwards it
     );
     assert.equal(git(f.repo, ["rev-parse", "clero/x"]).trim(), local, "the branch is unchanged");
     assert.equal(existsSync(target), false, "no worktree was created");
+  } finally {
+    await cleanup(f);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Fixes from the second review: forced removal of a detached HEAD, initialized
+// submodules, cleanup after a failed add, and ignored files on a fast-forward.
+// ---------------------------------------------------------------------------
+
+test("14: a forced removal never leaves commits unreachable: a detached HEAD's commits are kept under refs/clero/removed/, and the approval says so", async () => {
+  const f = await fixture();
+  try {
+    const detached = path.join(f.managed, "detached");
+    await f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/detached", path: detached, fetch: false });
+    git(detached, ["checkout", "-q", "--detach"]);
+    await writeFile(path.join(detached, "work.txt"), "detached work\n");
+    git(detached, ["add", "work.txt"]);
+    git(detached, ["commit", "-q", "-m", "Detached work"]);
+    const work = git(detached, ["rev-parse", "HEAD"]).trim();
+    await writeFile(path.join(detached, "draft.txt"), "uncommitted\n");
+
+    // Without force a detached HEAD with commits of its own is unpushed (and here also dirty).
+    assert.deepEqual(await f.tools.worktreeRemove({ cwd: f.repo, path: detached }), {
+      removed: false, reason: "uncommitted", uncommitted: true, unpushed: true
+    });
+    await rm(path.join(detached, "draft.txt"));
+    assert.deepEqual(await f.tools.worktreeRemove({ cwd: f.repo, path: detached }), {
+      removed: false, reason: "unpushed", uncommitted: false, unpushed: true
+    });
+    assert.equal(f.approvals.requests.length, 0);
+
+    const savedRef = `refs/clero/removed/detached-${work.slice(0, 12)}`;
+    assert.deepEqual(await f.tools.worktreeRemove({ cwd: f.repo, path: detached, force: true }), {
+      removed: true, uncommitted: false, unpushed: true, saved_ref: savedRef
+    });
+    assert.equal(existsSync(detached), false);
+    assert.equal(git(f.repo, ["rev-parse", savedRef]).trim(), work, "the commits are reachable from a named ref");
+    assert.notEqual(git(f.repo, ["for-each-ref", "--contains", work]).trim(), "");
+    const [request] = f.approvals.requests;
+    assert.equal(request?.metadata?.saved_ref, savedRef);
+    assert.match(String(request?.summary), new RegExp(`kept under ${savedRef}`));
+    assert.doesNotMatch(String(request?.summary), /branch/);
+
+    // On a branch, the branch keeps the commits and no extra ref is made; the approval names the branch.
+    const ahead = path.join(f.managed, "ahead");
+    await f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/ahead", path: ahead, fetch: false });
+    await writeFile(path.join(ahead, "a.txt"), "a\n");
+    git(ahead, ["add", "a.txt"]);
+    git(ahead, ["commit", "-q", "-m", "Branch work"]);
+    const branchWork = git(ahead, ["rev-parse", "HEAD"]).trim();
+    assert.deepEqual(await f.tools.worktreeRemove({ cwd: f.repo, path: ahead, force: true }), {
+      removed: true, uncommitted: false, unpushed: true
+    });
+    assert.equal(git(f.repo, ["rev-parse", "refs/heads/clero/ahead"]).trim(), branchWork);
+    assert.match(String(f.approvals.requests[1]?.summary), /the branch clero\/ahead keeps its unpushed commits/);
+    assert.equal(git(f.repo, ["for-each-ref", "refs/clero/removed/"]).trim().split("\n").length, 1, "only the detached HEAD got a ref");
+
+    // A detached HEAD on a pushed commit has nothing to lose: removed without force.
+    const pushedDetached = path.join(f.managed, "pushed-detached");
+    await f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/pushed-detached", path: pushedDetached, fetch: false });
+    git(pushedDetached, ["checkout", "-q", "--detach"]);
+    assert.deepEqual(await f.tools.worktreeRemove({ cwd: f.repo, path: pushedDetached }), {
+      removed: true, uncommitted: false, unpushed: false
+    });
+
+    // HEAD moves while the approval is pending: nothing is removed.
+    const moving = path.join(f.managed, "moving");
+    await f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/moving", path: moving, fetch: false });
+    git(moving, ["checkout", "-q", "--detach"]);
+    git(moving, ["commit", "-q", "--allow-empty", "-m", "First"]);
+    const racing = new GitTools({
+      workspacePolicy: new WorkspacePolicy({ allowedDirectories: [f.repo] }),
+      approvalProvider: {
+        async requestApproval() {
+          git(moving, ["commit", "-q", "--allow-empty", "-m", "Made while the approval was pending"]);
+          return { approved: true };
+        }
+      }
+    });
+    await assert.rejects(
+      racing.worktreeRemove({ cwd: f.repo, path: moving, force: true }),
+      toolError("tool_failed", /changed while/, (details) => assert.equal(details.reason, "changed"))
+    );
+    assert.equal(existsSync(moving), true);
+  } finally {
+    await cleanup(f);
+  }
+});
+
+test("15: a clean, pushed worktree with an initialized submodule is refused with reason submodules; work inside the submodule counts; force says what goes", async () => {
+  const f = await fixture();
+  try {
+    const subOrigin = path.join(f.base, "sub.git");
+    const subWork = path.join(f.base, "sub-work");
+    git(f.base, ["init", "-q", "--bare", "--initial-branch=main", subOrigin]);
+    git(f.base, ["clone", "-q", subOrigin, subWork]);
+    await commitFiles(subWork, { "lib.txt": "lib\n" }, "Library", false);
+    git(subWork, ["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    git(f.repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", subOrigin, "lib/sub"]);
+    git(f.repo, ["commit", "-q", "-m", "Add a submodule"]);
+    git(f.repo, ["push", "-q"]);
+
+    const target = path.join(f.managed, "with-sub");
+    await f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/with-sub", path: target });
+    git(target, ["-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init"]);
+    assert.equal(git(target, ["status", "--porcelain", "--ignore-submodules=none"]), "", "clean and pushed");
+
+    assert.deepEqual(await f.tools.worktreeRemove({ cwd: f.repo, path: target }), {
+      removed: false, reason: "submodules", uncommitted: false, unpushed: false
+    });
+    assert.equal(existsSync(path.join(target, "lib", "sub", "lib.txt")), true);
+
+    // A commit inside the submodule is work (the superproject sees new commits there).
+    git(path.join(target, "lib", "sub"), ["commit", "-q", "--allow-empty", "-m", "Submodule work"]);
+    assert.equal((await f.tools.worktreeRemove({ cwd: f.repo, path: target })).reason, "uncommitted");
+    git(path.join(target, "lib", "sub"), ["reset", "-q", "--hard", "HEAD~1"]);
+    // Deinitialized but still holding the submodule's repository: still refused, as Git does.
+    git(target, ["submodule", "deinit", "-q", "--all"]);
+    assert.equal((await f.tools.worktreeRemove({ cwd: f.repo, path: target })).reason, "submodules");
+    assert.equal(f.approvals.requests.length, 0);
+
+    assert.deepEqual(await f.tools.worktreeRemove({ cwd: f.repo, path: target, force: true }), {
+      removed: true, uncommitted: false, unpushed: false
+    });
+    assert.equal(existsSync(target), false);
+    assert.match(String(f.approvals.requests[0]?.summary), /submodules are deleted with it/);
+    assert.equal(f.approvals.requests[0]?.metadata?.submodules, true);
+  } finally {
+    await cleanup(f);
+  }
+});
+
+test("16: a failed worktree_add removes only what it created: never files another process put in the target", { skip: process.platform === "win32" }, async () => {
+  const f = await fixture();
+  const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  const shimDirectory = await mkdtemp(path.join(os.tmpdir(), "clero-git-shim-"));
+  // Stands in for another process writing into the target between the tool's check and git, or for a git that fails after registering the worktree.
+  await writeFile(path.join(shimDirectory, "git"), [
+    "#!/bin/sh",
+    "target=''; prev=''; add=0",
+    "for a in \"$@\"; do",
+    "  if [ \"$prev\" = worktree ] && [ \"$a\" = add ]; then add=1; fi",
+    "  if [ \"$prev\" = -- ] && [ -z \"$target\" ]; then target=\"$a\"; fi",
+    "  prev=\"$a\"",
+    "done",
+    "if [ \"$add\" = 1 ]; then",
+    "  case \"$CLERO_TEST_SHIM\" in",
+    "    populate) mkdir -p \"$target\"; echo theirs > \"$target/their-notes.txt\" ;;",
+    "    fail-after) \"$CLERO_REAL_GIT\" \"$@\" || exit $?; exit 1 ;;",
+    "    fail-after-foreign) \"$CLERO_REAL_GIT\" \"$@\" || exit $?; echo theirs > \"$target/their-notes.txt\"; exit 1 ;;",
+    "  esac",
+    "fi",
+    "exec \"$CLERO_REAL_GIT\" \"$@\"",
+    ""
+  ].join("\n"));
+  await chmod(path.join(shimDirectory, "git"), 0o755);
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${shimDirectory}${path.delimiter}${savedPath ?? ""}`;
+  process.env.CLERO_REAL_GIT = realGit;
+  const occupied = (target: string) => toolError("tool_failed", /occupied/, (details) => {
+    assert.equal(details.reason, "path_occupied");
+    assert.equal(details.path, target);
+  });
+  try {
+    // (a) The target appears, with someone's file, after the check: git refuses, and the file stays.
+    process.env.CLERO_TEST_SHIM = "populate";
+    const appeared = path.join(f.managed, "appeared");
+    await assert.rejects(f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/appeared", path: appeared, fetch: false }), occupied(appeared));
+    assert.equal(existsSync(path.join(appeared, "their-notes.txt")), true, "another process's file is kept");
+    assert.equal(worktreePaths(f.repo).includes(appeared), false);
+    assert.equal(branchExists(f.repo, "clero/appeared"), false);
+
+    // (b) The same in an empty folder the tool was given.
+    const given = path.join(f.managed, "given");
+    await mkdir(given);
+    await assert.rejects(f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/given", path: given, fetch: false }), occupied(given));
+    assert.deepEqual(readdirSync(given), ["their-notes.txt"]);
+
+    // (c) Git registered the worktree and checked it out, then failed: all of it was this call's, so all of it goes.
+    process.env.CLERO_TEST_SHIM = "fail-after";
+    const own = path.join(f.managed, "own");
+    await assert.rejects(
+      f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/own", path: own, fetch: false }),
+      toolError("tool_failed", undefined, (details) => assert.equal(details.reason, "add_failed"))
+    );
+    assert.equal(existsSync(own), false);
+    assert.equal(worktreePaths(f.repo).includes(own), false);
+    assert.equal(branchExists(f.repo, "clero/own"), false);
+    await mkdir(own);
+    await assert.rejects(f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/own", path: own, fetch: false }), toolError("tool_failed"));
+    assert.deepEqual(readdirSync(own), [], "the given empty folder is kept, emptied of the checkout");
+
+    // (d) The same, but another file appeared in the checkout: the folder is left with it, and is no worktree.
+    process.env.CLERO_TEST_SHIM = "fail-after-foreign";
+    const mixed = path.join(f.managed, "mixed");
+    await assert.rejects(f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/mixed", path: mixed, fetch: false }), occupied(mixed));
+    assert.equal(existsSync(path.join(mixed, "their-notes.txt")), true);
+    assert.equal(existsSync(path.join(mixed, ".git")), false, "the .git file this call made is removed");
+    assert.equal(worktreePaths(f.repo).includes(mixed), false, "no worktree entry is left");
+    assert.equal(branchExists(f.repo, "clero/mixed"), false);
+
+    delete process.env.CLERO_TEST_SHIM;
+    const retry = await f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/own", path: path.join(f.managed, "own-retry"), fetch: false });
+    assert.equal(retry.created, true);
+  } finally {
+    process.env.PATH = savedPath;
+    delete process.env.CLERO_TEST_SHIM;
+    delete process.env.CLERO_REAL_GIT;
+    await rm(shimDirectory, { recursive: true, force: true });
+    await cleanup(f);
+  }
+});
+
+test("17: moving an existing worktree forward never overwrites a git-ignored file; the refusal is ignored_would_be_overwritten", async () => {
+  const f = await fixture();
+  try {
+    await commitFiles(f.repo, { ".gitignore": ".env\n" }, "Ignore .env");
+    const target = path.join(f.managed, "env");
+    await f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/env", path: target, fetch: false });
+    const before = git(target, ["rev-parse", "HEAD"]).trim();
+    await writeFile(path.join(target, ".env"), "SECRET=local\n");
+    // The other person's newer work starts tracking .env.
+    await peerCommit(f, "clero/env", { ".env": "SECRET=committed\n" }, async (peer) => writeFile(path.join(peer, ".gitignore"), ""));
+
+    await assert.rejects(
+      f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/env", path: target, start_point: "origin/clero/env" }),
+      toolError("tool_failed", /ignore/, (details) => assert.equal(details.reason, "ignored_would_be_overwritten"))
+    );
+    assert.equal(git(target, ["rev-parse", "HEAD"]).trim(), before, "nothing moved");
+    assert.equal(await readFile(path.join(target, ".env"), "utf8"), "SECRET=local\n", "the local .env is untouched");
+
+    await rename(path.join(target, ".env"), path.join(f.base, "env-backup"));
+    const moved = await f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/env", path: target, start_point: "origin/clero/env" });
+    assert.equal(moved.updated, true);
   } finally {
     await cleanup(f);
   }

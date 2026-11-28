@@ -118,7 +118,7 @@ export class GitTools {
       },
       {
         name: "git.worktree_remove",
-        description: "Remove a worktree in Clero's managed directory. Uncommitted or unpushed work is kept unless force=true, which asks for local approval. The branch is always kept.",
+        description: "Remove a worktree in Clero's managed directory. Uncommitted or unpushed work, and initialized submodules, are kept unless force=true, which asks for local approval. The branch is always kept; commits no branch holds (a detached HEAD) are kept under refs/clero/removed/ (saved_ref).",
         handler: (args) => this.worktreeRemove(args)
       }
     ];

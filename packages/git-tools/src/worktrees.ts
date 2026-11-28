@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ApprovalProvider } from "@clero-local-agent/approvals";
@@ -332,9 +332,25 @@ export async function addWorktree(
         throw failure("diverged", `The worktree of ${branch} has commits that ${startPoint} does not contain.`);
       }
       if (expired()) throw timedOut();
-      const forward = await git.run(target, ["merge", "--ff-only", "--no-stat", "--quiet", start.commit], git.bound(deadline.remaining() - reserveMs));
+      // --no-overwrite-ignore: an ignored file (a local .env) that the newer
+      // commit starts tracking is not replaced; the merge stops before it
+      // changes anything. LC_ALL=C keeps the message recognisable.
+      const forward = await git.run(
+        target,
+        ["merge", "--ff-only", "--no-overwrite-ignore", "--no-stat", "--quiet", start.commit],
+        git.bound(deadline.remaining() - reserveMs),
+        { LC_ALL: "C" }
+      );
       if (forward.exit_code !== 0) {
         git.log("git.worktree_add: fast-forwarding the worktree failed", forward, { target });
+        if (!forward.timed_out && /would be overwritten by merge/.test(forward.stderr)) {
+          // The worktree was checked clean (untracked files count), so the files in the way are ignored ones.
+          throw failure(
+            "ignored_would_be_overwritten",
+            `The worktree of ${branch} has files that Git ignores (such as a local .env) where ${startPoint} has files of its own, so it was not moved to ${startPoint}.`,
+            { path: target }
+          );
+        }
         throw failure(forward.timed_out ? "timed_out" : "update_failed", `The worktree of ${branch} could not be moved to ${startPoint}.`);
       }
       updated = true;
@@ -417,10 +433,17 @@ export async function addWorktree(
   const added = await git.run(context.root, addArgs, git.bound(deadline.remaining() - reserveMs));
   if (added.exit_code !== 0) {
     git.log("git.worktree_add: git worktree add failed", added, { target });
-    await cleanUpFailedAdd({
+    const cleaned = await cleanUpFailedAdd({
       context, git, target, targetExisted, branchRef, branch, branchExisted, tracking,
       startCommit: baseCommit, movedFrom, adminBefore, refLock, refLockExisted, killed: added.timed_out === true
     });
+    if (cleaned.targetLeft) {
+      throw failure(
+        "path_occupied",
+        `The worktree path is already occupied: ${target} (something other than this checkout is in it; it was left as it is).`,
+        { path: target }
+      );
+    }
     throw added.timed_out
       ? timedOut()
       : failure("add_failed", `Git could not create the worktree of ${branch}.`);
@@ -479,6 +502,7 @@ export async function removeWorktree(
   // Unpushed: HEAD has commits that no remote-tracking branch contains (also true without any remote).
   const notOnRemotes = await git.read(target, ["rev-list", "--count", "HEAD", "--not", "--remotes"]);
   const unpushed = notOnRemotes.exit_code !== 0 || Number(notOnRemotes.stdout.trim()) > 0;
+  const submodules = await hasInitializedSubmodules(target, git);
 
   if (!force && entry.locked) {
     return { removed: false, reason: "locked", uncommitted, unpushed };
@@ -486,30 +510,140 @@ export async function removeWorktree(
   if (!force && (uncommitted || unpushed)) {
     return { removed: false, reason: uncommitted ? "uncommitted" : "unpushed", uncommitted, unpushed };
   }
+  if (!force && submodules) {
+    // Git removes such a worktree only with --force, which also deletes the
+    // submodules' own repositories (they live in this worktree's entry) with
+    // any commits or branches only they hold. Removing it is left to force.
+    return { removed: false, reason: "submodules", uncommitted, unpushed };
+  }
+
+  let savedRef: string | null = null;
   if (force) {
-    const metadata: JsonObject = { cwd, path: target, force: true, uncommitted, unpushed };
+    const head = await headCommit(target, git);
+    // Commits that no branch and no remote-tracking branch contains (a
+    // detached HEAD's own work) are held only by this worktree's HEAD and its
+    // reflog, which go with it: they are kept under a ref in the repository.
+    if (unpushed && (await hasUnreferencedCommits(target, git))) {
+      savedRef = await removedWorktreeRef(context.root, target, head, git);
+    }
+    const branch = entry.branchRef && !entry.detached ? shortBranchName(entry.branchRef) : null;
+    const metadata: JsonObject = { cwd, path: target, force: true, uncommitted, unpushed, submodules, saved_ref: savedRef };
     if (approvalToken) metadata.approval_token = approvalToken;
     const approval = await approvalProvider.requestApproval({
       tool: "git.worktree_remove",
-      summary: [
-        `Remove the worktree ${target}`,
-        uncommitted ? " and discard its uncommitted changes" : "",
-        unpushed ? " (its branch keeps the unpushed commits)" : ""
-      ].join(""),
+      summary: removalSummary({ target, uncommitted, unpushed, branch, savedRef, submodules }),
       metadata
     });
     if (!approval.approved) {
       throw new ToolExecutionError("approval_denied", `Approval denied: ${approval.reason ?? "No reason provided"}`);
     }
+    // What was approved is what is removed: new commits or new changes since then stop it.
+    if ((await headCommit(target, git)) !== head || (!uncommitted && (await worktreeChanges(target, git)).uncommitted)) {
+      throw failure("changed", `The worktree ${target} changed while the removal waited for approval, so it was not removed.`, { path: target });
+    }
+    if (savedRef) await saveRef(context.root, savedRef, head, target, git);
   }
 
   const forceArgs = force ? (entry.locked ? ["--force", "--force"] : ["--force"]) : [];
-  const removed = await git.run(context.root, ["worktree", "remove", ...forceArgs, "--", target], GIT_WORKTREE_REMOVE_TIMEOUT_MS);
+  const removed = await git.run(context.root, ["worktree", "remove", ...forceArgs, "--", target], GIT_WORKTREE_REMOVE_TIMEOUT_MS, { LC_ALL: "C" });
   if (removed.exit_code !== 0) {
     git.log("git.worktree_remove: git worktree remove failed", removed, { target });
-    throw failure(removed.timed_out ? "timed_out" : "remove_failed", `Git could not remove the worktree ${target}.`);
+    if (!force && /containing submodules/.test(removed.stderr)) {
+      // Submodules initialized after the check above.
+      return { removed: false, reason: "submodules", uncommitted, unpushed };
+    }
+    throw failure(
+      removed.timed_out ? "timed_out" : "remove_failed",
+      `Git could not remove the worktree ${target}.`,
+      savedRef ? { saved_ref: savedRef } : {}
+    );
   }
-  return { removed: true, uncommitted, unpushed };
+  return savedRef ? { removed: true, uncommitted, unpushed, saved_ref: savedRef } : { removed: true, uncommitted, unpushed };
+}
+
+/** The approval text of a forced removal: what is lost, and where commits are kept. */
+function removalSummary(input: {
+  target: string;
+  uncommitted: boolean;
+  unpushed: boolean;
+  branch: string | null;
+  savedRef: string | null;
+  submodules: boolean;
+}): string {
+  const parts = [`Remove the worktree ${input.target}`];
+  if (input.uncommitted) parts.push(" and discard its uncommitted changes");
+  if (input.unpushed) {
+    parts.push(
+      input.savedRef
+        ? ` (its unpushed commits are kept under ${input.savedRef})`
+        : input.branch
+          ? ` (the branch ${input.branch} keeps its unpushed commits)`
+          : " (its unpushed commits stay on the local branches that contain them)"
+    );
+  }
+  if (input.submodules) {
+    parts.push("; its initialized submodules are deleted with it, including any of their commits that are not pushed");
+  }
+  return parts.join("");
+}
+
+async function headCommit(target: string, git: WorktreeGit): Promise<string> {
+  const head = await git.read(target, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+  const commit = head.exit_code === 0 ? head.stdout.trim() : "";
+  if (!/^[0-9a-f]{40,64}$/.test(commit)) {
+    git.log("git.worktree_remove: reading the worktree's HEAD failed", head, { target });
+    throw failure(head.timed_out ? "timed_out" : "status_failed", `Could not read the status of the worktree ${target}.`);
+  }
+  return commit;
+}
+
+/** Whether HEAD has commits that no local branch and no remote-tracking branch contains (true when git cannot tell). */
+async function hasUnreferencedCommits(target: string, git: WorktreeGit): Promise<boolean> {
+  const counted = await git.read(target, ["rev-list", "--count", "HEAD", "--not", "--branches", "--remotes"]);
+  return counted.exit_code !== 0 || Number(counted.stdout.trim()) > 0;
+}
+
+/**
+ * `refs/clero/removed/<worktree folder>-<12 hex>`: outside refs/heads, so it
+ * is no branch in the person's lists, is not pushed by a plain push, cannot
+ * clash with a clero/ task branch, and keeps the commits from gc.
+ */
+async function removedWorktreeRef(root: string, target: string, head: string, git: WorktreeGit): Promise<string> {
+  const name = path.basename(target).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/\.{2,}/g, ".").replace(/^[.-]+/, "").slice(0, 100);
+  const candidate = `refs/clero/removed/${name || "worktree"}-${head.slice(0, 12)}`;
+  const valid = await git.read(root, ["check-ref-format", candidate]);
+  return valid.exit_code === 0 ? candidate : `refs/clero/removed/worktree-${head.slice(0, 12)}`;
+}
+
+/** Creates `ref` at `commit` (or finds it there already); nothing is removed when it cannot. */
+async function saveRef(root: string, ref: string, commit: string, target: string, git: WorktreeGit): Promise<void> {
+  const created = await git.run(root, ["update-ref", "-m", "clero: commits of a removed worktree", ref, commit, ""], git.bound(git.readTimeoutMs));
+  if (created.exit_code === 0) return;
+  const existing = await git.read(root, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+  if (existing.exit_code === 0 && existing.stdout.trim() === commit) return;
+  git.log("git.worktree_remove: keeping the worktree's commits under a ref failed", created, { target, ref });
+  throw failure("save_failed", `The commits of the worktree ${target} could not be kept under ${ref}, so it was not removed.`, { path: target });
+}
+
+/**
+ * Git's own test before it refuses an unforced removal: the worktree's git
+ * directory has a `modules` folder (a submodule's repository, also after
+ * `submodule deinit`), or a submodule in its index is checked out.
+ */
+async function hasInitializedSubmodules(target: string, git: WorktreeGit): Promise<boolean> {
+  const gitDir = await git.read(target, ["rev-parse", "--absolute-git-dir"]);
+  const listed = await git.read(target, ["ls-files", "--stage", "-z"]);
+  if (gitDir.exit_code !== 0 || listed.exit_code !== 0) {
+    git.log("git.worktree_remove: looking for submodules failed", gitDir.exit_code !== 0 ? gitDir : listed, { target });
+    throw failure(listed.timed_out || gitDir.timed_out ? "timed_out" : "status_failed", `Could not read the status of the worktree ${target}.`);
+  }
+  if (pathExists(path.join(outputPath(gitDir.stdout), "modules"))) return true;
+  for (const record of listed.stdout.split("\0")) {
+    if (!record.startsWith("160000 ")) continue;
+    const file = record.slice(record.indexOf("\t") + 1);
+    if (file && pathExists(path.join(target, file, ".git"))) return true;
+  }
+  return false;
 }
 
 /**
@@ -806,11 +940,12 @@ async function cleanUpFailedAdd(input: {
   refLock: string;
   refLockExisted: boolean;
   killed: boolean;
-}): Promise<void> {
+}): Promise<{ targetLeft: boolean }> {
   const { context, git, target } = input;
   const bound = () => git.bound(git.readTimeoutMs);
+  let targetLeft = false;
   try {
-    // Admin directories this call created for the target: a lock file in one of them is this call's.
+    // Admin directories this call's git created for the target (absent before, recording the target).
     const created = [...adminDirectoryNames(context.commonDir)]
       .filter((name) => !input.adminBefore.has(name))
       .map((name) => {
@@ -819,22 +954,30 @@ async function cleanUpFailedAdd(input: {
       })
       .filter((item): item is { adminDir: string; recorded: string } =>
         item.recorded !== null && (samePath(item.recorded, target) || samePath(canonicalPathOrSelf(item.recorded), target)));
-    for (const { adminDir, recorded } of created) {
-      removeFileIfPresent(path.join(adminDir, "index.lock"));
-      // Double force: the entry is still locked "initializing" when git was stopped mid-checkout.
-      const removed = await git.run(context.root, ["worktree", "remove", "--force", "--force", "--", recorded], bound());
-      if (removed.exit_code !== 0 && isRealDirectory(adminDir)) {
-        git.log("git.worktree_add: removing the failed worktree failed; removing its entry directly", removed, { target });
-        rmSync(adminDir, { recursive: true, force: true });
+    const adminDirs = created.map((item) => item.adminDir);
+    // The checkout folder is touched only when git registered it for this
+    // call (so git found it absent or empty), and then only entry by entry:
+    // the .git file pointing at this call's entry and the paths of the commit
+    // checked out. Anything else in it (another process's files) leaves the
+    // whole folder as it is. No recursive delete: a folder that is not empty
+    // by then stays.
+    if (created.length > 0 && isRealDirectory(target) && canonicalExistingPath(target) === target) {
+      const tracked = await checkedOutPaths(context.root, input.startCommit, git);
+      const proven = tracked ? provenCheckout(target, tracked, adminDirs) : null;
+      if (proven) {
+        removeProvenCheckout(proven, input.targetExisted ? null : target);
+      } else {
+        const gitFile = path.join(target, ".git");
+        if (gitFilePointsAt(gitFile, adminDirs)) removeFileIfPresent(gitFile);
       }
     }
-    // The checkout folder, when this call made it (or it was the empty folder it was given) and it is still a real folder there.
-    if (pathExists(target) && isRealDirectory(target) && canonicalExistingPath(target) === target) {
-      if (!input.targetExisted) {
-        rmSync(target, { recursive: true, force: true });
-      } else {
-        for (const name of readdirSync(target)) rmSync(path.join(target, name), { recursive: true, force: true });
-      }
+    if (pathExists(target) && !isEmptyRealDirectory(target)) {
+      targetLeft = true;
+      git.log("git.worktree_add: the worktree folder holds files this call did not create; it was left as it is", null, { target });
+    }
+    // The entries themselves (git worktree remove would delete the folder recursively).
+    for (const adminDir of adminDirs) {
+      rmSync(adminDir, { recursive: true, force: true });
     }
     if (input.killed && !input.refLockExisted) {
       removeFileIfPresent(input.refLock);
@@ -855,6 +998,115 @@ async function cleanUpFailedAdd(input: {
       target,
       error: error instanceof Error ? error.message : String(error)
     });
+    targetLeft = pathExists(target) && !isEmptyRealDirectory(target);
+  }
+  return { targetLeft };
+}
+
+/** Bound for the folder walk of a failed checkout; a larger one is left as it is. */
+const MAX_CLEANUP_ENTRIES = 200_000;
+
+type TrackedPaths = { files: Map<string, string>; directories: Set<string> };
+
+/** The paths (`/`-separated) and modes of `commit`'s tree, or null when git cannot list them. */
+async function checkedOutPaths(root: string, commit: string, git: WorktreeGit): Promise<TrackedPaths | null> {
+  const listed = await git.read(root, ["ls-tree", "-r", "-z", "--full-tree", commit]);
+  if (listed.exit_code !== 0) {
+    git.log("git.worktree_add: listing the checked-out commit failed", listed);
+    return null;
+  }
+  const files = new Map<string, string>();
+  const directories = new Set<string>();
+  for (const record of listed.stdout.split("\0")) {
+    const tab = record.indexOf("\t");
+    if (tab < 0) continue;
+    const mode = record.slice(0, record.indexOf(" "));
+    const file = record.slice(tab + 1);
+    // A submodule is checked out as an empty folder (no recursion).
+    if (mode === "160000") directories.add(file);
+    else files.set(file, mode);
+    for (let slash = file.indexOf("/"); slash > 0; slash = file.indexOf("/", slash + 1)) {
+      directories.add(file.slice(0, slash));
+    }
+  }
+  return { files, directories };
+}
+
+type ProvenCheckout = { files: string[]; directories: string[] };
+
+/**
+ * Every entry of the folder, when each one is the `.git` file of one of
+ * `adminDirs` or a path of the checked-out tree of the same kind; otherwise
+ * null. Directories are listed parents first.
+ */
+function provenCheckout(target: string, tracked: TrackedPaths, adminDirs: string[]): ProvenCheckout | null {
+  const proven: ProvenCheckout = { files: [], directories: [] };
+  let seen = 0;
+  const walk = (directory: string, relative: string): boolean => {
+    for (const name of readdirSync(directory)) {
+      seen += 1;
+      if (seen > MAX_CLEANUP_ENTRIES) return false;
+      const full = path.join(directory, name);
+      const entry = relative ? `${relative}/${name}` : name;
+      const info = lstatSync(full);
+      if (!relative && name === ".git") {
+        if (!info.isFile() || !gitFilePointsAt(full, adminDirs)) return false;
+        proven.files.push(full);
+        continue;
+      }
+      const mode = tracked.files.get(entry);
+      if (info.isDirectory()) {
+        if (!tracked.directories.has(entry)) return false;
+        proven.directories.push(full);
+        if (!walk(full, entry)) return false;
+      } else if (info.isSymbolicLink()) {
+        if (mode !== "120000") return false;
+        proven.files.push(full);
+      } else if (info.isFile()) {
+        // A symlink is a plain file where the filesystem has none (core.symlinks=false).
+        if (mode !== "100644" && mode !== "100755" && mode !== "120000") return false;
+        proven.files.push(full);
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  try {
+    return walk(target, "") ? proven : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Unlinks the proven files, then removes the folders that are empty by then (deepest first), and `ownFolder` itself. */
+function removeProvenCheckout(proven: ProvenCheckout, ownFolder: string | null): void {
+  for (const file of proven.files) {
+    try {
+      unlinkSync(file);
+    } catch {
+      // Gone already, or not removable: the folder then stays.
+    }
+  }
+  for (const directory of [...proven.directories].reverse().concat(ownFolder ? [ownFolder] : [])) {
+    try {
+      rmdirSync(directory);
+    } catch {
+      // Not empty (something was added meanwhile) or gone: left as it is.
+    }
+  }
+}
+
+/** A `.git` file (not a folder or link) whose `gitdir:` line names one of `adminDirs`. */
+function gitFilePointsAt(gitFile: string, adminDirs: string[]): boolean {
+  try {
+    if (!lstatSync(gitFile).isFile()) return false;
+    const match = /^gitdir: (.+)$/m.exec(readFileSync(gitFile, "utf8"));
+    if (!match?.[1]) return false;
+    const recorded = path.resolve(path.dirname(gitFile), match[1].trim());
+    return adminDirs.some((adminDir) => samePath(recorded, adminDir) || samePath(canonicalPathOrSelf(recorded), canonicalPathOrSelf(adminDir)));
+  } catch {
+    return false;
   }
 }
 

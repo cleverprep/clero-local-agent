@@ -829,7 +829,7 @@ export function inputSchemaForTool(tool: string): JsonSchema {
           project: stringSchema("Preferred project key/name from workspace.list_projects. Use this instead of inventing absolute paths."),
           cwd: stringSchema("The person's folder in the repository the worktree belongs to."),
           path: stringSchema("Absolute path of a worktree inside the repository's managed .clero-worktrees directory."),
-          force: booleanSchema("Remove even with uncommitted or unpushed work, after local approval. Defaults to false. The branch is always kept."),
+          force: booleanSchema("Remove even with uncommitted or unpushed work or initialized submodules, after local approval. Defaults to false. The branch is always kept; commits no branch holds (a detached HEAD) are kept under refs/clero/removed/, named by the result's saved_ref."),
           approval_token: stringSchema("Internal one-time approval token supplied by Clero after explicit user confirmation.")
         },
         ["path"]
