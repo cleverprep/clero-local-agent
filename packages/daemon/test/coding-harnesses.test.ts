@@ -205,6 +205,36 @@ test("continue_session without provider stays on the harness that owns the sessi
   );
 });
 
+test("an explicit provider that conflicts with the harness owning a named provider session is refused", async () => {
+  const { router, created } = fakeCodingRouter();
+  router.configure("codex", ["codex", "claude-code"]);
+  await router.startTask({ prompt: "warm codex" }, codingContext);
+  await router.startTask({ prompt: "warm claude", provider: "claude-code" }, codingContext);
+  const [codex, claude] = created;
+  codex!.sessions.set("agent-1:/p", { providerSessionId: "thread-1", cwd: "/p", updatedAt: "2026-01-01T00:00:00.000Z" });
+
+  await assert.rejects(
+    router.startTask({ prompt: "more", continue_session: true, provider_session_id: "thread-1", provider: "claude-code" }, codingContext),
+    (error: any) => error.errorCode === "invalid_arguments" &&
+      /belongs to the codex harness/.test(error.message) && /claude-code/.test(error.message)
+  );
+  assert.equal(claude!.started.length, 1, "Claude Code never received the Codex session id");
+
+  // Naming the owner, or no provider at all, continues on the owner.
+  const named = await router.startTask({ prompt: "more", continue_session: true, provider_session_id: "thread-1", provider: "codex" }, codingContext);
+  assert.equal(named.provider, "codex");
+  const unnamed = await router.startTask({ prompt: "more", continue_session: true, provider_session_id: "thread-1" }, codingContext);
+  assert.equal(unnamed.provider, "codex");
+  // An id no harness knows goes to the harness named.
+  const unknown = await router.startTask({ prompt: "more", continue_session: true, provider_session_id: "lost", provider: "claude-code" }, codingContext);
+  assert.equal(unknown.provider, "claude-code");
+  // A session key only selects each harness's own stored session, so another
+  // harness named explicitly continues or starts its own (no id crosses over).
+  const byKey = await router.startTask({ prompt: "more", project: "/p", continue_session: true, provider: "claude-code" }, codingContext);
+  assert.equal(byKey.provider, "claude-code");
+  assert.equal(claude!.started.at(-1)?.provider_session_id, undefined);
+});
+
 test("changing coding harness settings keeps running tasks on their original adapter", async () => {
   const settings: Partial<Record<CodingAgentProvider, string>> = { codex: "model-a" };
   const { router, created } = fakeCodingRouter(settings);

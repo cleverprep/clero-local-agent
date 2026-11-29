@@ -44,7 +44,9 @@ import {
 import {
   detectCodingHarnesses,
   harnessDetectionAuditMetadata,
+  harnessDetectionGeneration,
   harnessDetectionInput,
+  invalidateCodingHarnessDetection,
   stopCodingHarnessDetection
 } from "@clero-local-agent/coding-agents";
 import {
@@ -409,6 +411,15 @@ export class CodingAgentRouter implements CodingAgentAdapter {
         provider,
         warning: `The previous coding session for this project belonged to the ${owner.provider} harness, which is not enabled on this computer; started a new ${provider} session instead.`
       };
+    }
+    // A named provider session id is passed to the harness as is: never hand
+    // one harness's session to another.
+    if (owner && explicit && explicit !== owner.provider && stringArg(args, "provider_session_id")) {
+      throw new ToolExecutionError(
+        "invalid_arguments",
+        `This coding session belongs to the ${owner.provider} harness and cannot be continued with the ${explicit} harness. Omit provider to continue it on ${owner.provider}, or start a new session.`,
+        { provider: explicit, session_provider: owner.provider, enabled_providers: this.enabledProviders, default_provider: this.defaultProvider }
+      );
     }
     // Sessions no harness knows (e.g. a provider_session_id from before a
     // restart) continue on the default harness, as before.
@@ -1189,10 +1200,12 @@ export class LocalRuntimeDaemon {
       case "detect_coding_agents":
         // Fixed probes only; no CLI output or error text goes into the answer or the audit record.
         try {
+          // Taken before the await: a stop or configuration change meanwhile refuses the request.
+          const generation = harnessDetectionGeneration();
           const configured = this.options.codingAgentConfiguration
             ? await this.options.codingAgentConfiguration.get()
             : undefined;
-          const report = await detectCodingHarnesses(harnessDetectionInput(configured, this.options.capabilities?.codex));
+          const report = await detectCodingHarnesses(harnessDetectionInput(configured, this.options.capabilities?.codex), { generation });
           this.auditLogger.record({
             at: new Date().toISOString(),
             event: "coding_harness_detection",
@@ -1249,6 +1262,7 @@ export class LocalRuntimeDaemon {
           }
           const saved = await this.options.codingAgentConfiguration.set(input);
           this.applyCodingAgentConfiguration(saved);
+          invalidateCodingHarnessDetection();
           this.sendHeartbeat();
           return okControlResult(
             message.request_id,

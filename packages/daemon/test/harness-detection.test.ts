@@ -133,7 +133,7 @@ async function withDirectory(run: (directory: string) => Promise<void>): Promise
 
 function recordingDaemon(directory: string, options: {
   codex: NonNullable<LocalRuntimeCapabilityOptions["codex"]>;
-  configuration?: () => JsonObject;
+  configuration?: () => JsonObject | Promise<JsonObject>;
 }) {
   const logs: unknown[] = [];
   const audit: unknown[] = [];
@@ -393,5 +393,62 @@ test("stopping the daemon ends a running detection's probes and still answers it
     const answer = sent.find((message: any) => message.request_id === "detect-stop");
     assert.ok(answer, "the detection settled and was answered");
     assert.equal(answer.result.harnesses[0].checks.version, "timeout");
+  });
+});
+
+test("a daemon stopped while detection awaits its configuration starts nothing and answers tool_failed", async () => {
+  await withDirectory(async directory => {
+    const missing = path.join(directory, "missing", "x");
+    const codex = await writeFakeCli(directory, "await/codex", { "--version": { stdout: "codex-cli 0.167.0\n" } });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const { runtime, daemon, sent } = recordingDaemon(directory, {
+      codex: { enabled: true, provider: "codex" },
+      configuration: async () => {
+        await gate;
+        return { enabled: true, provider: "codex", providers: ["codex"], command: codex.path, claude_command: missing, antigravity_command: missing, cursor_command: missing };
+      }
+    });
+    runtime.enqueueMessage({ type: "control_request", request_id: "detect-late", action: "detect_coding_agents", arguments: {} });
+    await sleep(50);
+    await daemon.stop();
+    release();
+    const until = Date.now() + 5_000;
+    while (!sent.some((message: any) => message.request_id === "detect-late") && Date.now() < until) await sleep(20);
+    const answer = sent.find((message: any) => message.request_id === "detect-late");
+    assert.equal(answer?.status, "error");
+    assert.equal(answer?.error_code, "tool_failed");
+    assert.equal(answer?.message, "Harness detection failed.");
+    assert.deepEqual(await codex.runs(), [], "nothing ran after the stop");
+  });
+});
+
+test("switching coding off during a detection stops its probes, refuses it, and nothing more runs under the old settings", async () => {
+  await withDirectory(async directory => {
+    const missing = path.join(directory, "missing", "x");
+    const pidFile = path.join(directory, "codex.pid");
+    const codex = await writeFakeCli(directory, "switch/codex", {
+      "--version": { before: `echo $$ > '${pidFile}'\n    exec sleep 60` },
+      "--help": { stdout: "Commands:\n  login             Manage login\n" },
+      "login status": { stdout: "Logged in using ChatGPT\n" }
+    });
+    const { runtime, sent, deliver } = recordingDaemon(directory, {
+      codex: { enabled: true, provider: "codex", command: codex.path, claudeCommand: missing, antigravityCommand: missing, cursorCommand: missing },
+      configuration: () => ({ provider: "codex", providers: ["codex"], command: codex.path, claude_command: missing, antigravity_command: missing, cursor_command: missing })
+    });
+    runtime.enqueueMessage({ type: "control_request", request_id: "detect-old", action: "detect_coding_agents", arguments: {} });
+    const pid = await readPid(pidFile);
+    const set = await runtime.handleControlRequest({ type: "control_request", request_id: "set-off", action: "set_coding_agent_config", arguments: { enabled: false } });
+    assert.equal(set.status, "ok");
+    const until = Date.now() + 5_000;
+    while ((alive(pid) || !sent.some((message: any) => message.request_id === "detect-old")) && Date.now() < until) await sleep(20);
+    assert.equal(alive(pid), false, "the probe was stopped");
+    const answer = sent.find((message: any) => message.request_id === "detect-old");
+    assert.equal(answer?.error_code, "tool_failed");
+    assert.equal(answer?.message, "Harness detection failed.");
+    const next = await deliver({ type: "control_request", request_id: "detect-new", action: "detect_coding_agents", arguments: {} });
+    assert.equal(next.status, "ok");
+    assert.deepEqual(next.result.harnesses[0].checks, SKIPPED, "coding is off now");
+    assert.deepEqual(await codex.runs(), ["--version"], "no later step ran under the old settings");
   });
 });

@@ -7,11 +7,14 @@ import {
   HARNESS_DETECTION_LIMITS,
   HARNESS_EXECUTABLE_NAMES,
   HARNESS_PROBES,
+  bareLookupDependsOnTask,
   detectCodingHarnesses,
   helpListsCommand,
   parseHarnessModels,
   parseHarnessSignIn,
   parseHarnessVersion,
+  harnessDetectionGeneration,
+  invalidateCodingHarnessDetection,
   stopCodingHarnessDetection,
   type HarnessDetectionInput,
   type HarnessDetectionOptions,
@@ -436,6 +439,30 @@ test("no account data, token or hidden text from a model list line reaches the r
   }
 });
 
+test("a model label holding a credential-shaped word is replaced by the id", () => {
+  const labels = [
+    fake("s", "k-", "proj-", "AbCdEf123"),
+    fake("Key (s", "k-", "abc123)"),
+    fake("AK", "IA", "ABCD1234"),
+    fake("ya", "29.", "abcdef"),
+    fake("e", "yJ", "abc.def"),
+    fake("xo", "xb-", "12345"),
+    fake("gl", "pat-", "abc123"),
+    fake("AI", "za", "Sy0123"),
+    "Run 12345678901",
+    fake("abcdefghij", "0123456789")
+  ];
+  const lines = labels.map((label, index) => `model-${index}\t${label}`).join("\n");
+  assert.deepEqual(parseHarnessModels(lines), labels.map((_, index) => ({ id: `model-${index}`, label: `model-${index}` })));
+  // Ordinary labels, a 19-character run and 9 digits are still kept, as for ids.
+  assert.deepEqual(parseHarnessModels("a\tClaude 4.5 Sonnet (1M)\nb\tGPT-OSS 120B (Medium)\nc\tabcdefghij012345678\nd\tBuild 123456789\n"), [
+    { id: "a", label: "Claude 4.5 Sonnet (1M)" },
+    { id: "b", label: "GPT-OSS 120B (Medium)" },
+    { id: "c", label: "abcdefghij012345678" },
+    { id: "d", label: "Build 123456789" }
+  ]);
+});
+
 test("no parser does quadratic work on a 256 KB line", () => {
   const timed = (label: string, run: () => unknown) => {
     const started = performance.now();
@@ -454,6 +481,20 @@ test("no parser does quadratic work on a 256 KB line", () => {
     timed(`models, many lines ${JSON.stringify(character)}`, () => parseHarnessModels(lines));
     timed(`sign-in, many lines ${JSON.stringify(character)}`, () => parseHarnessSignIn("text", lines, lines, 0));
   }
+});
+
+test("a missing bare name is unknown only when PATH has a relative or empty entry, on Windows too", () => {
+  // Windows cannot run here; the decision is a pure function of the platform.
+  assert.equal(bareLookupDependsOnTask("codex", { Path: "C:\\Tools;C:\\Windows\\System32" }, "win32"), false, "all absolute: not installed");
+  assert.equal(bareLookupDependsOnTask("codex", { Path: "\"C:\\Program Files\\Tools\";C:\\Windows" }, "win32"), false);
+  assert.equal(bareLookupDependsOnTask("codex", { Path: "C:\\Tools;bin" }, "win32"), true);
+  assert.equal(bareLookupDependsOnTask("codex", { PATH: "C:\\Tools;" }, "win32"), true, "an empty entry");
+  assert.equal(bareLookupDependsOnTask("codex", {}, "win32"), false);
+  assert.equal(bareLookupDependsOnTask("C:\\Tools\\codex.exe", { Path: "bin" }, "win32"), false, "not a bare name");
+  assert.equal(bareLookupDependsOnTask("codex", { PATH: "/usr/bin:/bin" }, "darwin"), false);
+  assert.equal(bareLookupDependsOnTask("codex", { PATH: "/usr/bin:bin" }, "linux"), true);
+  assert.equal(bareLookupDependsOnTask("codex", { PATH: "/usr/bin:" }, "darwin"), true);
+  assert.equal(bareLookupDependsOnTask("/opt/codex", { PATH: "bin" }, "darwin"), false);
 });
 
 test("installed, not installed and task-relative commands; enabled follows the configured list", async () => {
@@ -521,19 +562,30 @@ test("only an enabled harness whose own executable sits in an absolute location 
       assert.deepEqual(await fake.runs(), []);
     }
 
-    // A bare name is looked up only in absolute PATH entries, never in a relative one.
+    // A bare name is looked up only in absolute PATH entries, never in a relative
+    // one. Not found there while PATH has a relative (or empty) entry, the answer
+    // depends on each task's folder: unknown, not "not installed".
     const relative = await writeFakeCli(directory, "bin/codex", replies);
+    const empty = path.join(directory, "empty");
+    await mkdir(empty);
     const previous = process.cwd();
     process.chdir(directory);
     try {
-      const report = await detect(
+      for (const pathValue of ["bin", `${empty}${path.delimiter}bin`, `${empty}${path.delimiter}`]) {
+        const report = await detect(
+          input({ claude: missing, antigravity: missing, cursor: missing }),
+          { env: { PATH: pathValue, HOME: directory }, homeDirectory: directory }
+        );
+        assert.deepEqual(harness(report, "codex"), {
+          provider: "codex", enabled: true, installed: null, command: "codex", path: null,
+          version: null, sign_in: "unknown", models: null, checks: SKIPPED
+        }, `PATH=${pathValue}`);
+      }
+      const absoluteOnly = await detect(
         input({ claude: missing, antigravity: missing, cursor: missing }),
-        { env: { PATH: "bin", HOME: directory }, homeDirectory: directory }
+        { env: { PATH: empty, HOME: directory }, homeDirectory: directory }
       );
-      assert.deepEqual(harness(report, "codex"), {
-        provider: "codex", enabled: true, installed: false, command: "codex", path: null,
-        version: null, sign_in: "unknown", models: null, checks: SKIPPED
-      });
+      assert.equal(harness(absoluteOnly, "codex").installed, false, "only absolute entries: a plain not installed");
     } finally {
       process.chdir(previous);
     }
@@ -763,6 +815,27 @@ test("a CLI that exits within its limit is no timeout when a helper keeps its pi
   });
 });
 
+test("a helper a probe leaves behind with its output redirected is ended when the probe exits", async () => {
+  await withDirectory(async directory => {
+    const missing = path.join(directory, "missing", "x");
+    const helperPid = path.join(directory, "helper.pid");
+    const helpPid = path.join(directory, "help.pid");
+    const codex = await writeFakeCli(directory, "redirect/codex", {
+      "--version": { before: `sleep 60 > /dev/null 2>&1 &\n    echo $! > '${helperPid}'`, stdout: "codex-cli 0.167.0\n" },
+      "--help": { before: `echo $$ > '${helpPid}'\n    exec sleep 60` }
+    });
+    const running = detect(input({ codex: codex.path, claude: missing, antigravity: missing, cursor: missing }), { limits: { helpMs: 30_000 } });
+    const helper = await readPid(helperPid);
+    const help = await readPid(helpPid);
+    assert.equal(alive(helper), false, "gone once the version probe exited, before the detection settled");
+    stopCodingHarnessDetection();
+    const report = await running;
+    assert.equal(harness(report, "codex").version, "0.167.0");
+    assert.equal(await processGone(help), true);
+    assert.equal(alive(helper), false);
+  });
+});
+
 test("the detection deadline stops running probes and skips the steps not started", async () => {
   await withDirectory(async directory => {
     const missing = path.join(directory, "missing", "x");
@@ -964,5 +1037,31 @@ test("stopping detection ends its probes, settles the running detection and star
     assert.equal(await processGone(pid), true);
     // Detection still works afterwards.
     assert.equal(harness(await detect(input({ codex: other.path, claude: missing, antigravity: missing, cursor: missing })), "codex").version, "0.167.0");
+  });
+});
+
+test("a configuration change invalidates the running detection: its probes stop, it and the waiting request are refused, the next one runs", async () => {
+  await withDirectory(async directory => {
+    const missing = path.join(directory, "missing", "x");
+    const pidFile = path.join(directory, "slow.pid");
+    const slow = await writeFakeCli(directory, "invalidate/codex", {
+      "--version": { before: `echo $$ > '${pidFile}'\n    exec sleep 60` },
+      "--help": { stdout: CODEX_HELP }
+    });
+    const other = await writeFakeCli(directory, "invalidate-other/codex", { "--version": { stdout: "codex-cli 0.167.0\n" } });
+    const running = detect(input({ codex: slow.path, claude: missing, antigravity: missing, cursor: missing }), { limits: { versionMs: 30_000 } });
+    const waiting = detect(input({ codex: other.path, claude: missing, antigravity: missing, cursor: missing }));
+    const pid = await readPid(pidFile);
+    const generation = harnessDetectionGeneration();
+    invalidateCodingHarnessDetection();
+    await assert.rejects(running);
+    await assert.rejects(waiting);
+    assert.equal(await processGone(pid), true);
+    assert.deepEqual(await slow.runs(), ["--version"], "no later step started");
+    assert.deepEqual(await other.runs(), [], "the waiting input never ran");
+    // A request taken before the change is refused; one taken now runs.
+    await assert.rejects(detect(input({ codex: other.path, claude: missing, antigravity: missing, cursor: missing }), { generation }));
+    const fresh = await detect(input({ codex: other.path, claude: missing, antigravity: missing, cursor: missing }), { generation: harnessDetectionGeneration() });
+    assert.equal(harness(fresh, "codex").version, "0.167.0");
   });
 });

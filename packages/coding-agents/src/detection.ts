@@ -92,6 +92,11 @@ export type HarnessDetectionOptions = {
   homeDirectory?: string;
   /** Default HARNESS_DETECTION_REUSE_MS; 0 always runs afresh. */
   reuseWindowMs?: number;
+  /**
+   * harnessDetectionGeneration() when the request was taken: a stop or a
+   * configuration change since then refuses the request instead of running it.
+   */
+  generation?: number;
 };
 
 type SignInFormat = "json" | "text";
@@ -204,10 +209,18 @@ type DetectionJob = {
 
 // At most one detection runs in this process, with at most one waiting; the
 // waiting one always carries the most recent request's input.
-let runningDetection: { key: string; promise: Promise<HarnessDetectionReport>; controller: AbortController } | null = null;
+let runningDetection: { key: string; promise: Promise<HarnessDetectionReport>; controller: AbortController; invalidated: boolean } | null = null;
 let waitingDetection: { job: DetectionJob; deferred: Deferred; halted: boolean } | null = null;
 let lastDetection: { key: string; finishedAt: number; reuseWindowMs: number; report: HarnessDetectionReport } | null = null;
 let exitHookInstalled = false;
+let detectionGeneration = 0;
+
+const INVALIDATED = "Harness detection was stopped or its configuration changed.";
+
+/** Changes whenever detection is stopped or invalidated; see HarnessDetectionOptions.generation. */
+export function harnessDetectionGeneration(): number {
+  return detectionGeneration;
+}
 
 /**
  * Probes the four harnesses in parallel (one harness's steps in order:
@@ -220,6 +233,9 @@ export function detectCodingHarnesses(
   options: HarnessDetectionOptions = {}
 ): Promise<HarnessDetectionReport> {
   installExitHook();
+  if (options.generation !== undefined && options.generation !== detectionGeneration) {
+    return Promise.reject(new Error(INVALIDATED));
+  }
   const env = options.env ?? process.env;
   const limits = detectionLimits(options.limits);
   const homeDirectory = options.homeDirectory ?? os.homedir();
@@ -251,8 +267,28 @@ export function detectCodingHarnesses(
  * process. Called when the daemon stops and when this process exits.
  */
 export function stopCodingHarnessDetection(): void {
+  detectionGeneration += 1;
   runningDetection?.controller.abort();
   if (waitingDetection) waitingDetection.halted = true;
+  for (const probe of [...activeProbes]) probe.stop();
+}
+
+/**
+ * Called when the coding configuration changes: the running detection's
+ * probes are stopped (no later step starts under the old settings) and it is
+ * refused, as is a waiting request and any request taken before the change.
+ * The next request runs with the new configuration.
+ */
+export function invalidateCodingHarnessDetection(): void {
+  detectionGeneration += 1;
+  lastDetection = null;
+  if (runningDetection) {
+    runningDetection.invalidated = true;
+    runningDetection.controller.abort();
+  }
+  const waiting = waitingDetection;
+  waitingDetection = null;
+  waiting?.deferred.reject(new Error(INVALIDATED));
   for (const probe of [...activeProbes]) probe.stop();
 }
 
@@ -265,8 +301,19 @@ function installExitHook(): void {
 function startDetection(job: DetectionJob, halted: boolean): Promise<HarnessDetectionReport> {
   const controller = new AbortController();
   if (halted) controller.abort();
-  const promise = runDetection(job, controller.signal);
-  runningDetection = { key: job.key, promise, controller };
+  let invalidated = false;
+  const promise = runDetection(job, controller.signal).then(report => {
+    if (invalidated) throw new Error(INVALIDATED);
+    return report;
+  });
+  const running = {
+    key: job.key,
+    promise,
+    controller,
+    get invalidated() { return invalidated; },
+    set invalidated(value: boolean) { invalidated = value; }
+  };
+  runningDetection = running;
   const settle = (report: HarnessDetectionReport | null) => {
     if (runningDetection?.promise === promise) runningDetection = null;
     if (report && !halted) {
@@ -299,7 +346,8 @@ function harnessPlans(input: HarnessDetectionInput, env: NodeJS.ProcessEnv): Har
   // A bare name is looked up only in absolute PATH entries: never in the
   // daemon's current folder or a relative PATH entry.
   return detectCodingAgents(input, { env: withPathEntries(env, absoluteEntries, windows) }).map(agent => {
-    const unanswerable = isTaskRelativeCommand(agent.command, windows);
+    const unanswerable = isTaskRelativeCommand(agent.command, windows) ||
+      (!agent.installed && bareLookupDependsOnTask(agent.command, env, process.platform));
     const enabled = input.codingEnabled === true && providers.includes(agent.provider);
     const installed = unanswerable ? null : agent.installed;
     const resolved = unanswerable ? null : agent.path;
@@ -367,6 +415,33 @@ function absolutePathEntries(env: NodeJS.ProcessEnv, windows: boolean): string[]
     .map(entry => windows ? entry.trim().replace(/^"(.*)"$/, "$1") : entry)
     .filter(entry => entry !== "" && paths.isAbsolute(entry))
     .map(entry => normalizedDirectory(entry, windows));
+}
+
+/**
+ * Whether a bare command name not found in the absolute PATH entries could
+ * still be found by a task: only through a relative (or empty) PATH entry,
+ * which a task resolves in its own folder, on any platform. On Windows spawn
+ * also searches the task's own folder; an executable placed there is not seen
+ * by detection.
+ */
+export function bareLookupDependsOnTask(
+  command: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  const windows = platform === "win32";
+  return !hasPathSeparator(command.trim(), windows) && hasRelativePathEntry(env, windows);
+}
+
+function hasRelativePathEntry(env: NodeJS.ProcessEnv, windows: boolean): boolean {
+  const paths = windows ? path.win32 : path.posix;
+  const key = pathKeys(env, windows)[0];
+  const value = key ? env[key] : undefined;
+  if (!value) return false;
+  return value
+    .split(windows ? ";" : ":")
+    .map(entry => windows ? entry.trim().replace(/^"(.*)"$/, "$1") : entry)
+    .some(entry => entry === "" || !paths.isAbsolute(entry));
 }
 
 function normalizedDirectory(directory: string, windows: boolean): string {
@@ -652,9 +727,10 @@ function runProbe(file: string, args: readonly string[], options: ProbeRunOption
       }
       // It exited within its limit: a helper holding the pipes cannot turn that into a timeout.
       clearTimeout(limitTimer);
+      // Whatever it left in its process group (a helper holding the pipes or
+      // with its output redirected) is ended now, before the run settles.
+      if (!windows) signalProcessTree(child, "SIGKILL");
       drainTimer = setTimeout(() => {
-        // A helper the CLI left in its process group still holds the pipes: end it.
-        if (!windows) signalProcessTree(child, "SIGKILL");
         destroyPipes();
         finish("exited");
       }, PIPE_DRAIN_MS);
@@ -890,5 +966,8 @@ function isModelId(id: string): boolean {
 
 function modelLabel(raw: string, id: string): string {
   const label = raw.replace(/ {2,}/g, " ").trim().replace(MODEL_MARKER, "").trim();
-  return label && MODEL_LABEL.test(label) && !LONG_LABEL_WORD.test(label) ? label : id;
+  if (!label || !MODEL_LABEL.test(label) || LONG_LABEL_WORD.test(label)) return id;
+  // The id's credential rules, per word.
+  if (LONG_ALPHANUMERIC_RUN.test(label) || LONG_DIGIT_RUN.test(label)) return id;
+  return label.split(" ").some(word => CREDENTIAL_PREFIX.test(word.replace(/^\(+/, ""))) ? id : label;
 }
