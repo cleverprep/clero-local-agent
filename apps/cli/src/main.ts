@@ -582,6 +582,7 @@ async function runDaemon(args: CliArgs, runtimeConfig: LocalRuntimeConfig, confi
     ),
     browserViewport: browserViewportFromInputs(args, runtimeConfig, Boolean(browserHeadless)),
     agentsSyncPath: defaultAgentsSyncPath(configPath),
+    stateDirectory: path.dirname(configPath),
     daemonVersion: CONNECTOR_VERSION,
     codingAgentConfiguration: {
       get: () => codingAgentConfigFromRuntimeConfig(runtimeConfig),

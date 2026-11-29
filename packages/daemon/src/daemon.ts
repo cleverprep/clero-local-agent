@@ -93,6 +93,7 @@ import { LeaseManager } from "./lease-manager.ts";
 import { ConsoleLogger, type Logger } from "./logger.ts";
 import { RuntimeWebSocketClient } from "./websocket-client.ts";
 import { saveAgentsSyncSnapshot } from "./runtime-config.ts";
+import { CodingTurnTracker, codingStateScope, isCompletionAckMessage, type CodingTurnLimits } from "./coding-turns.ts";
 
 export type LocalRuntimeDaemonOptions = {
   wsUrl: string;
@@ -107,6 +108,10 @@ export type LocalRuntimeDaemonOptions = {
   browserChannel?: "chromium" | "chrome" | "chrome-beta" | "msedge";
   browserViewport?: BrowserViewport;
   agentsSyncPath?: string;
+  /** Holds the coding outbox and the registry of running turns; without it both stay in memory. */
+  stateDirectory?: string;
+  /** Outbox and reconcile bounds; tests use small ones. */
+  codingTurnLimits?: Partial<CodingTurnLimits>;
   logger?: Logger;
   auditLogger?: AuditLogger;
   interactiveApprovals?: boolean;
@@ -538,6 +543,7 @@ export class LocalRuntimeDaemon {
   private filesystemMcpClient: FilesystemMcpClient | null = null;
   private codingAgentAdapter: CodingAgentRouter | null = null;
   private codingAgentTools: CodingAgentTools | null = null;
+  private readonly codingTurns: CodingTurnTracker;
 
   constructor(options: LocalRuntimeDaemonOptions) {
     this.options = options;
@@ -547,6 +553,14 @@ export class LocalRuntimeDaemon {
       url: options.wsUrl,
       token: options.token,
       logger: this.logger
+    });
+    this.codingTurns = new CodingTurnTracker({
+      stateDirectory: options.stateDirectory,
+      scope: codingStateScope(options.wsUrl, options.token),
+      limits: options.codingTurnLimits,
+      logger: this.logger,
+      send: message => this.websocket.send(message),
+      getStatus: taskId => this.codingAgentAdapter!.getStatus(taskId)
     });
 
     this.registerTools();
@@ -563,6 +577,7 @@ export class LocalRuntimeDaemon {
       this.stopHeartbeat();
       this.stopConnectionRefresh();
     });
+    await this.codingTurns.recoverAfterRestart();
     await this.websocket.start();
   }
 
@@ -588,11 +603,12 @@ export class LocalRuntimeDaemon {
   private enqueueMessage(message: unknown): void {
     // Harness detection reads the configuration and runs its own bounded
     // processes; it touches no daemon state and must not delay tool calls.
-    if (isApprovalResponseMessage(message)
+    // A completion ack only forgets a kept completion.
+    if (isApprovalResponseMessage(message) || isCompletionAckMessage(message)
         || (isControlRequestMessage(message) && message.action === "detect_coding_agents")) {
       this.handleMessage(message).catch((error: unknown) => {
         const detail = error instanceof Error ? error.message : String(error);
-        this.logger.error("failed to handle approval response or harness detection", { error: detail });
+        this.logger.error("failed to handle approval response, completion ack or harness detection", { error: detail });
       });
       return;
     }
@@ -615,6 +631,7 @@ export class LocalRuntimeDaemon {
       });
       this.sendHello();
       this.flushPendingRuntimeMessages();
+      this.codingTurns.connected(message.session_id);
       this.startHeartbeat();
       this.startConnectionRefresh();
       return;
@@ -640,6 +657,11 @@ export class LocalRuntimeDaemon {
 
     if (isBackendErrorMessage(message)) {
       this.handleBackendError(message);
+      return;
+    }
+
+    if (isCompletionAckMessage(message)) {
+      this.codingTurns.acknowledge(message.task_id);
       return;
     }
 
@@ -674,6 +696,7 @@ export class LocalRuntimeDaemon {
         result
       });
       this.sendRuntimeMessage(result);
+      this.codingTurns.afterToolResult(message.request_id);
       return;
     }
 
@@ -846,6 +869,10 @@ export class LocalRuntimeDaemon {
     message: RuntimeMessage,
     options: { queueOnFailure?: boolean } = {}
   ): void {
+    // Coding turn messages that cannot be sent go to the outbox instead.
+    if (this.codingTurns.deliver(message)) {
+      return;
+    }
     try {
       this.websocket.send(message);
     } catch (error: unknown) {
@@ -968,7 +995,8 @@ export class LocalRuntimeDaemon {
         cursor_chat_id: task.cursor_chat_id ?? null
       }
     };
-    this.sendLocalTaskCompletion(message);
+    // stop() leaves harnesses running here, so no completion is caused by a stop; the next start reports them.
+    this.sendLocalTaskCompletion(this.codingTurns.stampCompletion(message, false));
   }
 
   private sendCodingTaskEvent(task: CodingTask, event: CodingTaskEvent, text: string): void {
@@ -1010,20 +1038,16 @@ export class LocalRuntimeDaemon {
       event: normalizedEvent
     };
 
-    try {
-      this.sendRuntimeMessage(message, { queueOnFailure: false });
-    } catch (error: unknown) {
-      this.logger.debug("skipped live coding event while websocket is unavailable", {
-        taskId: task.task_id,
-        eventIndex: event.index,
-        error: error instanceof Error ? error.message : String(error)
-      });
-    }
+    this.sendRuntimeMessage(this.codingTurns.stampEvent(message));
   }
 
   private handleBackendError(message: BackendErrorMessage): void {
     if (message.error_code === "not_found" && message.task_id && this.retryLocalTaskCompletion(message.task_id)) {
       return;
+    }
+    // A kept coding completion the server does not know, with no retry left.
+    if (message.error_code === "not_found" && message.task_id) {
+      this.codingTurns.dropCompletion(message.task_id);
     }
 
     this.logger.warn("local runtime backend error", {
@@ -1075,7 +1099,8 @@ export class LocalRuntimeDaemon {
         taskId,
         attempts: pending.retryCount + 1
       });
-      return true;
+      // Not handled here: the caller drops a kept coding completion on not_found.
+      return false;
     }
 
     pending.retryCount += 1;
@@ -1378,7 +1403,7 @@ export class LocalRuntimeDaemon {
       }
     }
     if (this.options.capabilities?.codex?.enabled !== false) {
-      for (const definition of codingAgentTools.definitions()) {
+      for (const definition of this.codingTurns.toolDefinitions(codingAgentTools.definitions())) {
         this.registry.register(definition);
       }
     }
@@ -1431,7 +1456,7 @@ export class LocalRuntimeDaemon {
     const runnable = this.runnableCodingProviders();
     this.codingAgentAdapter?.configure(runnable.provider, runnable.providers);
 
-    const definitions = this.codingAgentTools?.definitions() ?? [];
+    const definitions = this.codingTurns.toolDefinitions(this.codingAgentTools?.definitions() ?? []);
     if (nextConfig.enabled !== false) {
       for (const definition of definitions) {
         if (!this.registry.has(definition.name)) {
@@ -1502,6 +1527,7 @@ export class LocalRuntimeDaemon {
         }
       },
       onTaskEvent: (task: CodingTask, event: CodingTaskEvent) => {
+        this.codingTurns.observe(task);
         const text = codingTaskEventText(event);
         if (!text && event.source !== "process") {
           return;

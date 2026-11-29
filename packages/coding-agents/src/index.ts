@@ -118,6 +118,8 @@ export type CodingTask = {
   antigravity_log_file?: string;
   antigravity_log_start_byte?: number;
   cursor_chat_id?: string;
+  /** The harness process id while it runs, for the daemon's registry of running turns. */
+  pid?: number | null;
 };
 
 /**
@@ -559,6 +561,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       provider_session_id: sessionPlan.providerSessionId,
       codex_thread_id: sessionPlan.providerSessionId,
       process: child,
+      pid: child.pid ?? null,
       events: [],
       nextEventIndex: 0,
       stdoutBuffer: "",
@@ -1014,6 +1017,7 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
       antigravity_log_file: antigravityLogFile,
       antigravity_log_start_byte: antigravityLogStartByte,
       process: child,
+      pid: child.pid ?? null,
       events: [],
       nextEventIndex: 0,
       stdoutBuffer: "",
@@ -1492,6 +1496,7 @@ export class CursorCliAdapter implements CodingAgentAdapter {
       provider_session_id: sessionPlan.providerSessionId,
       cursor_chat_id: sessionPlan.providerSessionId,
       process: child,
+      pid: child.pid ?? null,
       events: [],
       nextEventIndex: 0,
       stdoutBuffer: "",
@@ -1991,6 +1996,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       provider_session_id: sessionPlan.providerSessionId,
       claude_session_id: sessionPlan.providerSessionId,
       process: child,
+      pid: child.pid ?? null,
       events: [],
       nextEventIndex: 0,
       stdoutBuffer: "",
