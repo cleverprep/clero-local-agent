@@ -120,6 +120,8 @@ export type CodingTask = {
   cursor_chat_id?: string;
   /** The harness process id while it runs, for the daemon's registry of running turns. */
   pid?: number | null;
+  /** Why a failed turn failed, when it is known: a resumed Codex thread held by another writer (the Codex app). */
+  failure_code?: "session_in_use";
 };
 
 /**
@@ -602,6 +604,9 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       task.exit_code = code;
       if (task.status !== "cancelled") {
         task.status = this.statusFromExit(task, code);
+      }
+      if (task.status === "failed" && code !== 0 && task.resumed_session && task.stderr.includes("already has an active writer")) {
+        task.failure_code = "session_in_use";
       }
       task.finished_at = new Date().toISOString();
       task.process = null;
@@ -3306,3 +3311,4 @@ function appendBounded(current: string, addition: string, maxBytes: number): str
 }
 
 export * from "./detection.ts";
+export * from "./open-in-app.ts";

@@ -144,9 +144,16 @@ function input(commands: { codex?: string; claude?: string; antigravity?: string
   };
 }
 
+/** A Mac without either desktop app: Codex and Claude Code report it missing, the others unknown. */
+const NO_DESKTOP_APPS: HarnessDetectionOptions["desktopApps"] = {
+  platform: "darwin",
+  homeDirectory: "/Users/nobody",
+  readFile: async () => { throw Object.assign(new Error("absent"), { code: "ENOENT" }); }
+};
+
 /** Every test runs afresh unless it asks for the reuse window. */
 function detect(request: HarnessDetectionInput, options: HarnessDetectionOptions = {}): Promise<HarnessDetectionReport> {
-  return detectCodingHarnesses(request, { reuseWindowMs: 0, ...options });
+  return detectCodingHarnesses(request, { reuseWindowMs: 0, desktopApps: NO_DESKTOP_APPS, ...options });
 }
 
 function harness(report: HarnessDetectionReport, provider: string) {
@@ -517,15 +524,15 @@ test("installed, not installed and task-relative commands; enabled follows the c
     assert.deepEqual(report.harnesses[0], {
       provider: "codex", enabled: true, installed: true, command: codex.path, path: codex.path,
       version: "0.167.0", sign_in: "signed_in", models: null,
-      checks: { version: "ok", sign_in: "ok", models: "unsupported" }
+      checks: { version: "ok", sign_in: "ok", models: "unsupported" }, desktop_app: "missing"
     });
     assert.deepEqual(report.harnesses[1], {
       provider: "claude-code", enabled: false, installed: false, command: missing, path: null,
-      version: null, sign_in: "unknown", models: null, checks: SKIPPED
+      version: null, sign_in: "unknown", models: null, checks: SKIPPED, desktop_app: "missing"
     });
     for (const [provider, command, enabled] of [["antigravity", "./bin/agy", true], ["cursor", "~/bin/agent", false]] as const) {
       assert.deepEqual(harness(report, provider), {
-        provider, enabled, installed: null, command, path: null, version: null, sign_in: "unknown", models: null, checks: SKIPPED
+        provider, enabled, installed: null, command, path: null, version: null, sign_in: "unknown", models: null, checks: SKIPPED, desktop_app: "unknown"
       });
     }
   });
@@ -541,7 +548,7 @@ test("only an enabled harness whose own executable sits in an absolute location 
     const off = await detect(input({ codex: codex.path, claude: missing, antigravity: missing, cursor: missing }, { codingEnabled: false }));
     assert.deepEqual(harness(off, "codex"), {
       provider: "codex", enabled: false, installed: true, command: codex.path, path: codex.path,
-      version: null, sign_in: "unknown", models: null, checks: SKIPPED
+      version: null, sign_in: "unknown", models: null, checks: SKIPPED, desktop_app: "missing"
     });
     assert.deepEqual(await codex.runs(), []);
 
@@ -578,7 +585,7 @@ test("only an enabled harness whose own executable sits in an absolute location 
         );
         assert.deepEqual(harness(report, "codex"), {
           provider: "codex", enabled: true, installed: null, command: "codex", path: null,
-          version: null, sign_in: "unknown", models: null, checks: SKIPPED
+          version: null, sign_in: "unknown", models: null, checks: SKIPPED, desktop_app: "missing"
         }, `PATH=${pathValue}`);
       }
       const absoluteOnly = await detect(

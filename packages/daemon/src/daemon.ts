@@ -49,6 +49,7 @@ import {
   invalidateCodingHarnessDetection,
   stopCodingHarnessDetection
 } from "@clero-local-agent/coding-agents";
+import { OPEN_IN_APP_TOOL, withOpenInAppTool } from "@clero-local-agent/coding-agents";
 import {
   FilesystemTools,
   OfficialFilesystemMcpClient,
@@ -605,7 +606,10 @@ export class LocalRuntimeDaemon {
     // processes; it touches no daemon state and must not delay tool calls.
     // A completion ack only forgets a kept completion.
     if (isApprovalResponseMessage(message) || isCompletionAckMessage(message)
-        || (isControlRequestMessage(message) && message.action === "detect_coding_agents")) {
+        || (isControlRequestMessage(message) && message.action === "detect_coding_agents")
+        // Opening a session in its desktop app runs one bounded process and
+        // touches no daemon state; it must not wait for, or delay, other calls.
+        || (isToolCallMessage(message) && message.tool === OPEN_IN_APP_TOOL)) {
       this.handleMessage(message).catch((error: unknown) => {
         const detail = error instanceof Error ? error.message : String(error);
         this.logger.error("failed to handle approval response, completion ack or harness detection", { error: detail });
@@ -992,7 +996,8 @@ export class LocalRuntimeDaemon {
         codex_thread_id: task.codex_thread_id ?? null,
         claude_session_id: task.claude_session_id ?? null,
         antigravity_conversation_id: task.antigravity_conversation_id ?? null,
-        cursor_chat_id: task.cursor_chat_id ?? null
+        cursor_chat_id: task.cursor_chat_id ?? null,
+        ...(task.failure_code ? { failure_code: task.failure_code } : {})
       }
     };
     // stop() leaves harnesses running here, so no completion is caused by a stop; the next start reports them.
@@ -1403,7 +1408,7 @@ export class LocalRuntimeDaemon {
       }
     }
     if (this.options.capabilities?.codex?.enabled !== false) {
-      for (const definition of this.codingTurns.toolDefinitions(codingAgentTools.definitions())) {
+      for (const definition of withOpenInAppTool(this.codingTurns.toolDefinitions(codingAgentTools.definitions()), { audit: this.auditLogger, claudeCommand: () => this.options.capabilities?.codex?.claudeCommand })) {
         this.registry.register(definition);
       }
     }
@@ -1456,7 +1461,7 @@ export class LocalRuntimeDaemon {
     const runnable = this.runnableCodingProviders();
     this.codingAgentAdapter?.configure(runnable.provider, runnable.providers);
 
-    const definitions = this.codingTurns.toolDefinitions(this.codingAgentTools?.definitions() ?? []);
+    const definitions = withOpenInAppTool(this.codingTurns.toolDefinitions(this.codingAgentTools?.definitions() ?? []), { audit: this.auditLogger, claudeCommand: () => this.options.capabilities?.codex?.claudeCommand });
     if (nextConfig.enabled !== false) {
       for (const definition of definitions) {
         if (!this.registry.has(definition.name)) {

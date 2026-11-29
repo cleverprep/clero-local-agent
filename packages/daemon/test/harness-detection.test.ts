@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } fro
 import os from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
+import { lookupDesktopApp } from "@clero-local-agent/coding-agents";
 import type { JsonObject } from "@clero-local-agent/protocol";
 import { LocalRuntimeDaemon, type LocalRuntimeCapabilityOptions } from "../src/daemon.ts";
 
@@ -197,27 +198,29 @@ test("detect_coding_agents answers the report for the stored configuration, igno
     assert.equal(result.platform, process.platform);
     assert.deepEqual(result.harnesses.map((item: any) => item.provider), ["codex", "claude-code", "antigravity", "cursor"]);
     for (const item of result.harnesses) {
-      assert.deepEqual(Object.keys(item), ["provider", "enabled", "installed", "command", "path", "version", "sign_in", "models", "checks"]);
+      assert.deepEqual(Object.keys(item), ["provider", "enabled", "installed", "command", "path", "version", "sign_in", "models", "checks", "desktop_app"]);
       assert.deepEqual(Object.keys(item.checks), ["version", "sign_in", "models"]);
     }
+    // The daemon looks at this computer's own applications.
+    const apps = { codex: await lookupDesktopApp("codex"), claude: await lookupDesktopApp("claude-code") };
     assert.deepEqual(result.harnesses[0], {
       provider: "codex", enabled: true, installed: true, command: fakes.codex.path, path: fakes.codex.path,
       version: "0.167.0", sign_in: "signed_in", models: null,
-      checks: { version: "ok", sign_in: "ok", models: "unsupported" }
+      checks: { version: "ok", sign_in: "ok", models: "unsupported" }, desktop_app: apps.codex
     });
     assert.deepEqual(result.harnesses[1], {
       provider: "claude-code", enabled: false, installed: true, command: fakes.claude.path, path: fakes.claude.path,
-      version: null, sign_in: "unknown", models: null, checks: SKIPPED
+      version: null, sign_in: "unknown", models: null, checks: SKIPPED, desktop_app: apps.claude
     });
     assert.deepEqual(await fakes.claude.runs(), [], "a harness that is not enabled is not run");
     assert.deepEqual(result.harnesses[2], {
       provider: "antigravity", enabled: true, installed: true, command: fakes.antigravity.path, path: fakes.antigravity.path,
       version: "1.5.18", sign_in: "unknown", models: [{ id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" }],
-      checks: { version: "ok", sign_in: "unsupported", models: "ok" }
+      checks: { version: "ok", sign_in: "unsupported", models: "ok" }, desktop_app: "unknown"
     });
     assert.deepEqual(result.harnesses[3], {
       provider: "cursor", enabled: false, installed: false, command: missing, path: null,
-      version: null, sign_in: "unknown", models: null, checks: SKIPPED
+      version: null, sign_in: "unknown", models: null, checks: SKIPPED, desktop_app: "unknown"
     });
     assert.deepEqual(await fakes.cursor.runs(), [], "the request's arguments named a command; it never ran");
 
@@ -265,7 +268,7 @@ test("without a stored configuration detection uses the capability options' comm
     assert.deepEqual(cursor, {
       provider: "cursor", enabled: true, installed: true, command: fakes.cursor.path, path: fakes.cursor.path,
       version: "2025.09.18-7ae6800", sign_in: "signed_in", models: null,
-      checks: { version: "ok", sign_in: "ok", models: "unsupported" }
+      checks: { version: "ok", sign_in: "ok", models: "unsupported" }, desktop_app: "unknown"
     });
     assert.deepEqual(await fakes.cursor.runs(), ["--version", "--help", "status"], "the help gate kept models from running");
     assert.deepEqual((audit[audit.length - 1] as any).metadata.probed.map((item: any) => item.provider), ["codex", "cursor"]);

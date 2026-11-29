@@ -129,6 +129,28 @@ Restrictions:
 
 No command output leaves the computer. The answer holds only the resolved path, a version number, a sign-in word (`signed_in`, `signed_out` or `unknown`) and model ids and names that pass a strict character allow-list. Each detection writes one local audit record with the request id and, per harness that ran, its path and check results, never any output.
 
+### Open in the desktop app
+
+The `coding_agent.open_in_app` tool opens a coding session in its harness's desktop app on this computer: a Codex thread in the Codex app, or a Claude Code session in the Claude desktop app. Clero sends it only when the computer's owner asks for it. It is not offered to agents: the daemon refuses any call that carries an agent id or an event run id, before anything runs. It needs no local approval because it can run only these commands:
+
+| harness | macOS | Windows |
+|---|---|---|
+| Codex | `/usr/bin/open codex://threads/<id>` | `powershell.exe -NoProfile -Command "& { param($target) Start-Process -FilePath $target }" codex://threads/<id>` (the way the Codex CLI opens its links) |
+| Claude Code | `/usr/bin/script -q /dev/null <claude> --desktop --resume <id>` (a pseudo-terminal, which `--desktop` needs) | `<claude> --desktop --resume <id>` in a console of its own |
+
+Restrictions:
+
+- the input is exactly a harness name (`codex` or `claude-code`) and a session id; any other key, any other harness and an id that is not a UUID (8-4-4-4-12 hexadecimal, any version) are refused before any process starts
+- `<id>` is that UUID, lower-cased; `<claude>` is the Claude Code command from the local coding configuration, resolved the way the Claude Code adapter runs it; nothing else in a command line comes from the request
+- no shell (on Windows never a `.cmd` or `.bat` file), no stdin, the daemon's own working directory, the daemon's own credentials removed from the environment
+- on Windows PowerShell joins the arguments after `-Command` into the command text, so the link is parsed as part of it; this is safe because the link is `codex://threads/` and a strictly checked lower-case UUID (hexadecimal digits and hyphens only)
+- 20 seconds for the whole run; on the limit, macOS: the command's process group, every process below it and their own process groups get SIGKILL (the process list is read with `/bin/ps -A -o pid=,ppid=,pgid=` under a 1 second limit, because `script` starts Claude Code in a session of its own); Windows: only the started process is ended, not its tree, so a desktop app it already launched keeps running
+- Linux and every other platform: nothing runs
+
+The command's output is read only to tell the result (at most the last 64 KB) and never leaves the computer. The answer is `ok` with the harness, or a result code (`unsupported_platform`, `harness_not_installed`, `app_not_installed`, `session_not_found`, `session_running`, `needs_terminal`, `timeout`, `failed`). Each call writes one local audit record with the request id, the harness, `ok` and the code, never any output.
+
+The harness detection report also says, per harness, whether its desktop app is installed (`installed`, `missing` or `unknown`). On macOS it reads `Contents/Info.plist` of the known application bundles in `/Applications` and `~/Applications` and checks the bundle identifier (`com.openai.codex`, `com.anthropic.claudefordesktop`); a binary property list is read with `/usr/bin/plutil -extract CFBundleIdentifier raw -o - <file>` under a 3 second limit. Linux reports `missing`; Windows and every other harness report `unknown`.
+
 ## Shell
 
 The `shell.run` capability is disabled by default. When enabled, commands must start inside an allowed project folder and output must be bounded by timeout and byte limits.
