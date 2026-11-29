@@ -168,6 +168,7 @@ export type ControlAction =
   | "release_lease"
   | "get_daemon_status"
   | "list_capabilities"
+  | "detect_coding_agents"
   | "get_coding_agent_config"
   | "set_coding_agent_config";
 
