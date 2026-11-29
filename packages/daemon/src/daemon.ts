@@ -46,7 +46,7 @@ import {
   OfficialFilesystemMcpClient,
   type FilesystemMcpClient
 } from "@clero-local-agent/filesystem";
-import { GitTools } from "@clero-local-agent/git-tools";
+import { GIT_WORKTREE_TOOL_NAMES, GitTools } from "@clero-local-agent/git-tools";
 import { ShellTools, type ShellAccess } from "@clero-local-agent/shell-tools";
 import {
   ToolExecutionError,
@@ -1297,7 +1297,13 @@ export class LocalRuntimeDaemon {
     this.codingAgentAdapter.configure(enabledCoding.provider, enabledCoding.providers);
     const codingAgentTools = new CodingAgentTools(this.codingAgentAdapter);
     this.codingAgentTools = codingAgentTools;
-    const gitTools = new GitTools({ workspacePolicy, approvalProvider });
+    const gitTools = new GitTools({
+      workspacePolicy,
+      approvalProvider,
+      logger: this.logger,
+      // git.status reports worktrees_supported only when every worktree tool is registered here.
+      worktreesSupported: () => GIT_WORKTREE_TOOL_NAMES.every((name) => this.registry.has(name))
+    });
     const browserDebugConfig = this.options.capabilities?.browserDebug;
 
     if (this.options.capabilities?.browser?.enabled !== false) {
@@ -1562,7 +1568,8 @@ export class LocalRuntimeDaemon {
     if (
       toolName === "git.status" ||
       toolName === "git.diff" ||
-      toolName === "git.list_branches"
+      toolName === "git.list_branches" ||
+      toolName === "git.worktree_list"
     ) {
       return this.options.capabilities?.git?.readEnabled !== false;
     }
@@ -1572,7 +1579,10 @@ export class LocalRuntimeDaemon {
       toolName === "git.commit" ||
       toolName === "git.push" ||
       toolName === "git.pull" ||
-      toolName === "git.abort_pull"
+      toolName === "git.abort_pull" ||
+      toolName === "git.fetch" ||
+      toolName === "git.worktree_add" ||
+      toolName === "git.worktree_remove"
     ) {
       return this.options.capabilities?.git?.writeEnabled !== false;
     }

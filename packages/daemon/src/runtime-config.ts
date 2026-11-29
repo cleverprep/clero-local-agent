@@ -459,7 +459,8 @@ export function capabilitiesFromConfig(
     if (
       capability.name === "git.status" ||
       capability.name === "git.diff" ||
-      capability.name === "git.list_branches"
+      capability.name === "git.list_branches" ||
+      capability.name === "git.worktree_list"
     ) {
       return options.git?.readEnabled !== false;
     }
@@ -468,7 +469,10 @@ export function capabilitiesFromConfig(
       capability.name === "git.commit" ||
       capability.name === "git.push" ||
       capability.name === "git.pull" ||
-      capability.name === "git.abort_pull"
+      capability.name === "git.abort_pull" ||
+      capability.name === "git.fetch" ||
+      capability.name === "git.worktree_add" ||
+      capability.name === "git.worktree_remove"
     ) {
       return options.git?.writeEnabled !== false;
     }
