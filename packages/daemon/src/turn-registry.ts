@@ -1,10 +1,11 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { Logger } from "./logger.ts";
 
 export const CODING_TURNS_FILE = "coding-turns.json";
+export const CODING_STATE_OWNER_FILE = "owner.json";
 
 /** One running coding turn, as kept in `<stateDirectory>/coding-turns.json`. */
 export type CodingTurnEntry = {
@@ -145,29 +146,119 @@ export async function readProcessStartTime(pid: number): Promise<string | null> 
   }
   if (process.platform === "linux") {
     try {
-      const stat = await readFile(`/proc/${pid}/stat`, "utf8");
-      // Field 22 (starttime, clock ticks since boot); the name in field 2 may hold spaces.
-      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      const ticks = fields[19];
-      if (ticks && /^\d+$/.test(ticks)) {
-        return `proc:${ticks}`;
-      }
+      const ticks = procStartTicks(await readFile(`/proc/${pid}/stat`, "utf8"));
+      if (ticks) return ticks;
     } catch {
       return null;
     }
   }
+  const query = startTimeQuery(pid);
+  const output = await runQuietly(query.command, query.args, query.env);
+  return output ? query.format(output) : null;
+}
+
+/** readProcessStartTime, blocking: for the one check a daemon makes before it uses its state. */
+export function readProcessStartTimeSync(pid: number): string | null {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return null;
+  }
+  if (process.platform === "linux") {
+    try {
+      const ticks = procStartTicks(readFileSync(`/proc/${pid}/stat`, "utf8"));
+      if (ticks) return ticks;
+    } catch {
+      return null;
+    }
+  }
+  const query = startTimeQuery(pid);
+  try {
+    const output = String(execFileSync(query.command, query.args, {
+      env: { ...process.env, ...query.env },
+      timeout: 5_000,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"]
+    })).trim();
+    return output ? query.format(output) : null;
+  } catch {
+    return null;
+  }
+}
+
+function procStartTicks(stat: string): string | null {
+  // Field 22 (starttime, clock ticks since boot); the name in field 2 may hold spaces.
+  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  const ticks = fields[19];
+  return ticks && /^\d+$/.test(ticks) ? `proc:${ticks}` : null;
+}
+
+function startTimeQuery(pid: number): { command: string; args: string[]; env: NodeJS.ProcessEnv; format: (output: string) => string } {
   if (process.platform === "win32") {
-    const output = await runQuietly("powershell.exe", [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')`
-    ]);
-    return output ? `win:${output}` : null;
+    return {
+      command: "powershell.exe",
+      args: ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')`],
+      env: {},
+      format: output => `win:${output}`
+    };
   }
   // Fixed locale and zone so the text compares equal across runs.
-  const output = await runQuietly("ps", ["-o", "lstart=", "-p", String(pid)], { LC_ALL: "C", TZ: "UTC" });
-  return output ? `ps:${output.replace(/\s+/g, " ")}` : null;
+  return {
+    command: "ps",
+    args: ["-o", "lstart=", "-p", String(pid)],
+    env: { LC_ALL: "C", TZ: "UTC" },
+    format: output => `ps:${output.replace(/\s+/g, " ")}`
+  };
+}
+
+/**
+ * The daemon process that uses a state directory, kept in its `owner.json`.
+ * pid_started_at is null for the moment between writing the record and
+ * reading the daemon's own start time.
+ */
+export type CodingStateOwner = { pid: number; pid_started_at: string | null; taken_at: string };
+
+export function readCodingStateOwner(directory: string): CodingStateOwner | null {
+  try {
+    const value: unknown = JSON.parse(readFileSync(path.join(directory, CODING_STATE_OWNER_FILE), "utf8"));
+    if (!isRecord(value) || typeof value.pid !== "number" || !Number.isSafeInteger(value.pid) || value.pid <= 0) return null;
+    return {
+      pid: value.pid,
+      pid_started_at: typeof value.pid_started_at === "string" ? value.pid_started_at : null,
+      taken_at: typeof value.taken_at === "string" ? value.taken_at : ""
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeCodingStateOwner(directory: string, owner: CodingStateOwner): void {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const filePath = path.join(directory, CODING_STATE_OWNER_FILE);
+  const temporary = `${filePath}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(owner)}\n`, { mode: 0o600 });
+  renameSync(temporary, filePath);
+}
+
+/**
+ * Whether the recorded owner may still be running: its pid is alive and is
+ * not this process, and its start time matches or cannot be read (when in
+ * doubt, the state is left alone).
+ */
+export async function codingStateOwnerAlive(
+  owner: CodingStateOwner | null,
+  readStartTime: (pid: number) => Promise<string | null> = readProcessStartTime
+): Promise<boolean> {
+  if (!owner || owner.pid === process.pid || !isProcessAlive(owner.pid)) return false;
+  if (!owner.pid_started_at) return true;
+  const startedAt = await readStartTime(owner.pid);
+  return startedAt === null ? isProcessAlive(owner.pid) : startedAt === owner.pid_started_at;
+}
+
+/** codingStateOwnerAlive, blocking. The start time is read only when the pid is alive. */
+export function codingStateOwnerAliveSync(owner: CodingStateOwner | null): boolean {
+  if (!owner || owner.pid === process.pid || !isProcessAlive(owner.pid)) return false;
+  if (!owner.pid_started_at) return true;
+  const startedAt = readProcessStartTimeSync(owner.pid);
+  return startedAt === null ? isProcessAlive(owner.pid) : startedAt === owner.pid_started_at;
 }
 
 export function isProcessAlive(pid: number): boolean {

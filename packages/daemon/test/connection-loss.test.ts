@@ -1209,3 +1209,134 @@ test("the registry records the managed worktree a turn runs in, and null for the
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+/** Every file under a directory and its content, to show that nothing in it changed. */
+function snapshot(directory: string): Record<string, string> {
+  const files: Record<string, string> = {};
+  const walk = (current: string) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else files[path.relative(directory, full)] = readFileSync(full, "utf8");
+    }
+  };
+  walk(directory);
+  return files;
+}
+
+/**
+ * A pairing's state as a running local agent leaves it: a buffered completion
+ * and a running harness in its registry, owned by `owner` (a stand-in for
+ * that agent's process, which is not this test process).
+ */
+async function stateOwnedBy(stateDirectory: string, token: string, owner: ChildProcess, harness: ChildProcess): Promise<string> {
+  const first = makeDaemon({ stateDirectory, token });
+  goOffline(first.runtime);
+  complete(first.runtime, codingTask(`codex_buffered_${token}`));
+  await shutDown(first.daemon);
+  const directory = scopeDirectory(stateDirectory, testUrl, token);
+  await writeFile(path.join(directory, CODING_TURNS_FILE), JSON.stringify({ version: 1, turns: [await leftoverEntry(`codex_running_${token}`, harness)] }));
+  await writeFile(path.join(directory, "owner.json"), JSON.stringify({
+    pid: owner.pid, pid_started_at: await readProcessStartTime(owner.pid!), taken_at: new Date().toISOString()
+  }));
+  return directory;
+}
+
+async function exitOf(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, "exit");
+  child.kill("SIGKILL");
+  await exited;
+}
+
+test("another pairing's coding state is left alone while its local agent runs, and cleaned up after it exits", async () => {
+  const stateDirectory = await mkdtemp(path.join(os.tmpdir(), "clero-owner-foreign-"));
+  const children: ChildProcess[] = [];
+  try {
+    const owner = await startIdleChild(children);
+    const harness = await startIdleChild(children);
+    const owned = await stateOwnedBy(stateDirectory, "token-a", owner, harness);
+    const before = snapshot(owned);
+
+    const second = makeDaemon({ stateDirectory, token: "token-b" });
+    try {
+      second.runtime.websocket.start = async () => undefined;
+      await second.daemon.start();
+      const sent = goOnline(second.runtime);
+      await connect(second.runtime);
+      assert.equal(isProcessAlive(harness.pid!), true, "the running local agent's harness keeps running");
+      assert.deepEqual(snapshot(owned), before, "its files are left as they were");
+      assert.deepEqual(codingMessages(sent), [], "nothing of it is sent or reported");
+    } finally {
+      await shutDown(second.daemon);
+    }
+
+    await exitOf(owner);
+    const third = makeDaemon({ stateDirectory, token: "token-b" });
+    try {
+      third.runtime.websocket.start = async () => undefined;
+      await third.daemon.start();
+      assert.equal(isProcessAlive(harness.pid!), false, "after its owner exited, the verified leftover is stopped");
+      assert.equal((await readdir(path.join(stateDirectory, CODING_STATE_DIRECTORY))).includes(path.basename(owned)), false, "and its files are deleted");
+    } finally {
+      await shutDown(third.daemon);
+    }
+  } finally {
+    for (const child of children) child.kill("SIGKILL");
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+});
+
+test("a second local agent of the same pairing keeps coding turns in memory while the first runs; after it exits the next start recovers", async () => {
+  const stateDirectory = await mkdtemp(path.join(os.tmpdir(), "clero-owner-same-"));
+  const children: ChildProcess[] = [];
+  const warnings: string[] = [];
+  try {
+    const owner = await startIdleChild(children);
+    const harness = await startIdleChild(children);
+    const owned = await stateOwnedBy(stateDirectory, testToken, owner, harness);
+    const before = snapshot(owned);
+
+    const second = makeDaemon({ stateDirectory, logger: { ...logger, warn: (message: string) => { warnings.push(message); } } });
+    try {
+      second.runtime.websocket.start = async () => undefined;
+      await second.daemon.start();
+      assert.equal(isProcessAlive(harness.pid!), true, "the first agent's running turn is not a leftover");
+      assert.ok(warnings.some(message => /keeps coding turns in memory only/.test(message)), "the log says so");
+      const sent = goOnline(second.runtime);
+      await connect(second.runtime);
+      assert.deepEqual(codingMessages(sent), [], "the first agent's outbox is not replayed");
+      goOffline(second.runtime);
+      complete(second.runtime, codingTask("codex_of_the_second"));
+      assert.deepEqual(snapshot(owned), before, "nothing is written into the first agent's state");
+      const later = goOnline(second.runtime);
+      await connect(second.runtime);
+      assert.deepEqual(codingMessages(later).map(message => message.task_id), ["codex_of_the_second"], "its own turns still work, in memory");
+    } finally {
+      await shutDown(second.daemon);
+    }
+
+    await exitOf(owner);
+    const third = makeDaemon({ stateDirectory });
+    try {
+      third.runtime.websocket.start = async () => undefined;
+      await third.daemon.start();
+      assert.equal(isProcessAlive(harness.pid!), false, "after its owner exited, the verified leftover is stopped");
+      const sent = goOnline(third.runtime);
+      await connect(third.runtime);
+      assert.deepEqual(codingMessages(sent).map(message => [message.task_id, message.status]).sort(), [
+        [`codex_buffered_${testToken}`, "completed"],
+        [`codex_running_${testToken}`, "interrupted"]
+      ], "the buffered completion is replayed and the running turn reported interrupted, as before");
+      await until(() => readProcessStartTime(process.pid).then(startedAt => {
+        const record = JSON.parse(readFileSync(path.join(owned, "owner.json"), "utf8"));
+        return record.pid === process.pid && record.pid_started_at === startedAt;
+      }), "this agent recorded as the owner");
+    } finally {
+      await shutDown(third.daemon);
+    }
+  } finally {
+    for (const child of children) child.kill("SIGKILL");
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+});
