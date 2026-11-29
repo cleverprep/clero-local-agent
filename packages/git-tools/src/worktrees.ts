@@ -1,4 +1,5 @@
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, unlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, rmSync, unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ApprovalProvider } from "@clero-local-agent/approvals";
@@ -292,7 +293,7 @@ export async function addWorktree(
   const firstLook = await planAdd(context, branch, target, git);
   if (firstLook.kind === "existing" && startPoint === undefined) {
     assertPlacedInside(target, context);
-    const start = await resolveStartPoint(context.root, undefined, git).catch(() => null);
+    const start = await resolveStartPoint(context.checkoutTop, undefined, git).catch(() => null);
     return worktreeAddResult({
       target, subdirectory, branch,
       base: start?.base ?? null, baseCommit: start?.commit ?? null,
@@ -322,7 +323,7 @@ export async function addWorktree(
   if (plan.kind === "existing") {
     assertPlacedInside(target, context);
     // startPoint is set here (otherwise the first look returned).
-    const start = await resolveStartPoint(context.root, startPoint, git);
+    const start = await resolveStartPoint(context.checkoutTop, startPoint, git);
     let updated = false;
     if (plan.entry.head !== start.commit) {
       if ((await worktreeChanges(target, git)).uncommitted) {
@@ -372,7 +373,7 @@ export async function addWorktree(
   if (branchExisted) {
     const branchCommit = localBranch.stdout.trim();
     if (startPoint !== undefined) {
-      const start = await resolveStartPoint(context.root, startPoint, git);
+      const start = await resolveStartPoint(context.checkoutTop, startPoint, git);
       if (start.commit !== branchCommit) {
         if (!(await isAncestor(context.root, branchCommit, start.commit, git))) {
           throw failure("diverged", `The local branch ${branch} has commits that ${startPoint} does not contain.`);
@@ -387,7 +388,7 @@ export async function addWorktree(
     }
     addArgs = ["worktree", "add", "--", target, branch];
   } else {
-    const start = await resolveStartPoint(context.root, startPoint, git);
+    const start = await resolveStartPoint(context.checkoutTop, startPoint, git);
     base = start.base;
     baseCommit = start.commit;
     tracking = start.fullRef === `refs/remotes/origin/${branch}`;
@@ -529,6 +530,9 @@ export async function removeWorktree(
     const branch = entry.branchRef && !entry.detached ? shortBranchName(entry.branchRef) : null;
     const metadata: JsonObject = { cwd, path: target, force: true, uncommitted, unpushed, submodules, saved_ref: savedRef };
     if (approvalToken) metadata.approval_token = approvalToken;
+    // What the approval covers: the facts it shows (uncommitted, unpushed,
+    // submodules, HEAD) and the work it would discard, fingerprinted.
+    const shownState = await dirtyFingerprint(target, git);
     const approval = await approvalProvider.requestApproval({
       tool: "git.worktree_remove",
       summary: removalSummary({ target, uncommitted, unpushed, branch, savedRef, submodules }),
@@ -537,8 +541,17 @@ export async function removeWorktree(
     if (!approval.approved) {
       throw new ToolExecutionError("approval_denied", `Approval denied: ${approval.reason ?? "No reason provided"}`);
     }
-    // What was approved is what is removed: new commits or new changes since then stop it.
-    if ((await headCommit(target, git)) !== head || (!uncommitted && (await worktreeChanges(target, git)).uncommitted)) {
+    // What was approved is what is removed: everything the approval covered
+    // is read again, and any difference (a new commit, a file written, edited
+    // or removed, a submodule initialized, work pushed) stops the removal.
+    const nowUnpushed = await git.read(target, ["rev-list", "--count", "HEAD", "--not", "--remotes"]);
+    if (
+      (await headCommit(target, git)) !== head ||
+      (await worktreeChanges(target, git)).uncommitted !== uncommitted ||
+      (nowUnpushed.exit_code !== 0 || Number(nowUnpushed.stdout.trim()) > 0) !== unpushed ||
+      (await hasInitializedSubmodules(target, git)) !== submodules ||
+      (await dirtyFingerprint(target, git)) !== shownState
+    ) {
       throw failure("changed", `The worktree ${target} changed while the removal waited for approval, so it was not removed.`, { path: target });
     }
     if (savedRef) await saveRef(context.root, savedRef, head, target, git);
@@ -917,6 +930,53 @@ async function worktreeChanges(target: string, git: WorktreeGit): Promise<{ unco
   return { uncommitted: false };
 }
 
+/**
+ * A fingerprint of the work a forced removal discards: the full porcelain
+ * status (with the same settings as worktreeChanges), the files flagged
+ * assume-unchanged or skip-worktree, and the size, times, inode and mode of
+ * every path those list. A second edit to a file that was already modified
+ * leaves the status the same but changes the fingerprint. Edits deep inside
+ * an initialized submodule that do not change its status line are not seen.
+ */
+async function dirtyFingerprint(target: string, git: WorktreeGit): Promise<string> {
+  const status = await git.read(target, [
+    "-c", "core.ignoreStat=false",
+    "-c", "status.showUntrackedFiles=all",
+    "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"
+  ]);
+  const flagged = status.exit_code === 0 ? await git.read(target, ["ls-files", "-v", "-z"]) : status;
+  if (status.exit_code !== 0 || flagged.exit_code !== 0) {
+    const failed = status.exit_code !== 0 ? status : flagged;
+    git.log("git.worktree_remove: reading the worktree status failed", failed, { target });
+    throw failure(failed.timed_out ? "timed_out" : "status_failed", `Could not read the status of the worktree ${target}.`);
+  }
+  const hash = createHash("sha256").update(status.stdout).update("\0\0");
+  const paths = new Set<string>();
+  for (const record of status.stdout.split("\0")) {
+    // "XY path"; the original path of a rename follows as a record of its own.
+    if (record) paths.add(/^.. /.test(record) ? record.slice(3) : record);
+  }
+  for (const record of flagged.stdout.split("\0")) {
+    if (record.length < 3) continue;
+    const tag = record[0] ?? "";
+    if (tag !== tag.toUpperCase() || tag === "S") {
+      hash.update(record).update("\0");
+      paths.add(record.slice(2));
+    }
+  }
+  for (const file of [...paths].sort()) {
+    let token = "missing";
+    try {
+      const info = lstatSync(path.join(target, ...file.split("/")), { bigint: true });
+      token = `${info.size}:${info.mtimeNs}:${info.ctimeNs}:${info.ino}:${info.mode}`;
+    } catch {
+      // Absent: the token says so.
+    }
+    hash.update(`${file}\0${token}\0`);
+  }
+  return hash.digest("hex");
+}
+
 async function isAncestor(root: string, ancestor: string, descendant: string, git: WorktreeGit): Promise<boolean> {
   const result = await git.read(root, ["merge-base", "--is-ancestor", ancestor, descendant]);
   if (result.exit_code === 0) return true;
@@ -958,12 +1018,14 @@ async function cleanUpFailedAdd(input: {
     // The checkout folder is touched only when git registered it for this
     // call (so git found it absent or empty), and then only entry by entry:
     // the .git file pointing at this call's entry and the paths of the commit
-    // checked out. Anything else in it (another process's files) leaves the
-    // whole folder as it is. No recursive delete: a folder that is not empty
-    // by then stays.
+    // checked out, each holding exactly what Git writes there (its blob, after
+    // Git's own conversions). Anything else in it (another process's files, or
+    // a tracked file someone wrote into or replaced) leaves the whole folder as
+    // it is. No recursive delete: a folder that is not empty by then stays.
     if (created.length > 0 && isRealDirectory(target) && canonicalExistingPath(target) === target) {
       const tracked = await checkedOutPaths(context.root, input.startCommit, git);
-      const proven = tracked ? provenCheckout(target, tracked, adminDirs) : null;
+      const listed = tracked ? provenCheckout(target, tracked, adminDirs) : null;
+      const proven = listed && (await holdsGitContent(listed, context.commonDir, target, git)) ? listed : null;
       if (proven) {
         removeProvenCheckout(proven, input.targetExisted ? null : target);
       } else {
@@ -1006,25 +1068,28 @@ async function cleanUpFailedAdd(input: {
 /** Bound for the folder walk of a failed checkout; a larger one is left as it is. */
 const MAX_CLEANUP_ENTRIES = 200_000;
 
-type TrackedPaths = { files: Map<string, string>; directories: Set<string> };
+type TrackedFile = { mode: string; oid: string };
+type TrackedPaths = { files: Map<string, TrackedFile>; directories: Set<string> };
 
-/** The paths (`/`-separated) and modes of `commit`'s tree, or null when git cannot list them. */
+/** The paths (`/`-separated), modes and object ids of `commit`'s tree, or null when git cannot list them. */
 async function checkedOutPaths(root: string, commit: string, git: WorktreeGit): Promise<TrackedPaths | null> {
   const listed = await git.read(root, ["ls-tree", "-r", "-z", "--full-tree", commit]);
   if (listed.exit_code !== 0) {
     git.log("git.worktree_add: listing the checked-out commit failed", listed);
     return null;
   }
-  const files = new Map<string, string>();
+  const files = new Map<string, TrackedFile>();
   const directories = new Set<string>();
   for (const record of listed.stdout.split("\0")) {
     const tab = record.indexOf("\t");
     if (tab < 0) continue;
+    // "<mode> <type> <object>\t<path>"
     const mode = record.slice(0, record.indexOf(" "));
+    const oid = record.slice(record.lastIndexOf(" ", tab) + 1, tab);
     const file = record.slice(tab + 1);
     // A submodule is checked out as an empty folder (no recursion).
     if (mode === "160000") directories.add(file);
-    else files.set(file, mode);
+    else files.set(file, { mode, oid });
     for (let slash = file.indexOf("/"); slash > 0; slash = file.indexOf("/", slash + 1)) {
       directories.add(file.slice(0, slash));
     }
@@ -1032,15 +1097,23 @@ async function checkedOutPaths(root: string, commit: string, git: WorktreeGit): 
   return { files, directories };
 }
 
-type ProvenCheckout = { files: string[]; directories: string[] };
+type ProvenCheckout = {
+  files: string[];
+  directories: string[];
+  /** Regular files of the tree: their content is compared through git (filters and line endings applied). */
+  contents: { relative: string; oid: string }[];
+  /** Symbolic links, and the plain files that stand for them: their bytes are the blob itself. */
+  raw: { full: string; oid: string; link: boolean }[];
+};
 
 /**
  * Every entry of the folder, when each one is the `.git` file of one of
  * `adminDirs` or a path of the checked-out tree of the same kind; otherwise
- * null. Directories are listed parents first.
+ * null. Directories are listed parents first. Whether each file holds what
+ * Git wrote is checked afterwards (holdsGitContent).
  */
 function provenCheckout(target: string, tracked: TrackedPaths, adminDirs: string[]): ProvenCheckout | null {
-  const proven: ProvenCheckout = { files: [], directories: [] };
+  const proven: ProvenCheckout = { files: [], directories: [], contents: [], raw: [] };
   let seen = 0;
   const walk = (directory: string, relative: string): boolean => {
     for (const name of readdirSync(directory)) {
@@ -1054,18 +1127,22 @@ function provenCheckout(target: string, tracked: TrackedPaths, adminDirs: string
         proven.files.push(full);
         continue;
       }
-      const mode = tracked.files.get(entry);
+      const file = tracked.files.get(entry);
+      const mode = file?.mode;
       if (info.isDirectory()) {
         if (!tracked.directories.has(entry)) return false;
         proven.directories.push(full);
         if (!walk(full, entry)) return false;
       } else if (info.isSymbolicLink()) {
-        if (mode !== "120000") return false;
+        if (!file || mode !== "120000") return false;
         proven.files.push(full);
+        proven.raw.push({ full, oid: file.oid, link: true });
       } else if (info.isFile()) {
         // A symlink is a plain file where the filesystem has none (core.symlinks=false).
-        if (mode !== "100644" && mode !== "100755" && mode !== "120000") return false;
+        if (!file || (mode !== "100644" && mode !== "100755" && mode !== "120000")) return false;
         proven.files.push(full);
+        if (mode === "120000") proven.raw.push({ full, oid: file.oid, link: false });
+        else proven.contents.push({ relative: entry, oid: file.oid });
       } else {
         return false;
       }
@@ -1077,6 +1154,58 @@ function provenCheckout(target: string, tracked: TrackedPaths, adminDirs: string
   } catch {
     return null;
   }
+}
+
+/**
+ * Whether every file of `proven` holds what Git writes for its path: a link's
+ * target, or a stand-in file's bytes, is the blob itself; a regular file,
+ * cleaned the way `git add` would clean it (line endings, LFS and other
+ * filters, by the checked-out .gitattributes), hashes to the blob of the
+ * tree. Git is asked with the common git directory and the folder as its work
+ * tree, so this call's half-made worktree entry is not relied on. Anything
+ * git cannot hash, or that hashes differently, makes it false: the folder is
+ * then kept. A file changed between this check and its unlink is still lost;
+ * that window is the time the unlinks take.
+ */
+async function holdsGitContent(proven: ProvenCheckout, commonDir: string, target: string, git: WorktreeGit): Promise<boolean> {
+  try {
+    for (const item of proven.raw) {
+      const bytes = item.link ? readlinkSync(item.full, { encoding: "buffer" }) : readFileSync(item.full);
+      const matches = blobId(bytes, item.oid) === item.oid ||
+        // Git for Windows writes a link's target with backslashes.
+        (item.link && process.platform === "win32" && blobId(Buffer.from(bytes.toString("utf8").replace(/\\/g, "/")), item.oid) === item.oid);
+      if (!matches) return false;
+    }
+  } catch {
+    return false;
+  }
+  // In chunks, so the command line stays well below the Windows limit.
+  for (let start = 0; start < proven.contents.length;) {
+    const chunk: { relative: string; oid: string }[] = [];
+    let length = 0;
+    while (start < proven.contents.length && chunk.length < 200 && (chunk.length === 0 || length < 8_000)) {
+      const item = proven.contents[start]!;
+      chunk.push(item);
+      length += item.relative.length + 3;
+      start += 1;
+    }
+    const hashed = await git.read(target, [
+      `--git-dir=${commonDir}`, `--work-tree=${target}`,
+      "hash-object", "--", ...chunk.map((item) => item.relative)
+    ]);
+    if (hashed.exit_code !== 0) {
+      git.log("git.worktree_add: comparing the failed checkout with its commit failed; the folder is kept", hashed, { target });
+      return false;
+    }
+    const ids = hashed.stdout.split(/\r?\n/).filter(Boolean);
+    if (ids.length !== chunk.length || chunk.some((item, index) => ids[index] !== item.oid)) return false;
+  }
+  return true;
+}
+
+/** Git's object id of a blob holding `content`, in the hash of `likeOid` (SHA-1 or SHA-256). */
+function blobId(content: Buffer, likeOid: string): string {
+  return createHash(likeOid.length === 64 ? "sha256" : "sha1").update(`blob ${content.length}\0`).update(content).digest("hex");
 }
 
 /** Unlinks the proven files, then removes the folders that are empty by then (deepest first), and `ownFolder` itself. */
@@ -1168,13 +1297,20 @@ function checkoutSubdirectory(context: RepositoryContext, cwd: string): string {
   return !relative || relative.startsWith("..") || path.isAbsolute(relative) ? "" : relative;
 }
 
-async function resolveStartPoint(root: string, startPoint: string | undefined, git: WorktreeGit): Promise<StartPoint> {
+/**
+ * The commit a task starts from, resolved in `checkout`: the caller's own
+ * checkout (the main one or a linked worktree), so `HEAD`, `HEAD~1`, `@{-1}`
+ * and the no-remote fallback mean that checkout's HEAD, not the main
+ * checkout's. Branch and remote-tracking names are shared by every checkout
+ * of the repository and resolve the same from any of them.
+ */
+async function resolveStartPoint(checkout: string, startPoint: string | undefined, git: WorktreeGit): Promise<StartPoint> {
   if (startPoint !== undefined) {
-    const commit = await revParseCommit(root, startPoint, git);
+    const commit = await revParseCommit(checkout, startPoint, git);
     if (!commit) {
       throw new ToolExecutionError("invalid_arguments", `start_point does not resolve to a commit: ${startPoint}`);
     }
-    const fullName = await git.read(root, ["rev-parse", "--symbolic-full-name", startPoint]);
+    const fullName = await git.read(checkout, ["rev-parse", "--symbolic-full-name", startPoint]);
     return {
       base: startPoint,
       commit,
@@ -1182,24 +1318,24 @@ async function resolveStartPoint(root: string, startPoint: string | undefined, g
     };
   }
 
-  const originHead = await git.read(root, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
+  const originHead = await git.read(checkout, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
   const candidates = [
     originHead.exit_code === 0 ? originHead.stdout.trim() : "",
     "refs/remotes/origin/main",
     "refs/remotes/origin/master"
   ].filter((ref) => ref.startsWith("refs/remotes/origin/"));
   for (const ref of candidates) {
-    const commit = await revParseCommit(root, ref, git);
+    const commit = await revParseCommit(checkout, ref, git);
     if (commit) {
       return { base: ref.slice("refs/remotes/".length), commit, fullRef: ref };
     }
   }
 
-  const commit = await revParseCommit(root, "HEAD", git);
+  const commit = await revParseCommit(checkout, "HEAD", git);
   if (!commit) {
     throw failure("no_commits", "The repository has no commits to start a worktree from.");
   }
-  const current = await git.read(root, ["symbolic-ref", "--quiet", "HEAD"]);
+  const current = await git.read(checkout, ["symbolic-ref", "--quiet", "HEAD"]);
   const currentRef = current.exit_code === 0 ? current.stdout.trim() : "";
   return {
     base: currentRef.startsWith("refs/heads/") ? shortBranchName(currentRef) : "HEAD",
