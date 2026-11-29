@@ -106,6 +106,29 @@ Default posture:
 - no danger-full-access by default
 - local approval for higher-risk modes
 
+### Harness Detection
+
+On request (the `detect_coding_agents` control request), the daemon reports which coding harnesses are installed on this computer: for each, whether its command is found, its version, whether it is signed in, and, where the CLI can list them, its model names. It is a control request, not a tool: agents cannot call it, and it needs no local approval because it runs only these fixed commands:
+
+| harness | version | help | sign-in | models |
+|---|---|---|---|---|
+| Codex | `--version` | `--help` | `login status` | none |
+| Claude Code | `--version` | `--help` | `auth status --json` | none |
+| Antigravity | `--version` | `--help` | none | `models` |
+| Cursor | `--version` | `--help` | `status` | `models` |
+
+Restrictions:
+
+- nothing in a command line comes from the request, the server or the CLI's own output
+- a sign-in or model command runs only when the CLI's own `--help` lists that subcommand in its commands section
+- commands run only while coding is enabled and only for the harnesses enabled in the local configuration
+- only a file with the harness's own name (`codex`; `claude`; `agy` or `antigravity`; `agent` or `cursor-agent`) at an absolute path, found for a bare name only in an absolute `PATH` entry; on Windows never a `.cmd` or `.bat` file
+- no shell, no stdin, the home folder as working directory, the daemon's own credentials removed from the environment
+- a time limit per command (5 to 15 seconds) and 40 seconds for the whole detection, 256 KB of output per stream; on a limit the command's process group is stopped (SIGTERM, then SIGKILL)
+- one detection at a time; probes are stopped when the daemon stops
+
+No command output leaves the computer. The answer holds only the resolved path, a version number, a sign-in word (`signed_in`, `signed_out` or `unknown`) and model ids and names that pass a strict character allow-list. Each detection writes one local audit record with the request id and, per harness that ran, its path and check results, never any output.
+
 ## Shell
 
 The `shell.run` capability is disabled by default. When enabled, commands must start inside an allowed project folder and output must be bounded by timeout and byte limits.

@@ -42,6 +42,14 @@ import {
   type CodingTaskEvent
 } from "@clero-local-agent/coding-agents";
 import {
+  detectCodingHarnesses,
+  harnessDetectionAuditMetadata,
+  harnessDetectionGeneration,
+  harnessDetectionInput,
+  invalidateCodingHarnessDetection,
+  stopCodingHarnessDetection
+} from "@clero-local-agent/coding-agents";
+import {
   FilesystemTools,
   OfficialFilesystemMcpClient,
   type FilesystemMcpClient
@@ -404,6 +412,15 @@ export class CodingAgentRouter implements CodingAgentAdapter {
         warning: `The previous coding session for this project belonged to the ${owner.provider} harness, which is not enabled on this computer; started a new ${provider} session instead.`
       };
     }
+    // A named provider session id is passed to the harness as is: never hand
+    // one harness's session to another.
+    if (owner && explicit && explicit !== owner.provider && stringArg(args, "provider_session_id")) {
+      throw new ToolExecutionError(
+        "invalid_arguments",
+        `This coding session belongs to the ${owner.provider} harness and cannot be continued with the ${explicit} harness. Omit provider to continue it on ${owner.provider}, or start a new session.`,
+        { provider: explicit, session_provider: owner.provider, enabled_providers: this.enabledProviders, default_provider: this.defaultProvider }
+      );
+    }
     // Sessions no harness knows (e.g. a provider_session_id from before a
     // restart) continue on the default harness, as before.
     return { provider: explicit ?? owner?.provider ?? this.defaultProvider };
@@ -555,6 +572,7 @@ export class LocalRuntimeDaemon {
     this.stopConnectionRefresh();
     this.leaseManager.clearActiveLease();
     this.rejectPendingApprovalRequests("Daemon stopped before approval response");
+    stopCodingHarnessDetection();
     this.clearPendingLocalTaskCompletions();
     await Promise.all([
       this.browserAdapter?.dispose?.(),
@@ -568,10 +586,13 @@ export class LocalRuntimeDaemon {
   }
 
   private enqueueMessage(message: unknown): void {
-    if (isApprovalResponseMessage(message)) {
+    // Harness detection reads the configuration and runs its own bounded
+    // processes; it touches no daemon state and must not delay tool calls.
+    if (isApprovalResponseMessage(message)
+        || (isControlRequestMessage(message) && message.action === "detect_coding_agents")) {
       this.handleMessage(message).catch((error: unknown) => {
         const detail = error instanceof Error ? error.message : String(error);
-        this.logger.error("failed to handle approval response", { error: detail });
+        this.logger.error("failed to handle approval response or harness detection", { error: detail });
       });
       return;
     }
@@ -1176,6 +1197,26 @@ export class LocalRuntimeDaemon {
       case "list_capabilities":
         return okControlResult(message.request_id, this.registry.capabilities() as unknown as JsonObject[]);
 
+      case "detect_coding_agents":
+        // Fixed probes only; no CLI output or error text goes into the answer or the audit record.
+        try {
+          // Taken before the await: a stop or configuration change meanwhile refuses the request.
+          const generation = harnessDetectionGeneration();
+          const configured = this.options.codingAgentConfiguration
+            ? await this.options.codingAgentConfiguration.get()
+            : undefined;
+          const report = await detectCodingHarnesses(harnessDetectionInput(configured, this.options.capabilities?.codex), { generation });
+          this.auditLogger.record({
+            at: new Date().toISOString(),
+            event: "coding_harness_detection",
+            requestId: message.request_id,
+            metadata: harnessDetectionAuditMetadata(report)
+          });
+          return okControlResult(message.request_id, report);
+        } catch {
+          return errorControlResult(message.request_id, "tool_failed", "Harness detection failed.");
+        }
+
       case "get_coding_agent_config":
         if (!this.options.codingAgentConfiguration) {
           return errorControlResult(
@@ -1221,6 +1262,7 @@ export class LocalRuntimeDaemon {
           }
           const saved = await this.options.codingAgentConfiguration.set(input);
           this.applyCodingAgentConfiguration(saved);
+          invalidateCodingHarnessDetection();
           this.sendHeartbeat();
           return okControlResult(
             message.request_id,

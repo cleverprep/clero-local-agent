@@ -1644,3 +1644,188 @@ test("17: moving an existing worktree forward never overwrites a git-ignored fil
     await cleanup(f);
   }
 });
+
+test("18: a forced removal reads again what the approval covered: files written, edits to a dirty file and a submodule initialized while it waits stop it", async () => {
+  const f = await fixture();
+  /** GitTools whose approval runs `meanwhile` before it answers yes, as if the person worked while the dialog was open. */
+  const pendingWhile = (meanwhile: () => Promise<void> | void) => new GitTools({
+    workspacePolicy: new WorkspacePolicy({ allowedDirectories: [f.repo] }),
+    approvalProvider: { async requestApproval() { await meanwhile(); return { approved: true }; } }
+  });
+  const changed = (target: string) => toolError("tool_failed", /changed while/, (details) => {
+    assert.equal(details.reason, "changed");
+    assert.equal(details.path, target);
+  });
+  try {
+    // (a) Dirty at the start (an untracked draft); a new file is written while the approval waits.
+    const newFile = path.join(f.managed, "new-file");
+    await f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/new-file", path: newFile, fetch: false });
+    await writeFile(path.join(newFile, "draft.txt"), "draft\n");
+    await assert.rejects(
+      pendingWhile(() => writeFile(path.join(newFile, "later.txt"), "written while waiting\n"))
+        .worktreeRemove({ cwd: f.repo, path: newFile, force: true }),
+      changed(newFile)
+    );
+    assert.equal(await readFile(path.join(newFile, "later.txt"), "utf8"), "written while waiting\n");
+
+    // (b) A tracked file already modified at the start is edited again: git status reads the same, the work is not.
+    const edited = path.join(f.managed, "edited");
+    await f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/edited", path: edited, fetch: false });
+    await writeFile(path.join(edited, "README.md"), "# Test\nfirst edit\n");
+    await assert.rejects(
+      pendingWhile(() => writeFile(path.join(edited, "README.md"), "# Test\nfirst edit\nsecond edit, made while waiting\n"))
+        .worktreeRemove({ cwd: f.repo, path: edited, force: true }),
+      changed(edited)
+    );
+    assert.match(await readFile(path.join(edited, "README.md"), "utf8"), /second edit/);
+
+    // (c) Dirty at the start, and the change is undone while waiting: what is there now is not what was shown either.
+    const undone = path.join(f.managed, "undone");
+    await f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/undone", path: undone, fetch: false });
+    await writeFile(path.join(undone, "draft.txt"), "draft\n");
+    await assert.rejects(
+      pendingWhile(() => rm(path.join(undone, "draft.txt"))).worktreeRemove({ cwd: f.repo, path: undone, force: true }),
+      changed(undone)
+    );
+    assert.equal(existsSync(undone), true);
+
+    // (d) Nothing happens while waiting: the forced removal goes ahead, dirty as it was shown.
+    assert.deepEqual(await pendingWhile(() => undefined).worktreeRemove({ cwd: f.repo, path: newFile, force: true }), {
+      removed: true, uncommitted: true, unpushed: false
+    });
+    assert.equal(existsSync(newFile), false);
+
+    // (e) Clean and pushed, with a submodule that is not initialized; it is initialized while waiting.
+    const subOrigin = path.join(f.base, "sub.git");
+    const subWork = path.join(f.base, "sub-work");
+    git(f.base, ["init", "-q", "--bare", "--initial-branch=main", subOrigin]);
+    git(f.base, ["clone", "-q", subOrigin, subWork]);
+    await commitFiles(subWork, { "lib.txt": "lib\n" }, "Library", false);
+    git(subWork, ["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    git(f.repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", subOrigin, "lib/sub"]);
+    git(f.repo, ["commit", "-q", "-m", "Add a submodule"]);
+    git(f.repo, ["push", "-q"]);
+    const withSub = path.join(f.managed, "late-sub");
+    await f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/late-sub", path: withSub });
+    await assert.rejects(
+      pendingWhile(() => { git(withSub, ["-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init"]); })
+        .worktreeRemove({ cwd: f.repo, path: withSub, force: true }),
+      changed(withSub)
+    );
+    assert.equal(existsSync(path.join(withSub, "lib", "sub", "lib.txt")), true, "the submodule initialized meanwhile is kept");
+  } finally {
+    await cleanup(f);
+  }
+});
+
+test("19: a failed worktree_add keeps a tracked file whose content is not what Git wrote", { skip: process.platform === "win32" }, async () => {
+  const f = await fixture();
+  const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  const shimDirectory = await mkdtemp(path.join(os.tmpdir(), "clero-git-shim-"));
+  // Git checks the worktree out, another process then writes into one of its tracked files (or replaces it), and git fails.
+  await writeFile(path.join(shimDirectory, "git"), [
+    "#!/bin/sh",
+    "target=''; prev=''; add=0",
+    "for a in \"$@\"; do",
+    "  if [ \"$prev\" = worktree ] && [ \"$a\" = add ]; then add=1; fi",
+    "  if [ \"$prev\" = -- ] && [ -z \"$target\" ]; then target=\"$a\"; fi",
+    "  prev=\"$a\"",
+    "done",
+    "if [ \"$add\" = 1 ]; then",
+    "  case \"$CLERO_TEST_SHIM\" in",
+    "    overwrite) \"$CLERO_REAL_GIT\" \"$@\" || exit $?; echo 'their edit' > \"$target/README.md\"; exit 1 ;;",
+    "    replace) \"$CLERO_REAL_GIT\" \"$@\" || exit $?; rm \"$target/packages/app/index.ts\"; echo 'their file' > \"$target/packages/app/index.ts\"; exit 1 ;;",
+    "    fail-after) \"$CLERO_REAL_GIT\" \"$@\" || exit $?; exit 1 ;;",
+    "  esac",
+    "fi",
+    "exec \"$CLERO_REAL_GIT\" \"$@\"",
+    ""
+  ].join("\n"));
+  await chmod(path.join(shimDirectory, "git"), 0o755);
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${shimDirectory}${path.delimiter}${savedPath ?? ""}`;
+  process.env.CLERO_REAL_GIT = realGit;
+  const kept = (target: string) => toolError("tool_failed", /occupied/, (details) => {
+    assert.equal(details.reason, "path_occupied");
+    assert.equal(details.path, target);
+  });
+  try {
+    // (a) A tracked file overwritten in place.
+    process.env.CLERO_TEST_SHIM = "overwrite";
+    const overwritten = path.join(f.managed, "overwritten");
+    await assert.rejects(f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/overwritten", path: overwritten, fetch: false }), kept(overwritten));
+    assert.equal(await readFile(path.join(overwritten, "README.md"), "utf8"), "their edit\n", "their edit is kept");
+    assert.equal(worktreePaths(f.repo).includes(overwritten), false, "no worktree entry is left");
+    assert.equal(branchExists(f.repo, "clero/overwritten"), false);
+
+    // (b) A tracked file replaced by another file of the same kind.
+    process.env.CLERO_TEST_SHIM = "replace";
+    const replaced = path.join(f.managed, "replaced");
+    await assert.rejects(f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/replaced", path: replaced, fetch: false }), kept(replaced));
+    assert.equal(await readFile(path.join(replaced, "packages", "app", "index.ts"), "utf8"), "their file\n");
+
+    // (c) Content exactly as Git wrote it, line endings converted on checkout and a symbolic link included: all of it goes.
+    await symlink("README.md", path.join(f.repo, "readme-link"));
+    await commitFiles(f.repo, { ".gitattributes": "*.txt text eol=crlf\n", "notes.txt": "one\ntwo\n" }, "CRLF notes and a link");
+    process.env.CLERO_TEST_SHIM = "fail-after";
+    const own = path.join(f.managed, "own-crlf");
+    await assert.rejects(
+      f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/own-crlf", path: own, fetch: false }),
+      toolError("tool_failed", undefined, (details) => assert.equal(details.reason, "add_failed"))
+    );
+    assert.equal(existsSync(own), false);
+  } finally {
+    process.env.PATH = savedPath;
+    delete process.env.CLERO_TEST_SHIM;
+    delete process.env.CLERO_REAL_GIT;
+    await rm(shimDirectory, { recursive: true, force: true });
+    await cleanup(f);
+  }
+});
+
+test("20: start points that depend on the checkout resolve in the caller's linked worktree", async () => {
+  const withRemote = await fixture({ allowed: (base) => [base] });
+  const withoutRemote = await fixture({ remote: false, allowed: (base) => [base] });
+  try {
+    // HEAD of a linked worktree that is ahead of the main checkout.
+    const personal = path.join(withRemote.base, "person-wt");
+    git(withRemote.repo, ["worktree", "add", "-q", "-b", "side", personal]);
+    const sideCommit = await commitFiles(personal, { "side.txt": "side\n" }, "Side work", false);
+    const mainCommit = git(withRemote.repo, ["rev-parse", "HEAD"]).trim();
+    assert.notEqual(sideCommit, mainCommit);
+    const fromHead = await withRemote.tools.worktreeAdd({
+      cwd: path.join(personal, "packages", "app"), branch: "clero/from-head", path: path.join(withRemote.managed, "from-head"), start_point: "HEAD", fetch: false
+    });
+    assert.equal(fromHead.base_commit, sideCommit, "HEAD is the caller's checkout's HEAD");
+    assert.equal(git(String(fromHead.path), ["rev-parse", "HEAD"]).trim(), sideCommit);
+    // Another checkout-relative form.
+    const fromParent = await withRemote.tools.worktreeAdd({
+      cwd: personal, branch: "clero/from-parent", path: path.join(withRemote.managed, "from-parent"), start_point: "HEAD~0", fetch: false
+    });
+    assert.equal(fromParent.base_commit, sideCommit);
+    // A branch name means the same from every checkout.
+    const fromMain = await withRemote.tools.worktreeAdd({
+      cwd: personal, branch: "clero/from-main", path: path.join(withRemote.managed, "from-main"), start_point: "main", fetch: false
+    });
+    assert.equal(fromMain.base_commit, mainCommit);
+
+    // No remote and no start_point: the fallback is the caller's checkout, not the main one.
+    const other = path.join(withoutRemote.base, "person-wt");
+    git(withoutRemote.repo, ["worktree", "add", "-q", "-b", "side", other]);
+    const otherCommit = await commitFiles(other, { "side.txt": "side\n" }, "Side work", false);
+    const fallback = await withoutRemote.tools.worktreeAdd({
+      cwd: other, branch: "clero/fallback", path: path.join(withoutRemote.managed, "fallback"), fetch: false
+    });
+    assert.equal(fallback.base, "side");
+    assert.equal(fallback.base_commit, otherCommit);
+    // And from the main checkout it is still the main checkout's HEAD.
+    const fromRoot = await withoutRemote.tools.worktreeAdd({
+      cwd: withoutRemote.repo, branch: "clero/fallback-root", path: path.join(withoutRemote.managed, "fallback-root"), fetch: false
+    });
+    assert.equal(fromRoot.base, "main");
+    assert.equal(fromRoot.base_commit, git(withoutRemote.repo, ["rev-parse", "HEAD"]).trim());
+  } finally {
+    await cleanup(withRemote);
+    await cleanup(withoutRemote);
+  }
+});
