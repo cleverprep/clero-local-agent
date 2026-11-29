@@ -7,6 +7,7 @@ import {
   normalizeCodingAgentProviders,
   type CodingAgentProvider
 } from "./index.ts";
+import { lookupDesktopApp, type DesktopAppLookupOptions, type HarnessDesktopApp } from "./open-in-app.ts";
 
 /*
  * Harness detection: on request, reports which coding harnesses this computer
@@ -36,6 +37,8 @@ export type HarnessDetection = {
   sign_in: HarnessSignInState;
   models: HarnessModel[] | null;
   checks: { version: HarnessCheckStatus; sign_in: HarnessCheckStatus; models: HarnessCheckStatus };
+  /** Whether the harness's desktop app is on this computer (open-in-app.ts). */
+  desktop_app: HarnessDesktopApp;
 };
 
 export type HarnessDetectionReport = {
@@ -97,6 +100,8 @@ export type HarnessDetectionOptions = {
    * configuration change since then refuses the request instead of running it.
    */
   generation?: number;
+  /** The desktop app lookup (default: this computer's file system). */
+  desktopApps?: DesktopAppLookupOptions;
 };
 
 type SignInFormat = "json" | "text";
@@ -205,6 +210,7 @@ type DetectionJob = {
   homeDirectory: string;
   now: () => Date;
   reuseWindowMs: number;
+  desktopApps?: DesktopAppLookupOptions;
 };
 
 // At most one detection runs in this process, with at most one waiting; the
@@ -242,7 +248,7 @@ export function detectCodingHarnesses(
   const plans = harnessPlans(input, env);
   const key = JSON.stringify({ plans, limits, homeDirectory });
   const reuseWindowMs = Math.max(0, options.reuseWindowMs ?? HARNESS_DETECTION_REUSE_MS);
-  const job: DetectionJob = { key, plans, limits, env, homeDirectory, now: options.now ?? (() => new Date()), reuseWindowMs };
+  const job: DetectionJob = { key, plans, limits, env, homeDirectory, now: options.now ?? (() => new Date()), reuseWindowMs, desktopApps: options.desktopApps };
 
   if (lastDetection && lastDetection.key === key && Date.now() - lastDetection.finishedAt < Math.min(reuseWindowMs, lastDetection.reuseWindowMs)) {
     return Promise.resolve(lastDetection.report);
@@ -462,13 +468,16 @@ function withPathEntries(env: NodeJS.ProcessEnv, entries: string[], windows: boo
 async function runDetection(job: DetectionJob, stop: AbortSignal): Promise<HarnessDetectionReport> {
   const detectedAt = job.now().toISOString();
   const deadline = new AbortController();
+  const deadlineAt = Date.now() + job.limits.totalMs;
   const deadlineTimer = setTimeout(() => deadline.abort(), job.limits.totalMs);
   const onStop = () => deadline.abort();
   if (stop.aborted) deadline.abort();
   stop.addEventListener("abort", onStop, { once: true });
   try {
     const context = { limits: job.limits, env: probeEnvironment(job.env), cwd: job.homeDirectory, signal: deadline.signal };
-    const harnesses = await Promise.all(job.plans.map(plan => probeHarness(plan, context)));
+    // The desktop app lookup runs after the probe, under the same deadline, and is stopped with it.
+    const desktopApps: DesktopAppLookupOptions = { homeDirectory: job.homeDirectory, ...job.desktopApps, signal: deadline.signal, deadline: deadlineAt };
+    const harnesses = await Promise.all(job.plans.map(async plan => ({ ...await probeHarness(plan, context), desktop_app: await lookupDesktopApp(plan.provider, desktopApps) })));
     return {
       report_version: HARNESS_DETECTION_REPORT_VERSION,
       detected_at: detectedAt,
@@ -488,9 +497,9 @@ type ProbeContext = {
   signal: AbortSignal;
 };
 
-async function probeHarness(plan: HarnessPlan, context: ProbeContext): Promise<HarnessDetection> {
+async function probeHarness(plan: HarnessPlan, context: ProbeContext): Promise<Omit<HarnessDetection, "desktop_app">> {
   const probe = HARNESS_PROBES[plan.provider];
-  const entry: HarnessDetection = {
+  const entry: Omit<HarnessDetection, "desktop_app"> = {
     provider: plan.provider,
     enabled: plan.enabled,
     installed: plan.installed,

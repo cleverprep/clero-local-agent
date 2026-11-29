@@ -15,7 +15,9 @@ import {
   parseHarnessVersion,
   harnessDetectionGeneration,
   invalidateCodingHarnessDetection,
+  lookupDesktopApp,
   stopCodingHarnessDetection,
+  type DesktopAppLookupOptions,
   type HarnessDetectionInput,
   type HarnessDetectionOptions,
   type HarnessDetectionReport
@@ -144,9 +146,16 @@ function input(commands: { codex?: string; claude?: string; antigravity?: string
   };
 }
 
+/** A Mac without either desktop app: Codex and Claude Code report it missing, the others unknown. */
+const NO_DESKTOP_APPS: HarnessDetectionOptions["desktopApps"] = {
+  platform: "darwin",
+  homeDirectory: "/Users/nobody",
+  readFile: async () => { throw Object.assign(new Error("absent"), { code: "ENOENT" }); }
+};
+
 /** Every test runs afresh unless it asks for the reuse window. */
 function detect(request: HarnessDetectionInput, options: HarnessDetectionOptions = {}): Promise<HarnessDetectionReport> {
-  return detectCodingHarnesses(request, { reuseWindowMs: 0, ...options });
+  return detectCodingHarnesses(request, { reuseWindowMs: 0, desktopApps: NO_DESKTOP_APPS, ...options });
 }
 
 function harness(report: HarnessDetectionReport, provider: string) {
@@ -517,15 +526,15 @@ test("installed, not installed and task-relative commands; enabled follows the c
     assert.deepEqual(report.harnesses[0], {
       provider: "codex", enabled: true, installed: true, command: codex.path, path: codex.path,
       version: "0.167.0", sign_in: "signed_in", models: null,
-      checks: { version: "ok", sign_in: "ok", models: "unsupported" }
+      checks: { version: "ok", sign_in: "ok", models: "unsupported" }, desktop_app: "missing"
     });
     assert.deepEqual(report.harnesses[1], {
       provider: "claude-code", enabled: false, installed: false, command: missing, path: null,
-      version: null, sign_in: "unknown", models: null, checks: SKIPPED
+      version: null, sign_in: "unknown", models: null, checks: SKIPPED, desktop_app: "missing"
     });
     for (const [provider, command, enabled] of [["antigravity", "./bin/agy", true], ["cursor", "~/bin/agent", false]] as const) {
       assert.deepEqual(harness(report, provider), {
-        provider, enabled, installed: null, command, path: null, version: null, sign_in: "unknown", models: null, checks: SKIPPED
+        provider, enabled, installed: null, command, path: null, version: null, sign_in: "unknown", models: null, checks: SKIPPED, desktop_app: "unknown"
       });
     }
   });
@@ -541,7 +550,7 @@ test("only an enabled harness whose own executable sits in an absolute location 
     const off = await detect(input({ codex: codex.path, claude: missing, antigravity: missing, cursor: missing }, { codingEnabled: false }));
     assert.deepEqual(harness(off, "codex"), {
       provider: "codex", enabled: false, installed: true, command: codex.path, path: codex.path,
-      version: null, sign_in: "unknown", models: null, checks: SKIPPED
+      version: null, sign_in: "unknown", models: null, checks: SKIPPED, desktop_app: "missing"
     });
     assert.deepEqual(await codex.runs(), []);
 
@@ -578,7 +587,7 @@ test("only an enabled harness whose own executable sits in an absolute location 
         );
         assert.deepEqual(harness(report, "codex"), {
           provider: "codex", enabled: true, installed: null, command: "codex", path: null,
-          version: null, sign_in: "unknown", models: null, checks: SKIPPED
+          version: null, sign_in: "unknown", models: null, checks: SKIPPED, desktop_app: "missing"
         }, `PATH=${pathValue}`);
       }
       const absoluteOnly = await detect(
@@ -1064,4 +1073,98 @@ test("a configuration change invalidates the running detection: its probes stop,
     const fresh = await detect(input({ codex: other.path, claude: missing, antigravity: missing, cursor: missing }), { generation: harnessDetectionGeneration() });
     assert.equal(harness(fresh, "codex").version, "0.167.0");
   });
+});
+
+// ---------------------------------------------------------------------------
+// The desktop app lookup under the detection's deadline and stop
+
+type IdentifierCall = { file: string; timeoutMs: number; signal?: AbortSignal };
+
+/**
+ * A Mac whose every candidate Info.plist is a binary property list, and a
+ * stand-in for plutil that answers only when its signal fires or its time is
+ * up (as the real one is ended), never with an identifier.
+ */
+function stalledPlutil() {
+  const reads: string[] = [];
+  const calls: IdentifierCall[] = [];
+  const options: DesktopAppLookupOptions = {
+    platform: "darwin",
+    homeDirectory: "/Users/nobody",
+    readFile: async file => { reads.push(file); return Buffer.concat([Buffer.from("bplist00"), Buffer.alloc(32)]); },
+    binaryPlistIdentifier: (file, limits) => new Promise(resolve => {
+      calls.push({ file, ...limits });
+      const timer = setTimeout(() => resolve(null), limits.timeoutMs);
+      limits.signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(null); }, { once: true });
+    })
+  };
+  return { options, reads, calls };
+}
+
+async function until(condition: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const end = Date.now() + timeoutMs;
+  while (!condition() && Date.now() < end) await sleep(5);
+  assert.ok(condition(), "the condition was never met");
+}
+
+test("the desktop app lookup reads nothing once its signal has fired or its deadline has passed, and bounds plutil by the time left", async () => {
+  const stopped = stalledPlutil();
+  const controller = new AbortController();
+  controller.abort();
+  assert.equal(await lookupDesktopApp("codex", { ...stopped.options, signal: controller.signal }), "unknown");
+  assert.equal(await lookupDesktopApp("claude-code", { ...stopped.options, deadline: Date.now() - 1 }), "unknown");
+  assert.deepEqual([stopped.reads, stopped.calls], [[], []]);
+
+  // A deadline closer than plutil's own 3 seconds: plutil gets only the time left, then nothing more is read.
+  const late = stalledPlutil();
+  const started = Date.now();
+  assert.equal(await lookupDesktopApp("codex", { ...late.options, deadline: Date.now() + 150 }), "unknown");
+  assert.ok(Date.now() - started < 1_500, "not plutil's 3 seconds per candidate");
+  assert.equal(late.calls.length, 1, "no candidate after the deadline");
+  assert.ok(late.calls[0].timeoutMs > 0 && late.calls[0].timeoutMs <= 150, String(late.calls[0].timeoutMs));
+  assert.equal(late.reads.length, 1);
+
+  // Without a deadline each plutil keeps its own 3 seconds.
+  const free = stalledPlutil();
+  const freeController = new AbortController();
+  const answer = lookupDesktopApp("claude-code", { ...free.options, signal: freeController.signal });
+  await until(() => free.calls.length === 1);
+  assert.equal(free.calls[0].timeoutMs, 3_000);
+  assert.equal(free.calls[0].signal, freeController.signal);
+  freeController.abort();
+  assert.equal(await answer, "unknown");
+  assert.equal(free.calls.length, 1, "the signal stopped the lookup before the next candidate");
+});
+
+test("a configuration change stops the desktop app lookup of the running detection, and the next detection is not held up", async () => {
+  const stalled = stalledPlutil();
+  const missing = "/nonexistent/clero-detection/x";
+  const running = detect(input({ codex: missing, claude: missing, antigravity: missing, cursor: missing }), { desktopApps: stalled.options });
+  // Codex and Claude Code each wait in plutil on their first candidate.
+  await until(() => stalled.calls.length === 2);
+  assert.ok(stalled.calls.every(call => call.signal !== undefined && !call.signal.aborted && call.timeoutMs <= 3_000));
+  const started = Date.now();
+  invalidateCodingHarnessDetection();
+  await assert.rejects(running);
+  assert.ok(Date.now() - started < 1_000, "settled at once, not after plutil's limit");
+  assert.ok(stalled.calls.every(call => call.signal?.aborted === true), "each plutil was told to stop");
+  assert.equal(stalled.calls.length, 2, "no further candidate was read");
+  assert.equal(stalled.reads.length, 2);
+  // The next detection runs straight away.
+  const nextStarted = Date.now();
+  const fresh = await detect(input({ codex: missing, claude: missing, antigravity: missing, cursor: missing }));
+  assert.ok(Date.now() - nextStarted < 1_000);
+  assert.equal(harness(fresh, "codex").desktop_app, "missing");
+});
+
+test("the detection deadline also ends the desktop app lookup: plutil gets at most the time left and the answer is unknown", async () => {
+  const stalled = stalledPlutil();
+  const missing = "/nonexistent/clero-detection/y";
+  const started = Date.now();
+  const report = await detect(input({ codex: missing, claude: missing, antigravity: missing, cursor: missing }), { desktopApps: stalled.options, limits: { totalMs: 200 } });
+  assert.ok(Date.now() - started < 1_500, "the detection kept its 200 ms deadline");
+  assert.equal(harness(report, "codex").desktop_app, "unknown");
+  assert.equal(harness(report, "claude-code").desktop_app, "unknown");
+  assert.equal(stalled.calls.length, 2, "one candidate each, none after the deadline");
+  assert.ok(stalled.calls.every(call => call.timeoutMs <= 200), JSON.stringify(stalled.calls.map(call => call.timeoutMs)));
 });
