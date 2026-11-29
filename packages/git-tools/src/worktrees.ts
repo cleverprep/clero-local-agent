@@ -408,8 +408,11 @@ export async function addWorktree(
   if (targetExisted && !isEmptyRealDirectory(target)) {
     throw failure("path_occupied", `The worktree path is already occupied: ${target}`, { path: target });
   }
+  let savedRef: string | null = null;
   if (plan.staleEntry) {
-    // The target's own entry, whose folder is gone: only that entry is dropped, never anyone else's.
+    // The target's own entry, whose folder is gone: only that entry is dropped,
+    // never anyone else's, and its detached commits are kept first.
+    savedRef = await keepStaleEntryCommits(context.root, plan.staleEntry, target, git);
     const dropped = await git.run(context.root, ["worktree", "remove", "--", target], git.bound(git.readTimeoutMs));
     if (dropped.exit_code !== 0) {
       git.log("git.worktree_add: dropping the stale worktree entry failed", dropped, { target });
@@ -459,10 +462,11 @@ export async function addWorktree(
     });
     throw failure("outside_managed_directory", `The new worktree was not inside the managed directory and was removed.`);
   }
-  return worktreeAddResult({
+  const result = worktreeAddResult({
     target, subdirectory, branch, base, baseCommit,
     created: true, updated: movedFrom !== null, fetched, root: context.root
   });
+  return savedRef ? { ...result, saved_ref: savedRef } : result;
 }
 
 export async function removeWorktree(
@@ -484,13 +488,24 @@ export async function removeWorktree(
   const entries = await worktreeEntries(context.root, git);
   const entry = entries.find((candidate) => samePath(canonicalPathOrSelf(candidate.path), target));
   if (!pathExists(target)) {
+    let savedRef: string | null = null;
     if (entry && !entry.locked) {
       // Only the target's own stale entry is dropped; other worktrees whose
       // folders are absent right now (an unplugged drive) are left alone.
-      const dropped = await git.run(context.root, ["worktree", "remove", "--", target], git.readTimeoutMs);
-      if (dropped.exit_code !== 0) git.log("git.worktree_remove: dropping the stale worktree entry failed", dropped, { target });
+      // Its detached commits are kept first; when they cannot be, the entry stays.
+      let kept = true;
+      try {
+        savedRef = await keepStaleEntryCommits(context.root, entry, target, git);
+      } catch {
+        kept = false;
+      }
+      if (kept) {
+        const dropped = await git.run(context.root, ["worktree", "remove", "--", target], git.readTimeoutMs);
+        if (dropped.exit_code !== 0) git.log("git.worktree_remove: dropping the stale worktree entry failed", dropped, { target });
+      }
     }
-    return { removed: false, reason: "missing", uncommitted: false, unpushed: false };
+    const missing: JsonObject = { removed: false, reason: "missing", uncommitted: false, unpushed: false };
+    return savedRef ? { ...missing, saved_ref: savedRef } : missing;
   }
   if (!entry) {
     throw invalid("not_a_worktree", `Not a worktree of this repository: ${target}`);
@@ -614,6 +629,22 @@ async function headCommit(target: string, git: WorktreeGit): Promise<string> {
 async function hasUnreferencedCommits(target: string, git: WorktreeGit): Promise<boolean> {
   const counted = await git.read(target, ["rev-list", "--count", "HEAD", "--not", "--branches", "--remotes"]);
   return counted.exit_code !== 0 || Number(counted.stdout.trim()) > 0;
+}
+
+/**
+ * A missing worktree's entry holds its HEAD in `<common dir>/worktrees/<name>/HEAD`:
+ * a branch ref, or, when detached, the commit itself. Dropping the entry
+ * drops that commit's last reference when no branch or remote-tracking branch
+ * contains it, so it is kept under refs/clero/removed/ first, as a forced
+ * removal does. Throws (save_failed) when it cannot be kept.
+ */
+async function keepStaleEntryCommits(root: string, entry: WorktreeEntry, target: string, git: WorktreeGit): Promise<string | null> {
+  if (!entry.detached || !entry.head || !/^[0-9a-f]{40,64}$/.test(entry.head)) return null;
+  const counted = await git.read(root, ["rev-list", "--count", entry.head, "--not", "--branches", "--remotes"]);
+  if (counted.exit_code === 0 && Number(counted.stdout.trim()) === 0) return null;
+  const ref = await removedWorktreeRef(root, target, entry.head, git);
+  await saveRef(root, ref, entry.head, target, git);
+  return ref;
 }
 
 /**
