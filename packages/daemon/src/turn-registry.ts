@@ -16,7 +16,7 @@ export type CodingTurnEntry = {
   provider_session_id: string | null;
   session_key: string | null;
   cwd: string;
-  /** Stays null until per-turn worktrees exist. */
+  /** The Clero-managed git worktree the turn runs in, null when it runs in the person's own folder. */
   worktree_path: string | null;
   agent_id: string | null;
   event_run_id: string | null;

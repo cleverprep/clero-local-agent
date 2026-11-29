@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readdirSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import type { CodingTask } from "@clero-local-agent/coding-agents";
 import { ToolExecutionError, type ToolDefinition, type ToolExecutionContext } from "@clero-local-agent/mcp-runtime";
@@ -32,6 +32,8 @@ const CODING_TURN_TOOL = "coding_agent.start_task";
 const MAX_RECONCILE_TASKS = 50;
 const MAX_CANCEL_REQUESTS = 1_000;
 export const CODING_STATE_DIRECTORY = "coding-state";
+/** Where git-tools puts task worktrees: `<parent of the repository>/.clero-worktrees/<repository>/<name>/`. */
+const MANAGED_WORKTREES_DIRECTORY = ".clero-worktrees";
 
 /**
  * The pairing the durable state belongs to: the first 16 hex characters of
@@ -527,12 +529,25 @@ function entryFromTask(task: CodingTask): CodingTurnEntry {
     provider_session_id: task.provider_session_id ?? null,
     session_key: task.session_key ?? null,
     cwd: task.cwd,
-    worktree_path: null,
+    worktree_path: managedWorktreePath(task.cwd),
     agent_id: task.agent_id ?? null,
     event_run_id: task.event_run_id ?? null,
     local_task_id: task.local_task_id ?? null,
     started_at: task.started_at
   };
+}
+
+/**
+ * The Clero-managed worktree a turn runs in, from its cwd (the worktree or a
+ * subdirectory of it, as git.worktree_add returns it); null for any other folder.
+ */
+export function managedWorktreePath(cwd: string): string | null {
+  const parts = path.resolve(cwd).split(path.sep);
+  const index = parts.lastIndexOf(MANAGED_WORKTREES_DIRECTORY);
+  if (index < 1 || parts.length < index + 3) return null;
+  const candidate = parts.slice(0, index + 3).join(path.sep);
+  // A linked worktree has a .git file at its top.
+  return existsSync(path.join(candidate, ".git")) ? candidate : null;
 }
 
 /** The report for a turn a previous daemon instance left running; no seq (the counter is not persisted). */

@@ -15,7 +15,7 @@ import type {
 } from "@clero-local-agent/coding-agents";
 import type { ToolRegistry } from "@clero-local-agent/mcp-runtime";
 import type { JsonObject, RuntimeMessage } from "@clero-local-agent/protocol";
-import { CODING_STATE_DIRECTORY, codingStateScope, type CodingTurnTracker } from "../src/coding-turns.ts";
+import { CODING_STATE_DIRECTORY, codingStateScope, managedWorktreePath, type CodingTurnTracker } from "../src/coding-turns.ts";
 import { CodingAgentRouter, LocalRuntimeDaemon, type LocalRuntimeDaemonOptions } from "../src/daemon.ts";
 import { CODING_OUTBOX_DIRECTORY } from "../src/turn-outbox.ts";
 import { CODING_TURNS_FILE, isProcessAlive, readProcessStartTime, stopLeftoverProcess } from "../src/turn-registry.ts";
@@ -955,8 +955,10 @@ test("a completion handed to a socket that never delivers it is sent again on ea
     assert.equal(kept.completion.seq, 2);
     assert.equal(kept.completion.status, "completed");
 
-    // The ack is a known message.
-    await acknowledge(second.runtime, "codex_unconfirmed");
+    // The ack is a known message, handled at once, not behind the message queue.
+    second.runtime.enqueueMessage({ type: "local_task_completed_ack", task_id: "codex_unconfirmed" });
+    assert.equal(second.runtime.codingTurns.outbox.hasCompletion("codex_unconfirmed"), false, "handled without waiting for the queue");
+    await second.runtime.messageQueue;
     assert.deepEqual(warnings.filter(message => /ignored unknown runtime message/.test(message)), []);
     assert.deepEqual(outboxRecords(stateDirectory), [], "gone from disk after the ack");
     const afterAck = goOnline(second.runtime);
@@ -1181,5 +1183,29 @@ test("an unconfirmed completion is sent on at most five connects; the count surv
   } finally {
     await shutDown(second.daemon);
     await rm(stateDirectory, { recursive: true, force: true });
+  }
+});
+
+test("the registry records the managed worktree a turn runs in, and null for the person's own folder", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "clero-turn-worktree-"));
+  const { daemon, runtime } = makeDaemon();
+  try {
+    const worktree = path.join(directory, ".clero-worktrees", "repository", "task-7");
+    await mkdir(path.join(worktree, "packages", "web"), { recursive: true });
+    await writeFile(path.join(worktree, ".git"), "gitdir: ../../../repository/.git/worktrees/task-7\n");
+    await mkdir(path.join(directory, ".clero-worktrees", "repository", "no-git"), { recursive: true });
+    assert.equal(managedWorktreePath(worktree), worktree);
+    assert.equal(managedWorktreePath(path.join(worktree, "packages", "web")), worktree, "a subdirectory of the worktree");
+    assert.equal(managedWorktreePath(path.join(directory, ".clero-worktrees", "repository")), null, "the managed directory itself");
+    assert.equal(managedWorktreePath(path.join(directory, ".clero-worktrees", "repository", "no-git")), null, "not a worktree");
+    assert.equal(managedWorktreePath(directory), null);
+
+    runtime.codingTurns.observe(codingTask("codex_in_worktree", { cwd: path.join(worktree, "packages", "web") }));
+    runtime.codingTurns.observe(codingTask("codex_in_own_folder", { cwd: directory }));
+    assert.equal(runtime.codingTurns.registry.get("codex_in_worktree")!.worktree_path, worktree);
+    assert.equal(runtime.codingTurns.registry.get("codex_in_own_folder")!.worktree_path, null);
+  } finally {
+    await shutDown(daemon);
+    await rm(directory, { recursive: true, force: true });
   }
 });
