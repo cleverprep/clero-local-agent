@@ -136,20 +136,21 @@ The `coding_agent.open_in_app` tool opens a coding session in its harness's desk
 | harness | macOS | Windows |
 |---|---|---|
 | Codex | `/usr/bin/open codex://threads/<id>` | `powershell.exe -NoProfile -Command "& { param($target) Start-Process -FilePath $target }" codex://threads/<id>` (the way the Codex CLI opens its links) |
-| Claude Code | `/usr/bin/script -q /dev/null <claude> --desktop --resume <id>` (a pseudo-terminal, which `--desktop` needs) | `<claude> --desktop --resume <id>` in a console of its own |
+| Claude Code | `/usr/bin/script -q /dev/null <claude> --desktop --resume <id>` (a pseudo-terminal, which `--desktop` needs) | `powershell.exe -NoProfile -Command "<fixed script>"`, whose script runs `Start-Process -FilePath <claude> -ArgumentList --desktop, --resume, <id> -WindowStyle Hidden` (a console of its own, which `--desktop` needs, its window hidden), waits up to 15 seconds for that process alone and exits with its exit code |
 
 Restrictions:
 
 - the input is exactly a harness name (`codex` or `claude-code`) and a session id; any other key, any other harness and an id that is not a UUID (8-4-4-4-12 hexadecimal, any version) are refused before any process starts
 - `<id>` is that UUID, lower-cased; `<claude>` is the Claude Code command from the local coding configuration, resolved the way the Claude Code adapter runs it; nothing else in a command line comes from the request
-- no shell (on Windows never a `.cmd` or `.bat` file), no stdin, the daemon's own working directory, the daemon's own credentials removed from the environment
+- no shell, no stdin, the daemon's own working directory, the daemon's own credentials removed from the environment
 - on Windows PowerShell joins the arguments after `-Command` into the command text, so the link is parsed as part of it; this is safe because the link is `codex://threads/` and a strictly checked lower-case UUID (hexadecimal digits and hyphens only)
-- 20 seconds for the whole run; on the limit, macOS: the command's process group, every process below it and their own process groups get SIGKILL (the process list is read with `/bin/ps -A -o pid=,ppid=,pgid=` under a 1 second limit, because `script` starts Claude Code in a session of its own); Windows: only the started process is ended, not its tree, so a desktop app it already launched keeps running
+- on Windows `<claude>` and `<id>` never appear in the command text: they reach the fixed script only as the values of the environment variables `CLERO_OPEN_IN_APP_EXECUTABLE` and `CLERO_OPEN_IN_APP_SESSION_ID`, passed to its script block as parameters; a `.cmd` or `.bat` launcher (an npm install) is started by `Start-Process` through its file association, which runs it with `cmd.exe`, and one whose path holds `%` or `!` (which `cmd.exe` would expand) is refused
+- 20 seconds for the whole run; on the limit, macOS: the command's process group, every process below it and their own process groups get SIGKILL (the process list is read with `/bin/ps -A -o pid=,ppid=,pgid=` under a 1 second limit, because `script` starts Claude Code in a session of its own); Windows: only the started process (PowerShell) is ended, not its tree, so a desktop app it already launched keeps running; for Claude Code the script itself stops Claude Code, and only that process, after 15 seconds, and the result is `timeout`
 - Linux and every other platform: nothing runs
 
 The command's output is read only to tell the result (at most the last 64 KB) and never leaves the computer. The answer is `ok` with the harness, or a result code (`unsupported_platform`, `harness_not_installed`, `app_not_installed`, `session_not_found`, `session_running`, `needs_terminal`, `timeout`, `failed`). Each call writes one local audit record with the request id, the harness, `ok` and the code, never any output.
 
-The harness detection report also says, per harness, whether its desktop app is installed (`installed`, `missing` or `unknown`). On macOS it reads `Contents/Info.plist` of the known application bundles in `/Applications` and `~/Applications` and checks the bundle identifier (`com.openai.codex`, `com.anthropic.claudefordesktop`); a binary property list is read with `/usr/bin/plutil -extract CFBundleIdentifier raw -o - <file>` under a 3 second limit. Linux reports `missing`; Windows and every other harness report `unknown`.
+The harness detection report also says, per harness, whether its desktop app is installed (`installed`, `missing` or `unknown`). On macOS it reads `Contents/Info.plist` of the known application bundles in `/Applications` and `~/Applications` and checks the bundle identifier (`com.openai.codex`, `com.anthropic.claudefordesktop`); a binary property list is read with `/usr/bin/plutil -extract CFBundleIdentifier raw -o - <file>` under a 3 second limit, or the detection's time left when that is less. The lookup is part of the detection: past its deadline, or when the detection is stopped or the coding configuration changes, no further bundle is read, a running `plutil` is ended and the answer is `unknown`. Linux reports `missing`; Windows and every other harness report `unknown`.
 
 ## Shell
 

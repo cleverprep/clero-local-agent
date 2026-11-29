@@ -468,13 +468,15 @@ function withPathEntries(env: NodeJS.ProcessEnv, entries: string[], windows: boo
 async function runDetection(job: DetectionJob, stop: AbortSignal): Promise<HarnessDetectionReport> {
   const detectedAt = job.now().toISOString();
   const deadline = new AbortController();
+  const deadlineAt = Date.now() + job.limits.totalMs;
   const deadlineTimer = setTimeout(() => deadline.abort(), job.limits.totalMs);
   const onStop = () => deadline.abort();
   if (stop.aborted) deadline.abort();
   stop.addEventListener("abort", onStop, { once: true });
   try {
     const context = { limits: job.limits, env: probeEnvironment(job.env), cwd: job.homeDirectory, signal: deadline.signal };
-    const desktopApps = { homeDirectory: job.homeDirectory, ...job.desktopApps };
+    // The desktop app lookup runs after the probe, under the same deadline, and is stopped with it.
+    const desktopApps: DesktopAppLookupOptions = { homeDirectory: job.homeDirectory, ...job.desktopApps, signal: deadline.signal, deadline: deadlineAt };
     const harnesses = await Promise.all(job.plans.map(async plan => ({ ...await probeHarness(plan, context), desktop_app: await lookupDesktopApp(plan.provider, desktopApps) })));
     return {
       report_version: HARNESS_DETECTION_REPORT_VERSION,

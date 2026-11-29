@@ -90,14 +90,40 @@ export const MACOS_SCRIPT = "/usr/bin/script";
  */
 export const WINDOWS_OPEN_LINK_SCRIPT = "& { param($target) Start-Process -FilePath $target }";
 
+/** The environment variables that carry the Claude Code executable and the id to WINDOWS_CLAUDE_DESKTOP_SCRIPT. */
+export const WINDOWS_CLAUDE_EXECUTABLE_ENV = "CLERO_OPEN_IN_APP_EXECUTABLE";
+export const WINDOWS_CLAUDE_SESSION_ENV = "CLERO_OPEN_IN_APP_SESSION_ID";
+/** How long the script waits for Claude Code itself (inside the 20 second limit of the whole run). */
+export const WINDOWS_CLAUDE_WAIT_MS = 15_000;
+/** The script's exit code when Claude Code did not exit within WINDOWS_CLAUDE_WAIT_MS. */
+export const WINDOWS_CLAUDE_TIMEOUT_EXIT = 124;
+/**
+ * Windows Claude Code: `--desktop` refuses to run without a terminal, so
+ * PowerShell's Start-Process starts it (without -NoNewWindow: a console
+ * program gets a new console of its own, its window hidden; the console and
+ * its standard handles are still real). The executable and the id reach the
+ * script only as the values of two environment variables, passed as the
+ * script block's parameters: PowerShell joins the arguments after `-Command`
+ * into the command text, and an executable path (spaces, apostrophes) must
+ * never be parsed as code. A .cmd or .bat launcher is started the same way,
+ * through its file association. Only Claude Code itself is waited for, not
+ * what it starts (Start-Process -Wait would also wait for the desktop app it
+ * launches); past WINDOWS_CLAUDE_WAIT_MS that process alone is stopped and the
+ * script exits WINDOWS_CLAUDE_TIMEOUT_EXIT. Any error exits 1.
+ */
+export const WINDOWS_CLAUDE_DESKTOP_SCRIPT =
+  "& { param($exe, $id) $ErrorActionPreference = 'Stop'; " +
+  "$p = Start-Process -FilePath $exe -ArgumentList @('--desktop', '--resume', $id) -WindowStyle Hidden -PassThru; " +
+  "$null = $p.Handle; " +
+  `if (-not $p.WaitForExit(${WINDOWS_CLAUDE_WAIT_MS})) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; exit ${WINDOWS_CLAUDE_TIMEOUT_EXIT} }; ` +
+  "$code = $p.ExitCode; if ($null -eq $code) { exit 1 }; exit $code } " +
+  `$env:${WINDOWS_CLAUDE_EXECUTABLE_ENV} $env:${WINDOWS_CLAUDE_SESSION_ENV}`;
+
 export type OpenInAppCommand = {
   file: string;
   args: string[];
-  /**
-   * Windows Claude Code only: it refuses to run without a console, so it gets
-   * its own console and no pipes; its result is told by the exit code alone.
-   */
-  console: boolean;
+  /** Added to the child's environment (Windows Claude Code: the values its script reads). */
+  env?: Readonly<Record<string, string>>;
 };
 
 export function codexThreadLink(sessionId: string): string {
@@ -131,18 +157,23 @@ export function openInAppCommand(
   if (harness === "codex") {
     const link = codexThreadLink(id);
     return options.platform === "darwin"
-      ? { file: MACOS_OPEN, args: [link], console: false }
-      : { file: windowsPowerShell(options.env ?? {}), args: ["-NoProfile", "-Command", WINDOWS_OPEN_LINK_SCRIPT, link], console: false };
+      ? { file: MACOS_OPEN, args: [link] }
+      : { file: windowsPowerShell(options.env ?? {}), args: ["-NoProfile", "-Command", WINDOWS_OPEN_LINK_SCRIPT, link] };
   }
   const executable = options.claudeExecutable;
   if (!executable) {
     throw new Error("The Claude Code executable is required.");
   }
   // `--desktop` refuses to run without a terminal: on macOS it runs under a
-  // pseudo-terminal from script(1), its transcript going to /dev/null.
+  // pseudo-terminal from script(1), its transcript going to /dev/null; on
+  // Windows in a console of its own (WINDOWS_CLAUDE_DESKTOP_SCRIPT).
   return options.platform === "darwin"
-    ? { file: MACOS_SCRIPT, args: ["-q", "/dev/null", executable, "--desktop", "--resume", id], console: false }
-    : { file: executable, args: ["--desktop", "--resume", id], console: true };
+    ? { file: MACOS_SCRIPT, args: ["-q", "/dev/null", executable, "--desktop", "--resume", id] }
+    : {
+        file: windowsPowerShell(options.env ?? {}),
+        args: ["-NoProfile", "-Command", WINDOWS_CLAUDE_DESKTOP_SCRIPT],
+        env: { [WINDOWS_CLAUDE_EXECUTABLE_ENV]: executable, [WINDOWS_CLAUDE_SESSION_ENV]: id }
+      };
 }
 
 function validatedSessionId(sessionId: string): string {
@@ -164,8 +195,9 @@ const ANSI_ESCAPES = /\u001B\][^\u0007\u001B]{0,512}(?:\u0007|\u001B\\)?|\u001B\
  * non-interactive refusal, "No session found with ID", "Couldn't check whether
  * that session is in use" (failed), a session in use elsewhere ("is open in
  * another terminal", "already running", "still running", "already open"),
- * "Claude Desktop is not installed", and script(1) not finding the executable.
- * Anything else is `failed`.
+ * "Claude Desktop is not installed", and script(1) not finding the executable;
+ * on Windows (where only the exit code tells) WINDOWS_CLAUDE_TIMEOUT_EXIT is
+ * `timeout`. Anything else is `failed`.
  */
 export function classifyOpenInAppExit(
   harness: OpenInAppHarness,
@@ -186,6 +218,7 @@ export function classifyOpenInAppExit(
     }
     return "failed";
   }
+  if (platform === "win32" && exitCode === WINDOWS_CLAUDE_TIMEOUT_EXIT) return "timeout";
   if (/can(?:'|’|no)t run non-interactively/i.test(text)) return "needs_terminal";
   if (/No session found with ID/i.test(text)) return "session_not_found";
   if (/Couldn(?:'|’)t check whether that session is in use/i.test(text)) return "failed";
@@ -253,8 +286,9 @@ export async function openInApp(
     if (!resolved) {
       return refused("harness_not_installed");
     }
-    // A .cmd or .bat file would run through cmd.exe, which is a shell.
-    if (runtime.platform === "win32" && /\.(?:cmd|bat)$/i.test(resolved)) {
+    // A .cmd or .bat launcher is started through its file association
+    // (cmd.exe), which would expand % and ! in its path: such a path is refused.
+    if (runtime.platform === "win32" && /\.(?:cmd|bat)$/i.test(resolved) && /[%!]/.test(resolved)) {
       return refused("failed");
     }
     claudeExecutable = resolved;
@@ -285,21 +319,24 @@ const PIPE_DRAIN_MS = 1_000;
 
 /**
  * Runs one fixed command without a shell and with stdin closed; never throws.
- * Keeps only the last `maxOutputBytes` of its output. On the time limit the
- * process tree is ended and the run is a timeout.
+ * Keeps only the last `maxOutputBytes` of its output. On the time limit, or
+ * when `signal` fires, the process tree is ended and the run is a timeout.
  */
-function runFixedCommand(command: OpenInAppCommand, runtime: OpenInAppRuntime): Promise<FixedRun> {
+function runFixedCommand(command: OpenInAppCommand, runtime: OpenInAppRuntime, signal?: AbortSignal): Promise<FixedRun> {
   const windows = runtime.platform === "win32";
   const options: SpawnOptions = {
-    env: childEnvironment(runtime.env),
+    env: childEnvironment(runtime.env, command.env),
     shell: false,
-    stdio: command.console ? "ignore" : ["ignore", "pipe", "pipe"],
-    // Its own process group (POSIX) lets the time limit reach whatever it started;
-    // on Windows only Claude Code is detached, to get a console of its own.
-    detached: windows ? command.console : true,
-    windowsHide: !command.console
+    stdio: ["ignore", "pipe", "pipe"],
+    // Its own process group (POSIX) lets the time limit reach whatever it started.
+    detached: !windows,
+    windowsHide: true
   };
   return new Promise(resolve => {
+    if (signal?.aborted) {
+      resolve({ outcome: "timeout" });
+      return;
+    }
     let child: ChildProcess;
     try {
       child = runtime.spawn(command.file, [...command.args], options);
@@ -317,6 +354,7 @@ function runFixedCommand(command: OpenInAppCommand, runtime: OpenInAppRuntime): 
     const finish = (run: FixedRun) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener("abort", onLimit);
       if (limitTimer) clearTimeout(limitTimer);
       if (drainTimer) clearTimeout(drainTimer);
       child.stdout?.destroy();
@@ -325,15 +363,17 @@ function runFixedCommand(command: OpenInAppCommand, runtime: OpenInAppRuntime): 
     };
     const exitedRun = (): FixedRun => ({ outcome: "exited", exitCode, output: output.toString("utf8") });
     let timedOut = false;
-    limitTimer = setTimeout(() => {
-      if (settled) return;
+    const onLimit = () => {
+      if (settled || timedOut) return;
       timedOut = true;
       // The result waits until the processes are ended; whatever they do meanwhile is ignored.
       Promise.resolve()
         .then(() => runtime.terminate(child))
         .catch(() => undefined)
         .then(() => finish({ outcome: "timeout" }));
-    }, runtime.timeoutMs);
+    };
+    limitTimer = setTimeout(onLimit, runtime.timeoutMs);
+    signal?.addEventListener("abort", onLimit, { once: true });
 
     const collect = (chunk: Buffer | string) => {
       if (settled || timedOut) return;
@@ -350,6 +390,7 @@ function runFixedCommand(command: OpenInAppCommand, runtime: OpenInAppRuntime): 
       exited = true;
       exitCode = code;
       if (limitTimer) clearTimeout(limitTimer);
+      signal?.removeEventListener("abort", onLimit);
       drainTimer = setTimeout(() => finish(exitedRun()), PIPE_DRAIN_MS);
     });
     child.on("close", code => {
@@ -382,7 +423,9 @@ export type ProcessEntry = { pid: number; ppid: number; pgid: number };
  * SIGKILL goes to the run's process group, to every descendant and to every
  * descendant's own process group. Windows: only the process itself is ended,
  * never its tree (no taskkill /T): the desktop app a run has already launched
- * may sit in that tree and must keep running.
+ * may sit in that tree and must keep running. (For Claude Code that process is
+ * PowerShell, whose script has already stopped Claude Code itself, and only
+ * it, on its own shorter limit.)
  */
 export async function endOpenInAppProcess(
   child: ChildProcess,
@@ -450,7 +493,7 @@ export function parseProcessTable(text: string): ProcessEntry[] {
 
 async function readProcessTable(): Promise<ProcessEntry[]> {
   const run = await runFixedCommand(
-    { file: MACOS_PS, args: ["-A", "-o", "pid=,ppid=,pgid="], console: false },
+    { file: MACOS_PS, args: ["-A", "-o", "pid=,ppid=,pgid="] },
     defaultRuntime({ timeoutMs: PROCESS_TABLE_TIMEOUT_MS, maxOutputBytes: 4 * 1024 * 1024, terminate: child => { child.kill("SIGKILL"); } })
   );
   return run.outcome === "exited" && run.exitCode === 0 ? parseProcessTable(run.output) : [];
@@ -461,15 +504,17 @@ function errorCodeOf(error: unknown): string | null {
   return typeof code === "string" ? code : null;
 }
 
-/** The daemon's environment without its own credentials. */
-function childEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+/** The daemon's environment without its own credentials, plus `extra` (replacing any same name, in any case). */
+function childEnvironment(env: NodeJS.ProcessEnv, extra: Readonly<Record<string, string>> = {}): NodeJS.ProcessEnv {
+  const extraNames = new Set(Object.keys(extra).map(name => name.toUpperCase()));
   const childEnv: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(env)) {
     const upper = name.toUpperCase();
     if (upper === "CLERO_LOCAL_RUNTIME_TOKEN" || (upper.startsWith("CLERO_") && /TOKEN|SECRET|KEY/.test(upper))) continue;
+    if (extraNames.has(upper)) continue;
     childEnv[name] = value;
   }
-  return childEnv;
+  return { ...childEnv, ...extra };
 }
 
 // ---------------------------------------------------------------------------
@@ -575,8 +620,15 @@ export type DesktopAppLookupOptions = {
    * cannot be read, is not a regular file or is larger.
    */
   readFile?: (file: string, maxBytes: number) => Promise<Buffer>;
-  /** CFBundleIdentifier of a binary property list, or null (default: plutil, fixed arguments, a short limit). */
-  binaryPlistIdentifier?: (file: string) => Promise<string | null>;
+  /**
+   * CFBundleIdentifier of a binary property list, or null (default: plutil,
+   * fixed arguments, at most `timeoutMs`, ended when `signal` fires).
+   */
+  binaryPlistIdentifier?: (file: string, limits: { timeoutMs: number; signal?: AbortSignal }) => Promise<string | null>;
+  /** Stops the lookup (the detection request's): no further bundle is read, a running plutil is ended, and the answer is unknown. */
+  signal?: AbortSignal;
+  /** When the lookup must be done (Date.now() milliseconds): no bundle is read after it, and each plutil gets at most the time left. */
+  deadline?: number;
 };
 
 type BundleState = { state: "absent" } | { state: "unreadable" } | { state: "found"; identifier: string };
@@ -585,7 +637,8 @@ type BundleState = { state: "absent" } | { state: "unreadable" } | { state: "fou
  * Whether this computer has the harness's desktop app. macOS: an
  * `Info.plist` with the expected bundle identifier in one of the known
  * bundles in `/Applications` or `~/Applications` is installed; none there is
- * missing; a bundle that cannot be read leaves it unknown. Linux: missing.
+ * missing; a bundle that cannot be read leaves it unknown, as does a lookup
+ * stopped by `signal` or `deadline` before it is answered. Linux: missing.
  * Windows, any other platform and any other harness: unknown.
  */
 export async function lookupDesktopApp(provider: CodingAgentProvider | string, options: DesktopAppLookupOptions = {}): Promise<HarnessDesktopApp> {
@@ -611,9 +664,13 @@ export async function lookupDesktopApp(provider: CodingAgentProvider | string, o
   }
   const readFile = options.readFile ?? readBoundedFile;
   const binaryIdentifier = options.binaryPlistIdentifier ?? plutilIdentifier;
+  const { signal, deadline } = options;
+  const timeLeft = () => deadline === undefined ? PLIST_IDENTIFIER_TIMEOUT_MS : Math.min(PLIST_IDENTIFIER_TIMEOUT_MS, deadline - Date.now());
+  const limitedIdentifier = (file: string) => binaryIdentifier(file, { timeoutMs: timeLeft(), signal });
   for (const folder of folders) {
     for (const bundle of app.bundles) {
-      const found = await bundleIdentifier(path.posix.join(folder, bundle, "Contents", "Info.plist"), readFile, binaryIdentifier);
+      if (signal?.aborted || timeLeft() <= 0) return "unknown";
+      const found = await bundleIdentifier(path.posix.join(folder, bundle, "Contents", "Info.plist"), readFile, limitedIdentifier);
       if (found.state === "unreadable") {
         uncertain = true;
       } else if (found.state === "found" && found.identifier.toLowerCase() === app.identifier) {
@@ -630,7 +687,7 @@ const BUNDLE_IDENTIFIER = /^[A-Za-z0-9.-]{1,255}$/;
 async function bundleIdentifier(
   file: string,
   readFile: NonNullable<DesktopAppLookupOptions["readFile"]>,
-  binaryIdentifier: NonNullable<DesktopAppLookupOptions["binaryPlistIdentifier"]>
+  binaryIdentifier: (file: string) => Promise<string | null>
 ): Promise<BundleState> {
   let data: Buffer;
   try {
@@ -675,11 +732,14 @@ async function readBoundedFile(file: string, maxBytes: number): Promise<Buffer> 
   }
 }
 
-/** `/usr/bin/plutil -extract CFBundleIdentifier raw -o - <file>`: no shell, no stdin, a short limit. */
-async function plutilIdentifier(file: string): Promise<string | null> {
+/** `/usr/bin/plutil -extract CFBundleIdentifier raw -o - <file>`: no shell, no stdin, a short limit, ended when `signal` fires. */
+async function plutilIdentifier(file: string, limits: { timeoutMs: number; signal?: AbortSignal }): Promise<string | null> {
+  const timeoutMs = Math.min(PLIST_IDENTIFIER_TIMEOUT_MS, limits.timeoutMs);
+  if (!(timeoutMs > 0) || limits.signal?.aborted) return null;
   const run = await runFixedCommand(
-    { file: MACOS_PLUTIL, args: ["-extract", "CFBundleIdentifier", "raw", "-o", "-", file], console: false },
-    defaultRuntime({ timeoutMs: PLIST_IDENTIFIER_TIMEOUT_MS, maxOutputBytes: 4 * 1024, terminate: child => { child.kill("SIGKILL"); } })
+    { file: MACOS_PLUTIL, args: ["-extract", "CFBundleIdentifier", "raw", "-o", "-", file] },
+    defaultRuntime({ timeoutMs, maxOutputBytes: 4 * 1024, terminate: child => { child.kill("SIGKILL"); } }),
+    limits.signal
   );
   if (run.outcome !== "exited" || run.exitCode !== 0) return null;
   const identifier = run.output.trim();

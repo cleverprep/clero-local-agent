@@ -14,6 +14,11 @@ import {
   OPEN_IN_APP_MAX_OUTPUT_BYTES,
   OPEN_IN_APP_TIMEOUT_MS,
   OPEN_IN_APP_TOOL,
+  WINDOWS_CLAUDE_DESKTOP_SCRIPT,
+  WINDOWS_CLAUDE_EXECUTABLE_ENV,
+  WINDOWS_CLAUDE_SESSION_ENV,
+  WINDOWS_CLAUDE_TIMEOUT_EXIT,
+  WINDOWS_CLAUDE_WAIT_MS,
   WINDOWS_OPEN_LINK_SCRIPT,
   MACOS_PS,
   classifyOpenInAppExit,
@@ -124,21 +129,40 @@ function runtime(behaviour: Behaviour, overrides: Partial<OpenInAppRuntime> = {}
 
 test("the command for each harness and platform is built only from fixed tokens, the configured executable and the id", () => {
   assert.deepEqual(openInAppCommand("codex", V7, { platform: "darwin" }), {
-    file: "/usr/bin/open", args: [`codex://threads/${V7}`], console: false
+    file: "/usr/bin/open", args: [`codex://threads/${V7}`]
   });
   assert.deepEqual(openInAppCommand("codex", V7, { platform: "win32", env: { SystemRoot: "C:\\Windows" } }), {
     file: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-    args: ["-NoProfile", "-Command", "& { param($target) Start-Process -FilePath $target }", `codex://threads/${V7}`],
-    console: false
+    args: ["-NoProfile", "-Command", "& { param($target) Start-Process -FilePath $target }", `codex://threads/${V7}`]
   });
   assert.equal(openInAppCommand("codex", V7, { platform: "win32", env: {} })?.file, "powershell.exe", "the bare name, as the Codex CLI runs it");
   assert.equal(openInAppCommand("codex", V7, { platform: "win32", env: { SystemRoot: "relative\\dir" } })?.file, "powershell.exe");
   assert.deepEqual(openInAppCommand("claude-code", V4, { platform: "darwin", claudeExecutable: "/opt/tools/claude" }), {
-    file: "/usr/bin/script", args: ["-q", "/dev/null", "/opt/tools/claude", "--desktop", "--resume", V4], console: false
+    file: "/usr/bin/script", args: ["-q", "/dev/null", "/opt/tools/claude", "--desktop", "--resume", V4]
   });
-  assert.deepEqual(openInAppCommand("claude-code", V4, { platform: "win32", claudeExecutable: "C:\\Tools\\claude.exe" }), {
-    file: "C:\\Tools\\claude.exe", args: ["--desktop", "--resume", V4], console: true
+  // Windows Claude Code: PowerShell's fixed script; the executable and the id only as environment values.
+  assert.deepEqual(openInAppCommand("claude-code", V4, { platform: "win32", env: { SystemRoot: "C:\\Windows" }, claudeExecutable: "C:\\Program Files\\O'Brien\\claude.exe" }), {
+    file: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    args: ["-NoProfile", "-Command", WINDOWS_CLAUDE_DESKTOP_SCRIPT],
+    env: { CLERO_OPEN_IN_APP_EXECUTABLE: "C:\\Program Files\\O'Brien\\claude.exe", CLERO_OPEN_IN_APP_SESSION_ID: V4 }
   });
+  assert.equal(openInAppCommand("claude-code", V4, { platform: "win32", claudeExecutable: "C:\\npm\\claude.cmd" })?.file, "powershell.exe");
+  assert.deepEqual([WINDOWS_CLAUDE_EXECUTABLE_ENV, WINDOWS_CLAUDE_SESSION_ENV, WINDOWS_CLAUDE_WAIT_MS, WINDOWS_CLAUDE_TIMEOUT_EXIT], ["CLERO_OPEN_IN_APP_EXECUTABLE", "CLERO_OPEN_IN_APP_SESSION_ID", 15_000, 124]);
+  assert.equal(
+    WINDOWS_CLAUDE_DESKTOP_SCRIPT,
+    "& { param($exe, $id) $ErrorActionPreference = 'Stop'; " +
+      "$p = Start-Process -FilePath $exe -ArgumentList @('--desktop', '--resume', $id) -WindowStyle Hidden -PassThru; " +
+      "$null = $p.Handle; " +
+      "if (-not $p.WaitForExit(15000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; exit 124 }; " +
+      "$code = $p.ExitCode; if ($null -eq $code) { exit 1 }; exit $code } " +
+      "$env:CLERO_OPEN_IN_APP_EXECUTABLE $env:CLERO_OPEN_IN_APP_SESSION_ID"
+  );
+  // A new console of its own (no -NoNewWindow), only Claude Code itself waited for (no -Wait), no tree kill.
+  assert.doesNotMatch(WINDOWS_CLAUDE_DESKTOP_SCRIPT, /-NoNewWindow|-Wait\b|taskkill|\/T\b/);
+  // Nothing of the executable or the id is in the command text.
+  for (const arg of openInAppCommand("claude-code", V4, { platform: "win32", claudeExecutable: "C:\\Tools\\claude.exe" })!.args) {
+    assert.equal(arg.includes(V4) || arg.includes("Tools"), false, arg);
+  }
   for (const platform of ["linux", "freebsd", "android"] as const) {
     assert.equal(openInAppCommand("codex", V7, { platform }), null);
     assert.equal(openInAppCommand("claude-code", V7, { platform, claudeExecutable: "/opt/tools/claude" }), null);
@@ -188,20 +212,30 @@ test("each run uses no shell, a closed stdin, no folder and the environment with
   await openInApp({ harness: "claude-code", sessionId: V4 }, {}, override.value);
   assert.deepEqual([fallback.resolved, override.resolved], [["claude"], ["/custom/claude"]]);
 
-  // Windows: Codex through PowerShell's fixed script; Claude Code with a console of its own.
+  // Windows: Codex and Claude Code each through PowerShell's own fixed script.
   const windowsCodex = runtime(exits(0), { platform: "win32", env: { SystemRoot: "C:\\Windows" } });
   await openInApp({ harness: "codex", sessionId: V7 }, {}, windowsCodex.value);
   assert.equal(windowsCodex.calls[0].file, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
   assert.deepEqual(windowsCodex.calls[0].args.slice(0, 3), ["-NoProfile", "-Command", WINDOWS_OPEN_LINK_SCRIPT]);
   assert.equal(windowsCodex.calls[0].options.detached, false);
   assert.equal(windowsCodex.calls[0].options.windowsHide, true);
-  const windowsClaude = runtime(exits(0), { platform: "win32", env: {}, resolveExecutable: () => "C:\\Tools\\claude.exe" });
-  await openInApp({ harness: "claude-code", sessionId: V4 }, {}, windowsClaude.value);
-  assert.deepEqual([windowsClaude.calls[0].file, windowsClaude.calls[0].args], ["C:\\Tools\\claude.exe", ["--desktop", "--resume", V4]]);
-  assert.equal(windowsClaude.calls[0].options.stdio, "ignore");
-  assert.equal(windowsClaude.calls[0].options.detached, true);
-  assert.equal(windowsClaude.calls[0].options.windowsHide, false);
-  assert.equal(windowsClaude.calls[0].options.shell, false);
+  const windowsClaude = runtime(exits(0), {
+    platform: "win32",
+    env: { SystemRoot: "C:\\Windows", CLERO_LOCAL_RUNTIME_TOKEN: RUNTIME_ENV.CLERO_LOCAL_RUNTIME_TOKEN, clero_open_in_app_executable: "C:\\planted.exe" },
+    resolveExecutable: () => "C:\\Tools\\claude.exe"
+  });
+  assert.deepEqual(await openInApp({ harness: "claude-code", sessionId: V4 }, {}, windowsClaude.value), { ok: true, harness: "claude-code", opened: "app" });
+  const windowsClaudeCall = windowsClaude.calls[0];
+  assert.deepEqual([windowsClaudeCall.file, windowsClaudeCall.args], ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", ["-NoProfile", "-Command", WINDOWS_CLAUDE_DESKTOP_SCRIPT]]);
+  assert.deepEqual(windowsClaudeCall.options.stdio, ["ignore", "pipe", "pipe"]);
+  assert.equal(windowsClaudeCall.options.detached, false);
+  assert.equal(windowsClaudeCall.options.windowsHide, true);
+  assert.equal(windowsClaudeCall.options.shell, false);
+  assert.deepEqual(windowsClaudeCall.options.env, {
+    SystemRoot: "C:\\Windows",
+    CLERO_OPEN_IN_APP_EXECUTABLE: "C:\\Tools\\claude.exe",
+    CLERO_OPEN_IN_APP_SESSION_ID: V4
+  }, "the values replace any same name in another case; the daemon's credentials stay out");
 });
 
 test("bad ids, an unknown harness and an unknown key are refused before anything is spawned", async () => {
@@ -323,6 +357,21 @@ test("the time limit ends the process tree and returns timeout", async () => {
   }, { timeoutMs: 5_000 });
   assert.deepEqual(await openInApp({ harness: "codex", sessionId: V7 }, {}, late.value), { ok: true, harness: "codex", opened: "app" });
   assert.deepEqual(late.terminated, []);
+
+  // Windows Claude Code: the time limit ends only the launcher (PowerShell), with the default ending.
+  const windows = runtime(never, { platform: "win32", env: {}, timeoutMs: 40, resolveExecutable: () => "C:\\Tools\\claude.exe" });
+  const { terminate: _recorded, ...withDefaultEnding } = windows.value;
+  const originalKill = process.kill;
+  const killedByPid: unknown[] = [];
+  process.kill = ((pid: number, signal?: unknown) => { killedByPid.push([pid, signal]); return true; }) as typeof process.kill;
+  try {
+    assert.deepEqual(await openInApp({ harness: "claude-code", sessionId: V4 }, {}, withDefaultEnding), { ok: false, harness: "claude-code", code: "timeout" });
+  } finally {
+    process.kill = originalKill;
+  }
+  assert.equal(windows.calls.length, 1, "no taskkill or other process was started");
+  assert.deepEqual(windows.calls[0].child.kills, ["SIGKILL"], "the launcher itself is ended");
+  assert.deepEqual(killedByPid, [], "no process group, tree or other pid");
 });
 
 test("each result code from fake output and exit codes", async () => {
@@ -344,6 +393,8 @@ test("each result code from fake output and exit codes", async () => {
     ["desktop too old", "claude-code", "darwin", exits(1, "Claude Desktop 1.0 is too old. Update to 1.2.\r\n"), "failed"],
     ["killed by a signal", "claude-code", "darwin", exits(null), "failed"],
     ["windows claude failed", "claude-code", "win32", exits(1), "failed"],
+    ["windows claude past its own wait", "claude-code", "win32", exits(WINDOWS_CLAUDE_TIMEOUT_EXIT), "timeout"],
+    ["exit 124 elsewhere", "claude-code", "darwin", exits(124), "failed"],
     ["spawn ENOENT", "codex", "darwin", spawnError("ENOENT"), "harness_not_installed"],
     ["spawn ENOENT claude", "claude-code", "darwin", spawnError("ENOENT"), "harness_not_installed"],
     ["spawn EACCES", "codex", "darwin", spawnError("EACCES"), "failed"]
@@ -365,9 +416,22 @@ test("each result code from fake output and exit codes", async () => {
   const missing = runtime(exits(0), { resolveExecutable: () => null });
   assert.deepEqual(await openInApp({ harness: "claude-code", sessionId: V7 }, {}, missing.value), { ok: false, harness: "claude-code", code: "harness_not_installed" });
   assert.equal(missing.calls.length, 0);
-  const shim = runtime(exits(0), { platform: "win32", resolveExecutable: () => "C:\\npm\\claude.cmd" });
-  assert.deepEqual(await openInApp({ harness: "claude-code", sessionId: V7 }, {}, shim.value), { ok: false, harness: "claude-code", code: "failed" }, "a .cmd shim would need cmd.exe");
-  assert.equal(shim.calls.length, 0);
+  // A .cmd or .bat launcher opens through Start-Process too, as an environment value.
+  for (const launcher of ["C:\\Users\\Some One\\AppData\\Roaming\\npm\\claude.cmd", "C:\\Tools\\CLAUDE.BAT"]) {
+    const shim = runtime(exits(0), { platform: "win32", env: {}, resolveExecutable: () => launcher });
+    assert.deepEqual(await openInApp({ harness: "claude-code", sessionId: V7 }, {}, shim.value), { ok: true, harness: "claude-code", opened: "app" }, launcher);
+    assert.deepEqual(shim.calls[0].args, ["-NoProfile", "-Command", WINDOWS_CLAUDE_DESKTOP_SCRIPT]);
+    assert.equal(shim.calls[0].options.env?.CLERO_OPEN_IN_APP_EXECUTABLE, launcher);
+    assert.equal(shim.calls[0].options.shell, false);
+  }
+  // ...except one whose path cmd.exe would expand.
+  for (const launcher of ["C:\\100%PATH%\\claude.cmd", "C:\\Bang!\\claude.bat"]) {
+    const shim = runtime(exits(0), { platform: "win32", env: {}, resolveExecutable: () => launcher });
+    assert.deepEqual(await openInApp({ harness: "claude-code", sessionId: V7 }, {}, shim.value), { ok: false, harness: "claude-code", code: "failed" }, launcher);
+    assert.equal(shim.calls.length, 0);
+  }
+  const percentExe = runtime(exits(0), { platform: "win32", env: {}, resolveExecutable: () => "C:\\100%\\claude.exe" });
+  assert.deepEqual(await openInApp({ harness: "claude-code", sessionId: V7 }, {}, percentExe.value), { ok: true, harness: "claude-code", opened: "app" }, "an .exe does not go through cmd.exe");
   const thrown = runtime(exits(0), { spawn: () => { throw Object.assign(new Error("bad"), { code: "EINVAL" }); } });
   assert.deepEqual(await openInApp({ harness: "codex", sessionId: V7 }, {}, thrown.value), { ok: false, harness: "codex", code: "failed" });
 
