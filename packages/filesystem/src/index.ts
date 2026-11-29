@@ -1,6 +1,6 @@
 import { createRequire } from "node:module";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, constants } from "node:fs";
+import { existsSync, constants, realpathSync } from "node:fs";
 import { readdir, open, stat, rename, unlink } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
@@ -406,6 +406,11 @@ export class OfficialFilesystemMcpClient implements FilesystemMcpClient {
 }
 
 export type FilesystemToolsOptions = {
+  /**
+   * Test seam: runs in write_text_file after the new content is in its
+   * temporary file, right before the destination is checked again and replaced.
+   */
+  beforeMountedReplace?: (target: string) => Promise<void> | void;
   workspacePolicy: WorkspacePolicy;
   client: FilesystemMcpClient;
 };
@@ -445,15 +450,12 @@ export class FilesystemTools {
 
   private async mountCall(operation: string, args: JsonObject): Promise<JsonValue> {
     const root = this.options.workspacePolicy.resolveAllowedDirectory(requiredString(args, "root"));
-    const relative = typeof args.path === "string" && args.path.length > 0 ? args.path : ".";
+    // Used exactly as given (a listing's names are verbatim): only an empty or whitespace-only path is the folder itself.
+    const relative = typeof args.path === "string" && args.path.trim().length > 0 ? args.path : ".";
     if (path.isAbsolute(relative) || relative.includes("\\") || relative.includes(":") || relative.split("/").includes("..")) {
       throw new ToolExecutionError("invalid_arguments", "Expected a relative path within the mounted folder");
     }
-    const target = this.options.workspacePolicy.resolveAllowedPath(relative, root);
-    const suffix = path.relative(root, target);
-    if (suffix === ".." || suffix.startsWith(`..${path.sep}`) || path.isAbsolute(suffix)) {
-      throw new ToolExecutionError("invalid_arguments", "Path escapes the mounted folder");
-    }
+    const target = resolveMountedPath(root, relative);
     if (operation === "list_entries") {
       const entries = await readdir(target, { withFileTypes: true });
       const visible = entries.filter((entry) => ![".git", "node_modules", ".venv", "__pycache__"].includes(entry.name));
@@ -504,6 +506,13 @@ export class FilesystemTools {
       try {
         const output = await open(temporary, "wx", (await stat(target)).mode);
         try { await output.writeFile(args.content, "utf8"); } finally { await output.close(); }
+        await this.options.beforeMountedReplace?.(target);
+        // Checked again right before the replacement, so a save by another
+        // program since the hash check above is refused, not overwritten. A
+        // save that lands between this read and the rename can still be lost:
+        // without an atomic compare-and-replace from the OS that window
+        // (the time of one rename call) cannot be closed.
+        if ((await mountedFileSha256(target)) !== sha256) throw new ToolExecutionError("tool_failed", "File changed on disk. Reload before saving.");
         await rename(temporary, target);
       } finally { await unlink(temporary).catch(() => {}); }
       return { saved: true, sha256: createHash("sha256").update(args.content).digest("hex") };
@@ -559,6 +568,52 @@ export class FilesystemTools {
     const projectDirectory = this.options.workspacePolicy.resolveProjectDirectory(project);
     return this.options.workspacePolicy.resolveAllowedPath(candidate, projectDirectory);
   }
+}
+
+/**
+ * `relative` (`/`-separated, already refused when absolute or holding `..`,
+ * `\` or `:`) inside the mounted `root`, kept exactly as given: names are not
+ * trimmed, so `a.txt ` and `a.txt` stay two files, as a listing shows them.
+ * Symlinks are resolved through the nearest existing ancestor and a result
+ * outside the mounted folder is refused, as before. On Windows a name ending
+ * in a dot or a space is refused: Windows drops those characters, so the
+ * name would reach its sibling.
+ */
+function resolveMountedPath(root: string, relative: string): string {
+  const parts = relative.split("/").filter((part) => part !== "" && part !== ".");
+  if (process.platform === "win32" && parts.some((part) => /[. ]$/.test(part))) {
+    throw new ToolExecutionError("invalid_arguments", "Windows does not allow a name that ends in a dot or a space");
+  }
+  const lexical = path.join(root, ...parts);
+  const missing: string[] = [];
+  let existing = lexical;
+  while (!existsSync(existing)) {
+    const parent = path.dirname(existing);
+    if (parent === existing) throw new ToolExecutionError("invalid_arguments", "Path escapes the mounted folder");
+    missing.unshift(path.basename(existing));
+    existing = parent;
+  }
+  const resolved = path.join(realpathSync(existing), ...missing);
+  const suffix = path.relative(realpathSync(root), resolved);
+  if (suffix === ".." || suffix.startsWith(`..${path.sep}`) || path.isAbsolute(suffix)) {
+    throw new ToolExecutionError("invalid_arguments", "Path escapes the mounted folder");
+  }
+  return resolved;
+}
+
+/** SHA-256 of the regular file at `target` (a final symlink is not followed), or null when it is gone, not a regular file or over 10 MB. */
+async function mountedFileSha256(target: string): Promise<string | null> {
+  const handle = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW || 0)).catch((error: NodeJS.ErrnoException) => {
+    if (["ENOENT", "ENOTDIR", "ELOOP"].includes(error.code || "")) return null;
+    throw error;
+  });
+  if (!handle) return null;
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > 10 * 1024 * 1024) return null;
+    const bytes = await handle.readFile();
+    return bytes.length > 10 * 1024 * 1024 ? null : createHash("sha256").update(bytes).digest("hex");
+  } finally { await handle.close(); }
 }
 
 function resolveFilesystemServerEntrypoint(configured?: string): string {

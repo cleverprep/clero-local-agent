@@ -199,6 +199,10 @@ function workspaceKeyForToolCall(tool: ToolName, args: JsonObject): string | und
     tool !== "git.push" &&
     tool !== "git.pull" &&
     tool !== "git.abort_pull" &&
+    tool !== "git.fetch" &&
+    tool !== "git.worktree_list" &&
+    tool !== "git.worktree_add" &&
+    tool !== "git.worktree_remove" &&
     tool !== "shell.run" &&
     !tool.startsWith("filesystem.")
   ) {

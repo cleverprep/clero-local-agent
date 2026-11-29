@@ -3304,3 +3304,5 @@ function appendBounded(current: string, addition: string, maxBytes: number): str
   }
   return trimmed;
 }
+
+export * from "./detection.ts";

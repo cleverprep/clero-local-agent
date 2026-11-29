@@ -55,7 +55,11 @@ Expected behavior:
 - reject paths outside allowed roots
 - normalize paths before checks
 - do not follow path traversal outside allowed roots
-- keep git write operations approval-gated
+- keep git write operations approval-gated, except three that run with no local approval: `git.fetch`, `git.worktree_add`, and `git.worktree_remove` without `force`. For those the device's own checks are the only protection, so they are restricted on the device:
+  - `git.worktree_add`: a `clero/` branch that no existing local branch matches case-insensitively without being identical; a path exactly one folder below `.clero-worktrees/<main checkout>/` beside the repository's main checkout, resolved through symlinks, checked again after the fetch and before Git runs, and verified after the checkout; no Windows-only path forms (trailing dot or space, colon, device names); a non-bare repository whose Git directory is a real `.git` folder in its main checkout and whose `core.worktree` is unset; no hooks, no `core.fsmonitor`, no submodule recursion and no automatic gc for any Git command the worktree tools run (filters the person configured in Git, such as Git LFS, still run during the checkout); an existing branch or worktree is only fast-forwarded, never reset, and never over a Git-ignored file the newer commit tracks (`--no-overwrite-ignore`); one bound of 180 seconds for the whole call (fetch 60, read-only commands 30), with a failed or stopped checkout cleaned up only as far as the call can show it created the content (its worktree entry, its `.git` file and the checked-out paths; a folder holding anything else is left and reported as `path_occupied`, never deleted recursively) and Git stopped with SIGTERM before SIGKILL; no repository-wide `git worktree prune`.
+  - `git.worktree_remove` without `force`: removes only a worktree inside the managed directory with no staged, unstaged or untracked change (independent of the person's status settings and of assume-unchanged or skip-worktree flags) whose HEAD commits are all on a remote-tracking branch. Git-ignored files do not count: a worktree whose only extra content is ignored files is removed with them. A worktree with initialized submodules is not removed without `force` (`submodules`). The branch is always kept.
+  - `git.fetch`: bounded to 60 seconds, credentials are never prompted for, URL credentials are removed from the returned output.
+  - Errors from the worktree tools carry a reason code and a fixed sentence; raw Git, hook and filter output stays in the local log.
 
 ## Approvals
 
@@ -65,8 +69,11 @@ Risky actions require local approval. For MVP this includes:
 - `git.push`
 - `git.pull`
 - `git.abort_pull`
+- `git.worktree_remove` with `force` (removing a worktree that has uncommitted or unpushed work or initialized submodules; commits no branch or remote-tracking branch contains are first kept under `refs/clero/removed/`, so a forced removal never leaves commits unreachable)
 - `shell.run` when requesting `workspace-write` or `danger-full-access`
 - coding-agent modes that can modify files or run with elevated sandbox permissions, unless the local settings already grant that access
+
+Not approval-gated (restricted on the device instead, see above): `git.fetch`, `git.worktree_add`, `git.worktree_remove` without `force`.
 
 For coding agents the local setting is the approval: when the computer's settings allow a mode, a task in that mode starts without a one-time prompt, whether the mode is the harness's default or requested by the task. This covers Codex, Cursor, and Antigravity `workspace-write` / `danger-full-access` and Claude Code `acceptEdits`. Claude Code `bypassPermissions` starts without a prompt only when Claude Code's own permission mode on this computer is `bypassPermissions` and the settings allow bypass (its own mode with several harnesses enabled, or the stored full-access grant with Claude Code alone; another harness's sandbox never allows it). A per-task bypass request on a computer whose Claude Code mode is something else still needs a one-time approval even when a full-access grant is stored (for example one left over from Codex), so an agent without one is denied. A mode the settings do not allow is refused outright, and Claude Code `auto` and `dontAsk` still ask for approval.
 
@@ -98,6 +105,29 @@ Default posture:
 - explicit allowed project folders
 - no danger-full-access by default
 - local approval for higher-risk modes
+
+### Harness Detection
+
+On request (the `detect_coding_agents` control request), the daemon reports which coding harnesses are installed on this computer: for each, whether its command is found, its version, whether it is signed in, and, where the CLI can list them, its model names. It is a control request, not a tool: agents cannot call it, and it needs no local approval because it runs only these fixed commands:
+
+| harness | version | help | sign-in | models |
+|---|---|---|---|---|
+| Codex | `--version` | `--help` | `login status` | none |
+| Claude Code | `--version` | `--help` | `auth status --json` | none |
+| Antigravity | `--version` | `--help` | none | `models` |
+| Cursor | `--version` | `--help` | `status` | `models` |
+
+Restrictions:
+
+- nothing in a command line comes from the request, the server or the CLI's own output
+- a sign-in or model command runs only when the CLI's own `--help` lists that subcommand in its commands section
+- commands run only while coding is enabled and only for the harnesses enabled in the local configuration
+- only a file with the harness's own name (`codex`; `claude`; `agy` or `antigravity`; `agent` or `cursor-agent`) at an absolute path, found for a bare name only in an absolute `PATH` entry; on Windows never a `.cmd` or `.bat` file
+- no shell, no stdin, the home folder as working directory, the daemon's own credentials removed from the environment
+- a time limit per command (5 to 15 seconds) and 40 seconds for the whole detection, 256 KB of output per stream; on a limit the command's process group is stopped (SIGTERM, then SIGKILL)
+- one detection at a time; probes are stopped when the daemon stops
+
+No command output leaves the computer. The answer holds only the resolved path, a version number, a sign-in word (`signed_in`, `signed_out` or `unknown`) and model ids and names that pass a strict character allow-list. Each detection writes one local audit record with the request id and, per harness that ran, its path and check results, never any output.
 
 ## Shell
 

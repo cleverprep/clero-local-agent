@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile, symlink } from "node:fs/promises";
-import { realpathSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile, symlink } from "node:fs/promises";
+import { existsSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -442,5 +442,105 @@ test("mounted listings page large directories and text reads refuse binary data"
     assert.equal(second.next_offset, null);
     await assert.rejects(callTool(tools, "filesystem.read_mounted_text", { root, path: "binary.dat" }), /Binary files/);
     await assert.rejects(callTool(tools, "filesystem.open_file", { root, path: "binary.dat" }), /cannot be opened/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("mounted paths are used exactly as listed: a name with a trailing space is its own file", { skip: process.platform === "win32" }, async () => {
+  const root = realpathSync(await mkdtemp(path.join(os.tmpdir(), "clero-mount-exact-")));
+  const sibling = await mkdtemp(path.join(os.tmpdir(), "clero-mount-exact-private-"));
+  const client: FilesystemMcpClient = { async callTool() { return {}; } };
+  const tools = new FilesystemTools({ workspacePolicy: new WorkspacePolicy({ allowedDirectories: [path.parse(root).root] }), client }).definitions();
+  try {
+    await writeFile(path.join(root, "a.txt"), "plain\n");
+    await writeFile(path.join(root, "a.txt "), "spaced\n");
+    await mkdir(path.join(root, " dir"));
+    await writeFile(path.join(root, " dir", "b.txt"), "in a spaced folder\n");
+    const listing = await callTool(tools, "filesystem.list_entries", { root, path: "." }) as JsonObject;
+    const listed = (listing.entries as JsonObject[]).map((entry) => entry.path);
+    assert.ok(listed.includes("a.txt") && listed.includes("a.txt ") && listed.includes(" dir"));
+
+    const spaced = await callTool(tools, "filesystem.read_mounted_text", { root, path: "a.txt " }) as JsonObject;
+    assert.equal(spaced.content, "spaced\n", "the space-suffixed name reads its own file");
+    await callTool(tools, "filesystem.write_text_file", { root, path: "a.txt ", content: "spaced, saved\n", expected_sha256: spaced.sha256 });
+    assert.equal(await readFile(path.join(root, "a.txt "), "utf8"), "spaced, saved\n");
+    assert.equal(await readFile(path.join(root, "a.txt"), "utf8"), "plain\n", "its sibling is untouched");
+    const nested = await callTool(tools, "filesystem.read_mounted_text", { root, path: " dir/b.txt" }) as JsonObject;
+    assert.equal(nested.content, "in a spaced folder\n");
+    const inFolder = await callTool(tools, "filesystem.list_entries", { root, path: " dir" }) as JsonObject;
+    assert.deepEqual((inFolder.entries as JsonObject[]).map((entry) => entry.path), [" dir/b.txt"]);
+
+    // Only an empty or whitespace-only path is the mounted folder itself.
+    for (const rootPath of ["", "  "]) {
+      const top = await callTool(tools, "filesystem.list_entries", { root, path: rootPath }) as JsonObject;
+      assert.ok((top.entries as JsonObject[]).some((entry) => entry.path === "a.txt "));
+    }
+    // Containment is unchanged.
+    await writeFile(path.join(sibling, "secret.txt"), "secret");
+    await symlink(path.join(sibling, "secret.txt"), path.join(root, "escape.txt "));
+    await symlink(sibling, path.join(root, "out "));
+    await assert.rejects(callTool(tools, "filesystem.read_mounted_text", { root, path: "../secret.txt" }), /relative path/);
+    await assert.rejects(callTool(tools, "filesystem.read_mounted_text", { root, path: " ../secret.txt" }), /escapes the mounted folder|no such file/i);
+    await assert.rejects(callTool(tools, "filesystem.read_mounted_text", { root, path: "escape.txt " }), /escapes the mounted folder/);
+    await assert.rejects(callTool(tools, "filesystem.read_mounted_text", { root, path: "out /secret.txt" }), /escapes the mounted folder/);
+    await assert.rejects(callTool(tools, "filesystem.read_mounted_text", { root, path: path.join(sibling, "secret.txt") }), /relative path/);
+  } finally { await rm(root, { recursive: true, force: true }); await rm(sibling, { recursive: true, force: true }); }
+});
+
+test("a mounted save is refused when the file changes between its hash check and the replacement", async () => {
+  const root = realpathSync(await mkdtemp(path.join(os.tmpdir(), "clero-mount-race-")));
+  const client: FilesystemMcpClient = { async callTool() { return {}; } };
+  let meanwhile: ((target: string) => Promise<void> | void) | null = null;
+  const tools = new FilesystemTools({
+    workspacePolicy: new WorkspacePolicy({ allowedDirectories: [root] }),
+    client,
+    beforeMountedReplace: (target) => meanwhile?.(target)
+  }).definitions();
+  const temporaryFiles = async () => (await readdir(root)).filter((name) => name.startsWith(".clero-"));
+  try {
+    const file = path.join(root, "notes.md");
+    await writeFile(file, "# Notes\n");
+    const read = async () => (await callTool(tools, "filesystem.read_mounted_text", { root, path: "notes.md" }) as JsonObject).sha256;
+
+    // An editor saves in place after the hash check.
+    meanwhile = (target) => writeFile(target, "# Notes\nsaved by the editor\n");
+    await assert.rejects(
+      callTool(tools, "filesystem.write_text_file", { root, path: "notes.md", content: "mine", expected_sha256: await read() }),
+      /File changed on disk/
+    );
+    assert.equal(await readFile(file, "utf8"), "# Notes\nsaved by the editor\n", "the editor's save is kept");
+    assert.deepEqual(await temporaryFiles(), [], "no temporary file is left");
+
+    // An editor saves atomically (a new file renamed over it).
+    meanwhile = async (target) => { await writeFile(`${target}.editor`, "# Notes\nreplaced by the editor\n"); await rename(`${target}.editor`, target); };
+    await assert.rejects(
+      callTool(tools, "filesystem.write_text_file", { root, path: "notes.md", content: "mine", expected_sha256: await read() }),
+      /File changed on disk/
+    );
+    assert.equal(await readFile(file, "utf8"), "# Notes\nreplaced by the editor\n");
+    // The file is deleted meanwhile.
+    meanwhile = (target) => rm(target);
+    await assert.rejects(
+      callTool(tools, "filesystem.write_text_file", { root, path: "notes.md", content: "mine", expected_sha256: await read() }),
+      /File changed on disk/
+    );
+    assert.equal(existsSync(file), false);
+    assert.deepEqual(await temporaryFiles(), []);
+
+    // A failure while replacing also leaves no temporary file.
+    await writeFile(file, "# Notes\n");
+    meanwhile = () => { throw new Error("disk went away"); };
+    await assert.rejects(
+      callTool(tools, "filesystem.write_text_file", { root, path: "notes.md", content: "mine", expected_sha256: await read() }),
+      /disk went away/
+    );
+    assert.equal(await readFile(file, "utf8"), "# Notes\n");
+    assert.deepEqual(await temporaryFiles(), []);
+
+    // Nothing happens meanwhile: saved.
+    meanwhile = null;
+    const saved = await callTool(tools, "filesystem.write_text_file", { root, path: "notes.md", content: "mine", expected_sha256: await read() }) as JsonObject;
+    assert.equal(saved.saved, true);
+    assert.equal(await readFile(file, "utf8"), "mine");
+    assert.deepEqual(await temporaryFiles(), []);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
