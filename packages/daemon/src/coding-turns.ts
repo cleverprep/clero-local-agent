@@ -22,7 +22,11 @@ import {
 import {
   CODING_TURNS_FILE,
   CodingTurnRegistry,
+  codingStateOwnerAlive,
+  codingStateOwnerAliveSync,
+  readCodingStateOwner,
   readProcessStartTime,
+  writeCodingStateOwner,
   stopLeftoverProcess,
   type CodingTurnEntry,
   type LeftoverProcessState
@@ -120,9 +124,10 @@ export class CodingTurnTracker {
     this.options = options;
     this.logger = options.logger;
     this.limits = { ...DEFAULT_CODING_TURN_LIMITS, ...options.limits };
-    this.scopeDirectory = options.stateDirectory
+    const scopeDirectory = options.stateDirectory
       ? path.join(options.stateDirectory, CODING_STATE_DIRECTORY, options.scope)
       : undefined;
+    this.scopeDirectory = scopeDirectory && this.takeScope(scopeDirectory) ? scopeDirectory : undefined;
     this.outbox = new CodingTurnOutbox(this.scopeDirectory, this.limits, options.logger);
     this.registry = new CodingTurnRegistry(this.scopeDirectory, options.logger);
     // Loaded now so saves by this instance keep them until they are reported.
@@ -416,8 +421,46 @@ export class CodingTurnTracker {
   }
 
   /**
+   * Makes this daemon the owner of its pairing's state, unless another daemon
+   * that is still running owns it: then this one keeps its coding turns in
+   * memory only and touches none of those files. A scope without an owner
+   * record was written by a version from before owner records, whose daemon
+   * is taken to be gone (that version ran one daemon per state directory).
+   */
+  private takeScope(directory: string): boolean {
+    const owner = readCodingStateOwner(directory);
+    if (codingStateOwnerAliveSync(owner)) {
+      this.logger.warn("another running local agent uses this pairing's coding state; this one keeps coding turns in memory only", {
+        path: directory,
+        ownerPid: owner?.pid ?? null
+      });
+      return false;
+    }
+    try {
+      writeCodingStateOwner(directory, { pid: process.pid, pid_started_at: null, taken_at: new Date().toISOString() });
+    } catch (error: unknown) {
+      this.logger.warn("could not record this local agent as the owner of its coding state; coding turns stay in memory only", {
+        path: directory,
+        error: String(error)
+      });
+      return false;
+    }
+    readProcessStartTime(process.pid)
+      .then(startedAt => {
+        const current = readCodingStateOwner(directory);
+        if (startedAt && current?.pid === process.pid) {
+          writeCodingStateOwner(directory, { ...current, pid_started_at: startedAt });
+        }
+      })
+      .catch(() => undefined);
+    return true;
+  }
+
+  /**
    * State of another pairing (and the unscoped files of the first version) is
-   * never reported: its verified leftover harnesses are stopped, its files deleted.
+   * never reported: once its owner has exited, its verified leftover
+   * harnesses are stopped and its files deleted. While its owner runs it is
+   * left completely alone.
    */
   private async discardForeignState(): Promise<void> {
     const root = this.options.stateDirectory;
@@ -438,6 +481,10 @@ export class CodingTurnTracker {
       foreign.push({ directory, remove: () => rmSync(directory, { recursive: true, force: true }) });
     }
     for (const { directory, remove } of foreign) {
+      if (await codingStateOwnerAlive(readCodingStateOwner(directory))) {
+        this.logger.info("left the coding state of another running local agent alone", { path: directory });
+        continue;
+      }
       for (const entry of new CodingTurnRegistry(directory, this.logger).load()) {
         try {
           const processState = await stopLeftoverProcess(entry, { terminateTimeoutMs: this.limits.leftoverTerminateTimeoutMs });
@@ -448,6 +495,8 @@ export class CodingTurnTracker {
           this.logger.warn("could not check a leftover coding harness process", { error: String(error) });
         }
       }
+      // An owner may have taken it while the leftovers were stopped.
+      if (await codingStateOwnerAlive(readCodingStateOwner(directory))) continue;
       try {
         remove();
       } catch (error: unknown) {

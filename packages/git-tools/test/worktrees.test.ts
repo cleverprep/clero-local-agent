@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
@@ -1827,5 +1827,60 @@ test("20: start points that depend on the checkout resolve in the caller's linke
   } finally {
     await cleanup(withRemote);
     await cleanup(withoutRemote);
+  }
+});
+
+test("21: dropping the stale entry of a missing worktree keeps its detached commits under refs/clero/removed/", async () => {
+  const f = await fixture();
+  // Unreachable objects are pruned at once, as an aggressive gc would.
+  const collectGarbage = () => git(f.repo, ["-c", "gc.reflogExpire=now", "-c", "gc.reflogExpireUnreachable=now", "gc", "-q", "--prune=now"]);
+  const lostDetachedWork = async (name: string) => {
+    const target = path.join(f.managed, name);
+    await f.tools.worktreeAdd({ cwd: f.repo, branch: `clero/${name}`, path: target, fetch: false });
+    git(target, ["checkout", "-q", "--detach"]);
+    await writeFile(path.join(target, "work.txt"), `${name}\n`);
+    git(target, ["add", "work.txt"]);
+    git(target, ["commit", "-q", "-m", `Detached work in ${name}`]);
+    const work = git(target, ["rev-parse", "HEAD"]).trim();
+    // Only this worktree's HEAD holds the commit; then its folder disappears.
+    assert.equal(readFileSync(path.join(f.repo, ".git", "worktrees", name, "HEAD"), "utf8").trim(), work);
+    await rm(target, { recursive: true, force: true });
+    return { target, work, savedRef: `refs/clero/removed/${name}-${work.slice(0, 12)}` };
+  };
+  try {
+    // worktree_remove of a worktree whose folder is gone.
+    const removed = await lostDetachedWork("lost-remove");
+    const removal = await f.tools.worktreeRemove({ cwd: f.repo, path: removed.target });
+    assert.equal(worktreePaths(f.repo).includes(removed.target), false, "the stale entry is dropped");
+    collectGarbage();
+    assert.equal(gitStatus(f.repo, ["cat-file", "-e", `${removed.work}^{commit}`]), 0, "the detached commit survives gc");
+    assert.equal(git(f.repo, ["rev-parse", removed.savedRef]).trim(), removed.work);
+    assert.deepEqual(removal, { removed: false, reason: "missing", uncommitted: false, unpushed: false, saved_ref: removed.savedRef });
+
+    // worktree_add at the path of a worktree whose folder is gone.
+    const replaced = await lostDetachedWork("lost-add");
+    const added = await f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/lost-add", path: replaced.target, fetch: false });
+    assert.equal(added.created, true);
+    collectGarbage();
+    assert.equal(gitStatus(f.repo, ["cat-file", "-e", `${replaced.work}^{commit}`]), 0, "the detached commit survives gc");
+    assert.equal(git(f.repo, ["rev-parse", replaced.savedRef]).trim(), replaced.work);
+    assert.equal(added.saved_ref, replaced.savedRef);
+
+    // Nothing to keep: a stale entry on a branch, or a detached HEAD on a commit a branch holds.
+    const onBranch = path.join(f.managed, "lost-branch");
+    await f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/lost-branch", path: onBranch, fetch: false });
+    await rm(onBranch, { recursive: true, force: true });
+    const pushedDetached = path.join(f.managed, "lost-pushed");
+    await f.tools.worktreeAdd({ cwd: f.repo, branch: "clero/lost-pushed", path: pushedDetached, fetch: false });
+    git(pushedDetached, ["checkout", "-q", "--detach"]);
+    await rm(pushedDetached, { recursive: true, force: true });
+    for (const target of [onBranch, pushedDetached]) {
+      assert.deepEqual(await f.tools.worktreeRemove({ cwd: f.repo, path: target }), {
+        removed: false, reason: "missing", uncommitted: false, unpushed: false
+      });
+    }
+    assert.deepEqual(git(f.repo, ["for-each-ref", "--format=%(refname)", "refs/clero/removed/"]).trim().split("\n").sort(), [replaced.savedRef, removed.savedRef].sort());
+  } finally {
+    await cleanup(f);
   }
 });
