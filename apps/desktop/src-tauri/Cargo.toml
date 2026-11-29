@@ -1,6 +1,6 @@
 [package]
 name = "clero-local-agent-desktop"
-version = "0.1.51"
+version = "0.1.52"
 description = "Clero Local Agent desktop app"
 authors = ["Clero"]
 edition = "2021"
