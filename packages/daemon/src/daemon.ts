@@ -49,7 +49,7 @@ import {
   invalidateCodingHarnessDetection,
   stopCodingHarnessDetection
 } from "@clero-local-agent/coding-agents";
-import { OPEN_IN_APP_TOOL, withOpenInAppTool } from "@clero-local-agent/coding-agents";
+import { APP_SESSION_TOOL, OPEN_IN_APP_TOOL, START_IN_APP_TOOL, auditedToolArguments, withOpenInAppTool, withStartInAppTools } from "@clero-local-agent/coding-agents";
 import {
   FilesystemTools,
   OfficialFilesystemMcpClient,
@@ -62,6 +62,7 @@ import {
   ToolRegistry,
   toolCallArguments,
   toolCallRunContext,
+  type ToolDefinition,
   type ToolExecutionContext
 } from "@clero-local-agent/mcp-runtime";
 import {
@@ -607,9 +608,11 @@ export class LocalRuntimeDaemon {
     // A completion ack only forgets a kept completion.
     if (isApprovalResponseMessage(message) || isCompletionAckMessage(message)
         || (isControlRequestMessage(message) && message.action === "detect_coding_agents")
-        // Opening a session in its desktop app runs one bounded process and
-        // touches no daemon state; it must not wait for, or delay, other calls.
-        || (isToolCallMessage(message) && message.tool === OPEN_IN_APP_TOOL)) {
+        // Opening a session in its desktop app runs one bounded process, and
+        // finding the session an app began is a bounded read of file names and
+        // times; neither touches daemon state, so neither must wait for, or
+        // delay, other calls.
+        || (isToolCallMessage(message) && (message.tool === OPEN_IN_APP_TOOL || message.tool === START_IN_APP_TOOL || message.tool === APP_SESSION_TOOL))) {
       this.handleMessage(message).catch((error: unknown) => {
         const detail = error instanceof Error ? error.message : String(error);
         this.logger.error("failed to handle approval response, completion ack or harness detection", { error: detail });
@@ -696,7 +699,8 @@ export class LocalRuntimeDaemon {
         requestedActionKey: message.requested_action_key,
         leaseId: message.lease_id,
         tool: message.tool,
-        metadata: toolArguments,
+        // start_in_app and app_session keep only the harness: never the folder or the prompt.
+        metadata: auditedToolArguments(message.tool, toolArguments),
         result
       });
       this.sendRuntimeMessage(result);
@@ -1408,7 +1412,7 @@ export class LocalRuntimeDaemon {
       }
     }
     if (this.options.capabilities?.codex?.enabled !== false) {
-      for (const definition of withOpenInAppTool(this.codingTurns.toolDefinitions(codingAgentTools.definitions()), { audit: this.auditLogger, claudeCommand: () => this.options.capabilities?.codex?.claudeCommand })) {
+      for (const definition of this.withServerCodingTools(this.codingTurns.toolDefinitions(codingAgentTools.definitions()))) {
         this.registry.register(definition);
       }
     }
@@ -1461,7 +1465,7 @@ export class LocalRuntimeDaemon {
     const runnable = this.runnableCodingProviders();
     this.codingAgentAdapter?.configure(runnable.provider, runnable.providers);
 
-    const definitions = withOpenInAppTool(this.codingTurns.toolDefinitions(this.codingAgentTools?.definitions() ?? []), { audit: this.auditLogger, claudeCommand: () => this.options.capabilities?.codex?.claudeCommand });
+    const definitions = this.withServerCodingTools(this.codingTurns.toolDefinitions(this.codingAgentTools?.definitions() ?? []));
     if (nextConfig.enabled !== false) {
       for (const definition of definitions) {
         if (!this.registry.has(definition.name)) {
@@ -1514,6 +1518,36 @@ export class LocalRuntimeDaemon {
     }
 
     return websocketProvider;
+  }
+
+  /**
+   * The coding tools plus the server-only ones beside them:
+   * coding_agent.open_in_app, coding_agent.start_in_app and
+   * coding_agent.app_session.
+   */
+  private withServerCodingTools(definitions: ToolDefinition[]): ToolDefinition[] {
+    return withStartInAppTools(
+      withOpenInAppTool(definitions, { audit: this.auditLogger, claudeCommand: () => this.options.capabilities?.codex?.claudeCommand }),
+      { audit: this.auditLogger, allowedFolder: cwd => this.codingTurnAcceptsFolder(cwd) }
+    );
+  }
+
+  /**
+   * Whether coding_agent.start_task would accept `cwd` as its working folder
+   * right now: the same folder policy its adapter applies (the configured
+   * folders and those the current call authorizes).
+   */
+  private codingTurnAcceptsFolder(cwd: string): boolean {
+    const workspacePolicy = new WorkspacePolicy({
+      allowedDirectories: this.options.allowedDirectories,
+      allowedFileDirectories: [os.tmpdir(), "/tmp"]
+    });
+    try {
+      workspacePolicy.resolveProjectDirectory(cwd);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private createCodingAgentAdapter(
