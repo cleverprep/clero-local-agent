@@ -3312,3 +3312,4 @@ function appendBounded(current: string, addition: string, maxBytes: number): str
 
 export * from "./detection.ts";
 export * from "./open-in-app.ts";
+export * from "./start-in-app.ts";

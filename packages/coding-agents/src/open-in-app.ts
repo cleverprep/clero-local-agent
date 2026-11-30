@@ -208,16 +208,10 @@ export function classifyOpenInAppExit(
   if (exitCode === 0) {
     return "opened";
   }
-  const text = output.replace(ANSI_ESCAPES, "");
   if (harness === "codex") {
-    if (platform === "darwin" && /No application knows how to open|kLSApplicationNotFoundErr|-10814\b/.test(text)) {
-      return "app_not_installed";
-    }
-    if (platform === "win32" && /Application not found|no application is associated/i.test(text)) {
-      return "app_not_installed";
-    }
-    return "failed";
+    return classifyLinkOpenExit(platform, exitCode, output);
   }
+  const text = output.replace(ANSI_ESCAPES, "");
   if (platform === "win32" && exitCode === WINDOWS_CLAUDE_TIMEOUT_EXIT) return "timeout";
   if (/can(?:'|’|no)t run non-interactively/i.test(text)) return "needs_terminal";
   if (/No session found with ID/i.test(text)) return "session_not_found";
@@ -225,6 +219,30 @@ export function classifyOpenInAppExit(
   if (/is open in another (?:terminal|window|process)|is already running|is still running|already open in/i.test(text)) return "session_running";
   if (/Claude Desktop is not installed/i.test(text)) return "app_not_installed";
   if (/^script: .{0,4096}No such file or directory/m.test(text)) return "harness_not_installed";
+  return "failed";
+}
+
+/**
+ * The result of opening a link (macOS `open <link>`, Windows Start-Process):
+ * exit 0 is opened; `open` saying no application handles the link, or
+ * Start-Process saying no application is associated with it, is
+ * `app_not_installed`; anything else is `failed`.
+ */
+export function classifyLinkOpenExit(
+  platform: NodeJS.Platform,
+  exitCode: number | null,
+  output: string
+): "opened" | "app_not_installed" | "failed" {
+  if (exitCode === 0) {
+    return "opened";
+  }
+  const text = output.replace(ANSI_ESCAPES, "");
+  if (platform === "darwin" && /No application knows how to open|kLSApplicationNotFoundErr|-10814\b/.test(text)) {
+    return "app_not_installed";
+  }
+  if (platform === "win32" && /Application not found|no application is associated/i.test(text)) {
+    return "app_not_installed";
+  }
   return "failed";
 }
 
@@ -246,7 +264,8 @@ export type OpenInAppRuntime = {
   resolveExecutable: (command: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => string | null;
 };
 
-function defaultRuntime(overrides: Partial<OpenInAppRuntime> | undefined): OpenInAppRuntime {
+/** The real runtime (this platform, this environment, the real spawn), with `overrides` applied. */
+export function defaultOpenInAppRuntime(overrides: Partial<OpenInAppRuntime> | undefined): OpenInAppRuntime {
   return {
     platform: process.platform,
     env: process.env,
@@ -273,7 +292,7 @@ export async function openInApp(
   settings: { claudeCommand?: string },
   overrides?: Partial<OpenInAppRuntime>
 ): Promise<OpenInAppResult> {
-  const runtime = defaultRuntime(overrides);
+  const runtime = defaultOpenInAppRuntime(overrides);
   const { harness } = input;
   const refused = (code: OpenInAppCode): OpenInAppResult => ({ ok: false, harness, code });
   if (runtime.platform !== "darwin" && runtime.platform !== "win32") {
@@ -309,7 +328,7 @@ export async function openInApp(
   return code === "opened" ? { ok: true, harness, opened: "app" } : refused(code);
 }
 
-type FixedRun =
+export type FixedRun =
   | { outcome: "exited"; exitCode: number | null; output: string }
   | { outcome: "timeout" }
   | { outcome: "spawn_error"; errorCode: string | null };
@@ -322,7 +341,7 @@ const PIPE_DRAIN_MS = 1_000;
  * Keeps only the last `maxOutputBytes` of its output. On the time limit, or
  * when `signal` fires, the process tree is ended and the run is a timeout.
  */
-function runFixedCommand(command: OpenInAppCommand, runtime: OpenInAppRuntime, signal?: AbortSignal): Promise<FixedRun> {
+export function runFixedCommand(command: OpenInAppCommand, runtime: OpenInAppRuntime, signal?: AbortSignal): Promise<FixedRun> {
   const windows = runtime.platform === "win32";
   const options: SpawnOptions = {
     env: childEnvironment(runtime.env, command.env),
@@ -494,7 +513,7 @@ export function parseProcessTable(text: string): ProcessEntry[] {
 async function readProcessTable(): Promise<ProcessEntry[]> {
   const run = await runFixedCommand(
     { file: MACOS_PS, args: ["-A", "-o", "pid=,ppid=,pgid="] },
-    defaultRuntime({ timeoutMs: PROCESS_TABLE_TIMEOUT_MS, maxOutputBytes: 4 * 1024 * 1024, terminate: child => { child.kill("SIGKILL"); } })
+    defaultOpenInAppRuntime({ timeoutMs: PROCESS_TABLE_TIMEOUT_MS, maxOutputBytes: 4 * 1024 * 1024, terminate: child => { child.kill("SIGKILL"); } })
   );
   return run.outcome === "exited" && run.exitCode === 0 ? parseProcessTable(run.output) : [];
 }
@@ -562,6 +581,20 @@ export function withOpenInAppTool(definitions: ToolDefinition[], options: OpenIn
   return [...definitions, openInAppToolDefinition(options)];
 }
 
+/**
+ * Whether a call was made for an agent run. The server calls its own tools
+ * agentless (agent_id and event_run_id null, no task_id), so their context has
+ * no agent id, no event run id and the task id falls back to the request id;
+ * anything else is a call made for an agent run.
+ */
+export function isAgentRunCall(context: ToolExecutionContext): boolean {
+  return (
+    context.agentId !== undefined ||
+    context.eventRunId !== undefined ||
+    (context.taskId !== undefined && context.taskId !== context.requestId)
+  );
+}
+
 async function handleOpenInApp(args: JsonObject, context: ToolExecutionContext, options: OpenInAppToolOptions): Promise<JsonObject> {
   const record = (metadata: JsonObject) => options.audit?.record({
     at: new Date().toISOString(),
@@ -572,14 +605,7 @@ async function handleOpenInApp(args: JsonObject, context: ToolExecutionContext, 
   });
   const named = isJsonObject(args) ? args.harness : undefined;
   const namedHarness = named === "codex" || named === "claude-code" ? named : null;
-  // The server calls this agentless (agent_id and event_run_id null, no
-  // task_id), so its context has no agent id, no event run id and the task id
-  // falls back to the request id; anything else is a call made for an agent run.
-  if (
-    context.agentId !== undefined ||
-    context.eventRunId !== undefined ||
-    (context.taskId !== undefined && context.taskId !== context.requestId)
-  ) {
+  if (isAgentRunCall(context)) {
     record({ harness: namedHarness, ok: false, code: null, refused: "agent_run" });
     throw new ToolExecutionError("approval_denied", "coding_agent.open_in_app is only for the Clero server's own request and is refused for agent runs.");
   }
@@ -738,7 +764,7 @@ async function plutilIdentifier(file: string, limits: { timeoutMs: number; signa
   if (!(timeoutMs > 0) || limits.signal?.aborted) return null;
   const run = await runFixedCommand(
     { file: MACOS_PLUTIL, args: ["-extract", "CFBundleIdentifier", "raw", "-o", "-", file] },
-    defaultRuntime({ timeoutMs, maxOutputBytes: 4 * 1024, terminate: child => { child.kill("SIGKILL"); } }),
+    defaultOpenInAppRuntime({ timeoutMs, maxOutputBytes: 4 * 1024, terminate: child => { child.kill("SIGKILL"); } }),
     limits.signal
   );
   if (run.outcome !== "exited" || run.exitCode !== 0) return null;
