@@ -35,10 +35,12 @@ import {
  * stdin closed, the output read only to tell the result.
  *
  * coding_agent.app_session: which session of that harness belongs to a folder,
- * when it began and when its files last changed. It reads directory listings,
- * file sizes and times, and for Codex the first line (at most 64 KB) of a
- * candidate session file to learn its id and folder; nothing else of any file
- * is read, and nothing of any file's content is returned, logged or audited.
+ * when it began and when its own files last changed. It reads directory
+ * listings, file sizes and times; of a Codex session file only its first line
+ * (at most 64 KB, read up to its newline) for the session's id, folder and
+ * start; of a Claude Code session file only the working folder it records
+ * (the first "cwd" value in at most its first 256 KB, nothing else kept).
+ * Nothing of any file's content is returned, logged or audited.
  *
  * Neither tool's audit record carries the folder or the prompt.
  */
@@ -193,17 +195,34 @@ export function startInAppCommand(link: string, options: { platform: NodeJS.Plat
 export type StartInAppRuntime = OpenInAppRuntime & {
   /** Whether the harness's desktop app is here; only "missing" refuses (default: lookupDesktopApp). */
   desktopApp: (harness: OpenInAppHarness) => Promise<HarnessDesktopApp>;
-  /** Whether the folder exists and is a directory (default: stat). */
-  isDirectory: (folder: string) => Promise<boolean>;
+  /** The folder's resolved path when it exists and is a directory, else null (default: stat, then realpath). */
+  existingFolder: (folder: string) => Promise<string | null>;
 };
 
 export type StartInAppSettings = {
   /**
-   * Whether the coding turn tool would accept `cwd` as its working folder on
-   * this computer (the same folder policy). Called only for an existing folder.
+   * The folder the coding turn tool would work in for `cwd` on this computer
+   * (its folder policy's own resolution of it), or null when the policy
+   * refuses it. Called only for an existing folder. The app is opened in this
+   * folder, and only when it is `cwd` itself after resolving symbolic links.
    */
-  allowedFolder: (cwd: string) => boolean | Promise<boolean>;
+  allowedFolder: (cwd: string) => string | null | Promise<string | null>;
 };
+
+async function defaultExistingFolder(folder: string): Promise<string | null> {
+  if (!(await stat(folder)).isDirectory()) return null;
+  return realpath(folder);
+}
+
+/** A folder the link may carry: what parseFolder accepts, and on Windows a drive-letter path. */
+function acceptableFolder(folder: string, platform: NodeJS.Platform): boolean {
+  try {
+    parseFolder(folder, platform);
+  } catch {
+    return false;
+  }
+  return isWellFormed(folder) && (platform !== "win32" || WINDOWS_DRIVE_PATH.test(folder));
+}
 
 const DESKTOP_APP_LOOKUP_MS = 5_000;
 
@@ -231,20 +250,39 @@ export async function startInApp(
   if (platform === "win32" && !WINDOWS_DRIVE_PATH.test(cwd)) {
     return refused("cwd_not_allowed");
   }
-  const link = startInAppLink(harness, cwd, prompt);
-  if (link.length > START_IN_APP_MAX_LINK_LENGTH[platform]) {
+  const maxLink = START_IN_APP_MAX_LINK_LENGTH[platform];
+  // Refused before the folder is looked at; checked again for the folder the policy resolves.
+  if (startInAppLink(harness, cwd, prompt).length > maxLink) {
     return refused("prompt_too_long");
   }
-  const isDirectory = overrides?.isDirectory ?? (async (folder: string) => (await stat(folder)).isDirectory());
+  const existingFolder = overrides?.existingFolder ?? defaultExistingFolder;
+  let real: string | null;
   try {
-    if ((await isDirectory(cwd)) !== true) return refused("cwd_not_found");
+    real = await existingFolder(cwd);
   } catch {
-    return refused("cwd_not_found");
+    real = null;
   }
+  if (typeof real !== "string") return refused("cwd_not_found");
+  let approved: unknown;
   try {
-    if ((await settings.allowedFolder(cwd)) !== true) return refused("cwd_not_allowed");
+    approved = await settings.allowedFolder(cwd);
   } catch {
+    approved = null;
+  }
+  // The policy may resolve `cwd` to another folder (it trims, and may look a
+  // name up): the app opens only the folder the policy approved, and only
+  // when that is the requested folder itself.
+  if (
+    typeof approved !== "string" ||
+    !acceptableFolder(approved, platform) ||
+    comparableFolder(approved, platform) !== comparableFolder(real, platform)
+  ) {
     return refused("cwd_not_allowed");
+  }
+  const folder = approved;
+  const link = startInAppLink(harness, folder, prompt);
+  if (link.length > maxLink) {
+    return refused("prompt_too_long");
   }
   let app: HarnessDesktopApp;
   try {
@@ -291,7 +329,17 @@ export type AppSessionResult =
 export const APP_SESSION_SINCE_SLACK_MS = 60_000;
 export const APP_SESSION_TIMEOUT_MS = 5_000;
 export const APP_SESSION_MAX_FILES = 300;
+/** Codex: at most this much of a session file's first line is read. */
 export const APP_SESSION_MAX_FIRST_LINE_BYTES = 64 * 1024;
+/** Codex: the first line is read in pieces of this size, stopping at its end. */
+export const APP_SESSION_FIRST_LINE_CHUNK_BYTES = 1024;
+/** Claude Code: at most this much of a session file's start is scanned for the working folder it records. */
+export const APP_SESSION_MAX_CWD_SCAN_BYTES = 256 * 1024;
+export const APP_SESSION_CWD_SCAN_CHUNK_BYTES = 16 * 1024;
+/** Claude Code: new session files whose creation time is learned in one call stop at this share of the time limit (the rest come next call). */
+const METADATA_SHARE_OF_LIMIT = 0.6;
+/** Claude Code: at most this many candidate files are checked against the folder they record, earliest first. */
+const MAX_VERIFIED_CANDIDATES = 50;
 
 const ISO_TIME = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})$/;
 
@@ -357,15 +405,19 @@ class LookupTimeout extends Error {}
 type Lookup = {
   runtime: AppSessionRuntime;
   paths: typeof path.posix;
+  started: number;
   deadline: number;
   threshold: number;
   /** The folder's comparable forms (as given, resolved; Unicode forms on macOS). */
   folderKeys: Set<string>;
   /** The folder's spellings to derive names from (as given and resolved; NFC and NFD on macOS). */
   folderSpellings: string[];
+  /** Recorded folders already compared, with the answer. */
+  compared: Map<string, Placement>;
 };
 
-type SessionFile = { id: string | null; began: number; modified: number; main: boolean };
+/** The session the lookup chose: its id, when it began, and the newest change of its own files. */
+type FoundSession = { id: string; began: number; lastActivity: number };
 
 /**
  * Finds the session of `cwd` that began at or after `since` minus 60 seconds.
@@ -390,35 +442,32 @@ async function lookUp(input: AppSessionInput, runtime: AppSessionRuntime): Promi
   const { harness } = input;
   const platform = runtime.platform;
   const paths = platform === "win32" ? path.win32 : path.posix;
-  const deadline = runtime.now() + runtime.timeoutMs;
+  const started = runtime.now();
   const home = runtime.homeDirectory ?? safeHomeDirectory();
   const spellings = await folderSpellings(input.cwd, platform);
   const lookup: Lookup = {
     runtime,
     paths,
-    deadline,
+    started,
+    deadline: started + runtime.timeoutMs,
     threshold: input.sinceMs - APP_SESSION_SINCE_SLACK_MS,
     folderKeys: new Set(spellings.map(spelling => comparableFolder(spelling, platform))),
-    folderSpellings: spellings
+    folderSpellings: spellings,
+    compared: new Map()
   };
-  const files = harness === "codex"
-    ? await codexSessionFiles(lookup, harnessHome(runtime.env.CODEX_HOME, home, ".codex", paths))
-    : await claudeSessionFiles(lookup, harnessHome(runtime.env.CLAUDE_CONFIG_DIR, home, ".claude", paths));
-  const qualifying = files.filter(file => file.began >= lookup.threshold);
-  const first = qualifying
-    .filter(file => file.main && file.id !== null)
-    .sort((a, b) => a.began - b.began || (a.id! < b.id! ? -1 : 1))[0];
-  if (!first) {
+  const found = harness === "codex"
+    ? await findCodexSession(lookup, harnessHome(runtime.env.CODEX_HOME, home, ".codex", paths))
+    : await findClaudeSession(lookup, harnessHome(runtime.env.CLAUDE_CONFIG_DIR, home, ".claude", paths));
+  if (!found) {
     return { ok: true, harness, found: false, session_id: null, started_at: null, last_activity_at: null };
   }
-  const lastActivity = Math.max(...qualifying.map(file => file.modified));
   return {
     ok: true,
     harness,
     found: true,
-    session_id: first.id,
-    started_at: new Date(first.began).toISOString(),
-    last_activity_at: new Date(lastActivity).toISOString()
+    session_id: found.id,
+    started_at: new Date(found.began).toISOString(),
+    last_activity_at: new Date(found.lastActivity).toISOString()
   };
 }
 
@@ -481,18 +530,35 @@ export function comparableFolder(folder: string, platform: NodeJS.Platform): str
   return normalized;
 }
 
-async function sameFolder(lookup: Lookup, candidate: string, cache: Map<string, boolean>): Promise<boolean> {
-  const cached = cache.get(candidate);
+/** Where a recorded folder is: the task's folder itself, a worktree the Claude app made in it, or elsewhere. */
+type Placement = "folder" | "worktree" | "elsewhere";
+
+function placementOf(lookup: Lookup, comparable: string): Placement {
+  if (lookup.folderKeys.has(comparable)) return "folder";
+  const separator = lookup.runtime.platform === "win32" ? "\\" : "/";
+  for (const key of lookup.folderKeys) {
+    const prefix = `${key}${separator}.claude${separator}worktrees${separator}`;
+    if (comparable.startsWith(prefix)) {
+      const name = comparable.slice(prefix.length);
+      if (name.length > 0 && !name.includes(separator) && !(lookup.runtime.platform === "win32" && name.includes("/"))) return "worktree";
+    }
+  }
+  return "elsewhere";
+}
+
+/** Where `recorded` (a folder a session file records) is, as given and after resolving symbolic links. */
+async function placeFolder(lookup: Lookup, recorded: string): Promise<Placement> {
+  const cached = lookup.compared.get(recorded);
   if (cached !== undefined) return cached;
   const platform = lookup.runtime.platform;
-  let same = lookup.folderKeys.has(comparableFolder(candidate, platform));
-  if (!same) {
+  let placement = placementOf(lookup, comparableFolder(recorded, platform));
+  if (placement === "elsewhere") {
     checkTime(lookup);
-    const resolved = await resolvedPath(candidate, platform);
-    same = resolved !== null && lookup.folderKeys.has(comparableFolder(resolved, platform));
+    const resolved = await resolvedPath(recorded, platform);
+    if (resolved !== null) placement = placementOf(lookup, comparableFolder(resolved, platform));
   }
-  cache.set(candidate, same);
-  return same;
+  lookup.compared.set(recorded, placement);
+  return placement;
 }
 
 async function listDirectory(directory: string, lookup: Lookup): Promise<Dirent[]> {
@@ -504,8 +570,10 @@ async function listDirectory(directory: string, lookup: Lookup): Promise<Dirent[
   }
 }
 
+type FileTimes = { size: number; modified: number; created: number };
+
 /** A regular file's size and times (not following a symbolic link), or null. */
-async function fileTimes(file: string, lookup: Lookup): Promise<{ size: number; modified: number; created: number } | null> {
+async function fileTimes(file: string, lookup: Lookup): Promise<FileTimes | null> {
   checkTime(lookup);
   try {
     const info = await lstat(file);
@@ -516,9 +584,26 @@ async function fileTimes(file: string, lookup: Lookup): Promise<{ size: number; 
   }
 }
 
+async function openRegularFile(file: string): Promise<FileHandle | null> {
+  let handle: FileHandle;
+  try {
+    // O_NONBLOCK: a FIFO in place of the file must not hang the lookup.
+    handle = await openFile(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+  } catch {
+    return null;
+  }
+  try {
+    if ((await handle.stat()).isFile()) return handle;
+  } catch {
+    // Not readable as a file.
+  }
+  await handle.close().catch(() => undefined);
+  return null;
+}
+
 // Codex: ~/.codex/sessions/YYYY/MM/DD/rollout-<local time>-<thread id>.jsonl,
 // whose first line is the session meta (id, cwd, timestamp; a subagent's also
-// names its parent thread).
+// names its parent thread and its root session).
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CODEX_ROLLOUT = /^rollout-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
@@ -529,8 +614,10 @@ function dayNumber(ms: number): number {
   return date.getFullYear() * 10_000 + (date.getMonth() + 1) * 100 + date.getDate();
 }
 
-async function codexSessionFiles(lookup: Lookup, codexHome: string | null): Promise<SessionFile[]> {
-  if (!codexHome || !touchable(codexHome, lookup.runtime.platform)) return [];
+type CodexFile = { meta: CodexSessionMeta; began: number; modified: number };
+
+async function findCodexSession(lookup: Lookup, codexHome: string | null): Promise<FoundSession | null> {
+  if (!codexHome || !touchable(codexHome, lookup.runtime.platform)) return null;
   const { paths } = lookup;
   const sessions = paths.join(codexHome, "sessions");
   // Day folders are named by local date; a day of slack covers any time zone.
@@ -566,37 +653,63 @@ async function codexSessionFiles(lookup: Lookup, codexHome: string | null): Prom
       candidates.push(paths.join(day.folder, name));
     }
   }
-  const files: SessionFile[] = [];
-  const folders = new Map<string, boolean>();
+  const files: CodexFile[] = [];
   for (const file of candidates) {
     const times = await fileTimes(file, lookup);
     // A file last changed before the threshold cannot hold a session that began after it.
     if (!times || times.size === 0 || times.modified < lookup.threshold) continue;
     checkTime(lookup);
     const meta = await readCodexSessionMeta(file, lookup.runtime.maxFirstLineBytes);
-    if (!meta || !(await sameFolder(lookup, meta.cwd, folders))) continue;
-    files.push({ id: meta.id, began: meta.began ?? times.created, modified: times.modified, main: meta.main });
+    if (!meta || (await placeFolder(lookup, meta.cwd)) !== "folder") continue;
+    const began = meta.began ?? times.created;
+    if (began >= lookup.threshold) files.push({ meta, began, modified: times.modified });
   }
-  return files;
+  const first = files
+    .filter(file => file.meta.main)
+    .sort((a, b) => a.began - b.began || (a.meta.id < b.meta.id ? -1 : 1))[0];
+  if (!first) return null;
+  // Its activity: its own file and its subagents' (their parent thread or root session is it).
+  const own = files.filter(file => file === first || file.meta.parent === first.meta.id || file.meta.root === first.meta.id);
+  return { id: first.meta.id, began: first.began, lastActivity: Math.max(...own.map(file => file.modified)) };
 }
 
-export type CodexSessionMeta = { id: string; cwd: string; began: number | null; main: boolean };
+export type CodexSessionMeta = {
+  id: string;
+  cwd: string;
+  began: number | null;
+  /** Not a subagent: no parent thread, a plain source, its own root session. */
+  main: boolean;
+  /** The parent thread a subagent names, else null. */
+  parent: string | null;
+  /** The root session (`session_id`); the session's own id when absent. */
+  root: string;
+};
 
-/** The session meta of a Codex session file's first line (at most `maxBytes` of it are read), or null. */
-async function readCodexSessionMeta(file: string, maxBytes: number): Promise<CodexSessionMeta | null> {
-  let handle: FileHandle;
+/**
+ * A Codex session file's first line and nothing after it: read in pieces of
+ * APP_SESSION_FIRST_LINE_CHUNK_BYTES, stopping at the first newline (the bytes
+ * of the last piece past it are overwritten at once and never looked at), at
+ * most `maxBytes`. `complete` is whether the newline was reached.
+ */
+export async function readFirstLine(file: string, maxBytes: number): Promise<{ line: Buffer; complete: boolean } | null> {
+  const handle = await openRegularFile(file);
+  if (!handle) return null;
   try {
-    // O_NONBLOCK: a FIFO in place of the file must not hang the lookup.
-    handle = await openFile(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
-  } catch {
-    return null;
-  }
-  try {
-    const info = await handle.stat();
-    if (!info.isFile()) return null;
-    const buffer = Buffer.alloc(Math.min(maxBytes, info.size));
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    return codexSessionMeta(buffer.subarray(0, bytesRead));
+    const line = Buffer.alloc(maxBytes);
+    const piece = Buffer.alloc(APP_SESSION_FIRST_LINE_CHUNK_BYTES);
+    let length = 0;
+    while (length < maxBytes) {
+      const want = Math.min(piece.length, maxBytes - length);
+      const { bytesRead } = await handle.read(piece, 0, want, length);
+      if (bytesRead === 0) break;
+      const newline = piece.subarray(0, bytesRead).indexOf(0x0a);
+      const keep = newline >= 0 ? newline : bytesRead;
+      piece.copy(line, length, 0, keep);
+      piece.fill(0);
+      length += keep;
+      if (newline >= 0) return { line: line.subarray(0, length), complete: true };
+    }
+    return { line: line.subarray(0, length), complete: false };
   } catch {
     return null;
   } finally {
@@ -604,10 +717,17 @@ async function readCodexSessionMeta(file: string, maxBytes: number): Promise<Cod
   }
 }
 
+/** The session meta of a Codex session file's first line (only that line is read, at most `maxBytes` of it), or null. */
+async function readCodexSessionMeta(file: string, maxBytes: number): Promise<CodexSessionMeta | null> {
+  const first = await readFirstLine(file, maxBytes);
+  if (!first) return null;
+  return codexSessionMeta(first.complete ? Buffer.concat([first.line, Buffer.from("\n")]) : first.line);
+}
+
 /**
  * The session meta in the start of a Codex session file: its first line when
- * it is all there, else (a first line longer than what was read) the fields
- * that precede the long ones in it.
+ * it is all there (ending in a newline), else (a first line longer than what
+ * was read) the fields that precede the long ones in it.
  */
 export function codexSessionMeta(start: Buffer): CodexSessionMeta | null {
   const newline = start.indexOf(0x0a);
@@ -623,9 +743,10 @@ export function codexSessionMeta(start: Buffer): CodexSessionMeta | null {
   const id = typeof payload.id === "string" && UUID.test(payload.id) ? payload.id.toLowerCase() : null;
   const cwd = typeof payload.cwd === "string" && payload.cwd.length > 0 && payload.cwd.length <= START_IN_APP_MAX_CWD_LENGTH ? payload.cwd : null;
   if (!id || !cwd) return null;
-  const rootId = typeof payload.session_id === "string" ? payload.session_id.toLowerCase() : id;
-  const main = !("parent_thread_id" in payload) && !isJsonObject(payload.source) && rootId === id;
-  return { id, cwd, began: parseIsoTime(payload.timestamp) ?? parseIsoTime(line.timestamp), main };
+  const root = typeof payload.session_id === "string" && UUID.test(payload.session_id) ? payload.session_id.toLowerCase() : id;
+  const parent = typeof payload.parent_thread_id === "string" && UUID.test(payload.parent_thread_id) ? payload.parent_thread_id.toLowerCase() : null;
+  const main = !("parent_thread_id" in payload) && !isJsonObject(payload.source) && root === id;
+  return { id, cwd, began: parseIsoTime(payload.timestamp) ?? parseIsoTime(line.timestamp), main, parent, root };
 }
 
 const JSON_STRING = /"((?:[^"\\\u0000-\u001f]|\\.){0,16384})"/;
@@ -648,19 +769,25 @@ function codexSessionMetaFromPrefix(text: string): CodexSessionMeta | null {
       return null;
     }
   };
-  const id = field("id");
+  const id = field("id")?.toLowerCase();
   const cwd = field("cwd");
   if (!id || !UUID.test(id) || !cwd || cwd.length > START_IN_APP_MAX_CWD_LENGTH) return null;
-  const rootId = field("session_id")?.toLowerCase() ?? id.toLowerCase();
-  const main = !body.includes('"parent_thread_id":') && !/"source":\{/.test(body) && rootId === id.toLowerCase();
-  return { id: id.toLowerCase(), cwd, began: parseIsoTime(field("timestamp")), main };
+  const rootField = field("session_id")?.toLowerCase();
+  const root = rootField && UUID.test(rootField) ? rootField : id;
+  const parentField = field("parent_thread_id")?.toLowerCase();
+  const parent = parentField && UUID.test(parentField) ? parentField : null;
+  const main = !body.includes('"parent_thread_id":') && !/"source":\{/.test(body) && root === id;
+  return { id, cwd, began: parseIsoTime(field("timestamp")), main, parent, root };
 }
 
 // Claude Code: <config>/projects/<folder name>/<session id>.jsonl, the folder
 // name being the session's folder with every character but A-Z a-z 0-9 as
-// "-"; past 200 characters, its first 200, "-" and a hash of the folder. A
+// "-"; past 200 characters, its first 200, "-" and a hash of the folder. The
+// rule loses information (/work/app-ui and /work/app/ui share a name), so
+// every candidate is checked against the working folder its file records. A
 // session the desktop app runs in a worktree of its own lives under the
-// folder's `.claude/worktrees/<name>`.
+// folder's `.claude/worktrees/<name>`. Its subagents' files are
+// `<session id>/subagents/*.jsonl`.
 
 /** Claude Code's name for a folder's sessions folder (the same rule, character for character). */
 export function claudeProjectFolderName(folder: string): string {
@@ -676,9 +803,99 @@ export function claudeProjectFolderName(folder: string): string {
 const CLAUDE_MAX_FOLDER_NAME = 200;
 const CLAUDE_WORKTREES = "--claude-worktrees-";
 const CLAUDE_SESSION = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
+const CWD_KEY = Buffer.from('"cwd":"');
+/** The longest JSON string a recorded folder of 4,096 characters can take (every character escaped as \uXXXX). */
+const MAX_ENCODED_CWD_BYTES = START_IN_APP_MAX_CWD_LENGTH * 6 + 16;
 
-async function claudeSessionFiles(lookup: Lookup, claudeHome: string | null): Promise<SessionFile[]> {
-  if (!claudeHome || !touchable(claudeHome, lookup.runtime.platform)) return [];
+/**
+ * The working folder a Claude Code session file records: the value of the
+ * first `"cwd":"…"` in its first `maxBytes`. The file is scanned in pieces;
+ * of each piece only the last few bytes are carried to the next (a key split
+ * between pieces), and once the key is found only the value's bytes are kept
+ * until its closing quote. Nothing else of the file is kept. In JSON a `"`
+ * inside a string is always escaped, so `"cwd":"` can only be a key; in
+ * Claude Code's transcripts the first one is the line's own `cwd`, the folder
+ * the session runs in. Null when none is found within `maxBytes`.
+ */
+export async function readRecordedCwd(file: string, maxBytes: number = APP_SESSION_MAX_CWD_SCAN_BYTES): Promise<string | null> {
+  const handle = await openRegularFile(file);
+  if (!handle) return null;
+  try {
+    const piece = Buffer.alloc(APP_SESSION_CWD_SCAN_CHUNK_BYTES);
+    let carry = Buffer.alloc(0);
+    let value: Buffer | null = null;
+    let offset = 0;
+    while (offset < maxBytes) {
+      const { bytesRead } = await handle.read(piece, 0, Math.min(piece.length, maxBytes - offset), offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+      const fresh = Buffer.from(piece.subarray(0, bytesRead));
+      piece.fill(0);
+      if (value === null) {
+        const window = Buffer.concat([carry, fresh]);
+        const at = window.indexOf(CWD_KEY);
+        if (at < 0) {
+          carry = Buffer.from(window.subarray(Math.max(0, window.length - (CWD_KEY.length - 1))));
+          continue;
+        }
+        value = Buffer.from(window.subarray(at + CWD_KEY.length));
+        carry = Buffer.alloc(0);
+      } else {
+        value = Buffer.concat([value, fresh]);
+      }
+      const end = closingQuote(value);
+      if (end === -2) return null;
+      if (end >= 0) return decodedFolder(value.subarray(0, end));
+      if (value.length > MAX_ENCODED_CWD_BYTES) return null;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/** Where a JSON string's unescaped closing quote is in `bytes`; -1 when not yet there, -2 for a control byte (not JSON). */
+function closingQuote(bytes: Buffer): number {
+  for (let index = 0; index < bytes.length; index += 1) {
+    const byte = bytes[index]!;
+    if (byte === 0x5c) {
+      index += 1;
+      continue;
+    }
+    if (byte === 0x22) return index;
+    if (byte < 0x20) return -2;
+  }
+  return -1;
+}
+
+function decodedFolder(encoded: Buffer): string | null {
+  try {
+    const folder: unknown = JSON.parse(`"${encoded.toString("utf8")}"`);
+    return typeof folder === "string" && folder.length > 0 && folder.length <= START_IN_APP_MAX_CWD_LENGTH ? folder : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Creation times of Claude Code session files learned by earlier lookups in
+ * this process (a file's creation time never changes), so that a poll learns
+ * only the files that are new since the last one. Bounded: emptied when full.
+ */
+const claudeCreationTimes = new Map<string, number>();
+const MAX_REMEMBERED_CREATION_TIMES = 50_000;
+
+/** Forgets what earlier lookups learned (for tests). */
+export function forgetAppSessionCreationTimes(): void {
+  claudeCreationTimes.clear();
+}
+
+type ClaudeCandidate = { file: string; folder: string; id: string; created: number; allowWorktree: boolean };
+
+async function findClaudeSession(lookup: Lookup, claudeHome: string | null): Promise<FoundSession | null> {
+  if (!claudeHome || !touchable(claudeHome, lookup.runtime.platform)) return null;
   const { paths } = lookup;
   const projects = paths.join(claudeHome, "projects");
   const insensitive = lookup.runtime.platform === "darwin" || lookup.runtime.platform === "win32";
@@ -690,27 +907,72 @@ async function claudeSessionFiles(lookup: Lookup, claudeHome: string | null): Pr
     exact.add(fold(name));
     if (name.length + CLAUDE_WORKTREES.length < CLAUDE_MAX_FOLDER_NAME) worktreePrefixes.push(fold(`${name}${CLAUDE_WORKTREES}`));
   }
-  const folders = (await listDirectory(projects, lookup)).filter(entry => {
-    if (!entry.isDirectory()) return false;
+  const folders = (await listDirectory(projects, lookup)).flatMap(entry => {
+    if (!entry.isDirectory()) return [];
     const name = fold(entry.name);
-    return exact.has(name) || worktreePrefixes.some(prefix => name.startsWith(prefix) && name.length > prefix.length);
+    if (exact.has(name)) return [{ name: entry.name, allowWorktree: false }];
+    return worktreePrefixes.some(prefix => name.startsWith(prefix) && name.length > prefix.length) ? [{ name: entry.name, allowWorktree: true }] : [];
   });
-  const found: { file: string; size: number; modified: number; created: number; id: string }[] = [];
-  for (const folder of folders) {
-    const folderPath = paths.join(projects, folder.name);
-    for (const entry of await listDirectory(folderPath, lookup)) {
+  // Creation times are learned only within this share of the time limit; a
+  // lookup that could not learn them all answers `timeout` (never a guess),
+  // and the next one continues from what this one learned.
+  const metadataDeadline = lookup.started + lookup.runtime.timeoutMs * METADATA_SHARE_OF_LIMIT;
+  const candidates: ClaudeCandidate[] = [];
+  for (const { name, allowWorktree } of folders) {
+    const folder = paths.join(projects, name);
+    // A session file created after the threshold changed its folder then: a
+    // folder unchanged since cannot hold one, and its files are not looked at.
+    checkTime(lookup);
+    let folderChanged: number;
+    try {
+      folderChanged = (await lstat(folder)).mtimeMs;
+    } catch {
+      continue;
+    }
+    if (folderChanged < lookup.threshold) continue;
+    for (const entry of await listDirectory(folder, lookup)) {
       const match = entry.isFile() ? CLAUDE_SESSION.exec(entry.name) : null;
       if (!match) continue;
-      const file = paths.join(folderPath, entry.name);
-      const times = await fileTimes(file, lookup);
-      if (!times || times.size === 0 || times.modified < lookup.threshold) continue;
-      found.push({ file, ...times, id: match[1]!.toLowerCase() });
+      const file = paths.join(folder, entry.name);
+      let created = claudeCreationTimes.get(file);
+      if (created === undefined) {
+        if (lookup.runtime.now() > metadataDeadline) throw new LookupTimeout();
+        const times = await fileTimes(file, lookup);
+        if (!times) continue;
+        created = times.created;
+        if (claudeCreationTimes.size >= MAX_REMEMBERED_CREATION_TIMES) claudeCreationTimes.clear();
+        claudeCreationTimes.set(file, created);
+      }
+      if (created >= lookup.threshold) candidates.push({ file, folder, id: match[1]!.toLowerCase(), created, allowWorktree });
     }
   }
-  return found
-    .sort((a, b) => b.modified - a.modified)
-    .slice(0, lookup.runtime.maxFiles)
-    .map(file => ({ id: file.id, began: file.created, modified: file.modified, main: true }));
+  candidates.sort((a, b) => a.created - b.created || (a.id < b.id ? -1 : 1));
+  for (const candidate of candidates.slice(0, MAX_VERIFIED_CANDIDATES)) {
+    const times = await fileTimes(candidate.file, lookup);
+    if (!times) {
+      claudeCreationTimes.delete(candidate.file);
+      continue;
+    }
+    if (times.size === 0) continue;
+    checkTime(lookup);
+    const recorded = await readRecordedCwd(candidate.file);
+    if (recorded === null) continue;
+    const placement = await placeFolder(lookup, recorded);
+    if (placement !== "folder" && !(placement === "worktree" && candidate.allowWorktree)) continue;
+    // Its activity: its own file and its subagents' files.
+    let lastActivity = times.modified;
+    const subagents = paths.join(candidate.folder, candidate.id, "subagents");
+    let counted = 0;
+    for (const entry of await listDirectory(subagents, lookup)) {
+      if (counted >= lookup.runtime.maxFiles) break;
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      counted += 1;
+      const child = await fileTimes(paths.join(subagents, entry.name), lookup);
+      if (child) lastActivity = Math.max(lastActivity, child.modified);
+    }
+    return { id: candidate.id, began: candidate.created, lastActivity };
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -719,7 +981,7 @@ async function claudeSessionFiles(lookup: Lookup, claudeHome: string | null): Pr
 export type StartInAppToolOptions = {
   audit?: OpenInAppAuditLogger;
   /** The coding turn tool's folder policy (see StartInAppSettings.allowedFolder). */
-  allowedFolder: (cwd: string) => boolean | Promise<boolean>;
+  allowedFolder: (cwd: string) => string | null | Promise<string | null>;
   runtime?: Partial<StartInAppRuntime>;
   sessionRuntime?: Partial<AppSessionRuntime>;
 };
@@ -748,7 +1010,7 @@ export function startInAppToolDefinition(options: StartInAppToolOptions): ToolDe
 export function appSessionToolDefinition(options: Pick<StartInAppToolOptions, "audit" | "sessionRuntime">): ToolDefinition {
   return {
     name: APP_SESSION_TOOL,
-    description: "Find the desktop app session of a folder that began at or after a time, and when its session files last changed: the session id and times only, never anything of the session's content. For the Clero server's own request only; refused for agent runs.",
+    description: "Find the desktop app session of a folder that began at or after a time, and when its files last changed. Returns the session id and times only, never anything of a session's content. Reads folder listings and file sizes and times; of a Codex session file only its first line (at most 64 KB) for the session's id, folder and start; of a Claude Code session file only the folder it records (its first \"cwd\" value, scanning at most its first 256 KB and keeping nothing else). For the Clero server's own request only; refused for agent runs.",
     requiresLease: false,
     inputSchema: {
       type: "object",

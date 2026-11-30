@@ -1528,25 +1528,25 @@ export class LocalRuntimeDaemon {
   private withServerCodingTools(definitions: ToolDefinition[]): ToolDefinition[] {
     return withStartInAppTools(
       withOpenInAppTool(definitions, { audit: this.auditLogger, claudeCommand: () => this.options.capabilities?.codex?.claudeCommand }),
-      { audit: this.auditLogger, allowedFolder: cwd => this.codingTurnAcceptsFolder(cwd) }
+      { audit: this.auditLogger, allowedFolder: cwd => this.codingTurnFolder(cwd) }
     );
   }
 
   /**
-   * Whether coding_agent.start_task would accept `cwd` as its working folder
-   * right now: the same folder policy its adapter applies (the configured
-   * folders and those the current call authorizes).
+   * The folder coding_agent.start_task would work in for `cwd` right now, or
+   * null when it would refuse it: the same folder policy its adapter applies
+   * (the configured folders and those the current call authorizes), and its
+   * resolution of `cwd` (start_in_app opens the app only in that folder).
    */
-  private codingTurnAcceptsFolder(cwd: string): boolean {
+  private codingTurnFolder(cwd: string): string | null {
     const workspacePolicy = new WorkspacePolicy({
       allowedDirectories: this.options.allowedDirectories,
       allowedFileDirectories: [os.tmpdir(), "/tmp"]
     });
     try {
-      workspacePolicy.resolveProjectDirectory(cwd);
-      return true;
+      return workspacePolicy.resolveProjectDirectory(cwd);
     } catch {
-      return false;
+      return null;
     }
   }
 

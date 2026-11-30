@@ -18,7 +18,10 @@ import {
   codexSessionMeta,
   comparableFolder,
   findAppSession,
+  forgetAppSessionCreationTimes,
   parseAppSessionInput,
+  readFirstLine,
+  readRecordedCwd,
   parseStartInAppInput,
   startInApp,
   startInAppCommand,
@@ -96,7 +99,8 @@ async function withTemp(run: (directory: string) => Promise<void>): Promise<void
   }
 }
 
-const allowAll = { allowedFolder: () => true };
+/** The policy approves the folder as it is. */
+const allowAll = { allowedFolder: (cwd: string) => cwd };
 
 /** Every error the parser throws, with its message. */
 function refusal(run: () => unknown): { code: string; message: string } {
@@ -204,8 +208,8 @@ test("starting: no shell, stdin closed, no credentials, and each refusal before 
     // Windows: PowerShell, the link only as the environment value.
     const windowsFolder = "C:\\Users\\O'Brien\\proj $(x)";
     const checked: string[] = [];
-    const windows = fakeRuntime(exits(0), { platform: "win32", isDirectory: async folder => folder === windowsFolder });
-    const result = await startInApp({ harness: "codex", cwd: windowsFolder, prompt: HOSTILE }, { allowedFolder: cwd => { checked.push(cwd); return true; } }, windows.value);
+    const windows = fakeRuntime(exits(0), { platform: "win32", existingFolder: async folder => folder === windowsFolder ? folder : null });
+    const result = await startInApp({ harness: "codex", cwd: windowsFolder, prompt: HOSTILE }, { allowedFolder: cwd => { checked.push(cwd); return cwd; } }, windows.value);
     assert.deepEqual(result, { ok: true, harness: "codex", opened: "app" });
     assert.deepEqual(checked, [windowsFolder]);
     assert.equal(windows.calls.length, 1);
@@ -217,10 +221,10 @@ test("starting: no shell, stdin closed, no credentials, and each refusal before 
     assert.equal(windowsCall.options.detached, false);
     assert.equal(windowsCall.options.env?.CLERO_LOCAL_RUNTIME_TOKEN, undefined);
     assert.equal(windowsCall.args.some(arg => arg.includes("O'Brien") || arg.includes("O%27Brien") || arg.includes(strictPercentEncode(MARKER))), false);
-    const gone = fakeRuntime(exits(0), { platform: "win32", isDirectory: async () => false });
+    const gone = fakeRuntime(exits(0), { platform: "win32", existingFolder: async () => null });
     assert.deepEqual(await startInApp({ harness: "codex", cwd: windowsFolder, prompt: "x" }, { allowedFolder: () => { throw new Error("must not be asked"); } }, gone.value), { ok: false, harness: "codex", code: "cwd_not_found" });
     assert.equal(gone.calls.length, 0);
-    const windowsMissingApp = fakeRuntime(exits(1, "This command cannot be run due to the error: Application not found."), { platform: "win32", isDirectory: async () => true, desktopApp: async () => "unknown" });
+    const windowsMissingApp = fakeRuntime(exits(1, "This command cannot be run due to the error: Application not found."), { platform: "win32", existingFolder: async folder => folder, desktopApp: async () => "unknown" });
     assert.deepEqual(await startInApp({ harness: "claude-code", cwd: windowsFolder, prompt: "x" }, allowAll, windowsMissingApp.value), { ok: false, harness: "claude-code", code: "app_not_installed" });
 
     // UNC and device paths are refused on Windows without touching them.
@@ -235,8 +239,12 @@ test("starting: no shell, stdin closed, no credentials, and each refusal before 
     for (const [cwd, settings, code] of [
       [path.join(directory, "missing"), allowAll, "cwd_not_found"],
       [file, allowAll, "cwd_not_found"],
-      [directory, { allowedFolder: () => false }, "cwd_not_allowed"],
-      [directory, { allowedFolder: async () => false }, "cwd_not_allowed"],
+      [directory, { allowedFolder: () => null }, "cwd_not_allowed"],
+      [directory, { allowedFolder: async () => null }, "cwd_not_allowed"],
+      // The policy's own resolution must be the requested folder itself.
+      [directory, { allowedFolder: () => path.dirname(directory) }, "cwd_not_allowed"],
+      [directory, { allowedFolder: () => "relative/folder" }, "cwd_not_allowed"],
+      [directory, { allowedFolder: () => `${directory}\n` }, "cwd_not_allowed"],
       [directory, { allowedFolder: () => { throw new Error(MARKER); } }, "cwd_not_allowed"]
     ] as const) {
       const run = fakeRuntime(exits(0));
@@ -258,6 +266,27 @@ test("starting: no shell, stdin closed, no credentials, and each refusal before 
   });
 });
 
+test("the app opens only the folder the policy approved: a trailing-space sibling is refused, a link is opened at its resolved folder", async () => {
+  await withTemp(async directory => {
+    const project = path.join(directory, "proj");
+    const sibling = `${project} `;
+    await mkdir(project);
+    await mkdir(sibling);
+    // A policy that trims, as the coding turn's does: it approves "proj" for "proj ".
+    const trimming = { allowedFolder: (cwd: string) => cwd.trim() };
+    const refusedRun = fakeRuntime(exits(0));
+    assert.deepEqual(await startInApp({ harness: "codex", cwd: sibling, prompt: "x" }, trimming, refusedRun.value), { ok: false, harness: "codex", code: "cwd_not_allowed" });
+    assert.equal(refusedRun.calls.length, 0, "neither folder is opened");
+    // A symbolic link to the project: the policy resolves it, and the link carries the resolved folder.
+    const alias = path.join(directory, "alias");
+    await symlink(project, alias);
+    const resolving = { allowedFolder: async (cwd: string) => realpath(cwd.trim()) };
+    const opened = fakeRuntime(exits(0));
+    assert.deepEqual(await startInApp({ harness: "claude-code", cwd: alias, prompt: "x" }, resolving, opened.value), { ok: true, harness: "claude-code", opened: "app" });
+    assert.deepEqual(opened.calls[0]!.args, [startInAppLink("claude-code", project, "x")]);
+  });
+});
+
 test("the length limit: a link past the platform's limit is prompt_too_long and nothing opens", async () => {
   assert.deepEqual({ ...START_IN_APP_MAX_LINK_LENGTH }, { darwin: 200_000, win32: 30_000 });
   // Windows: 30,000. Cyrillic is 6 characters per letter once encoded.
@@ -266,7 +295,7 @@ test("the length limit: a link past the platform's limit is prompt_too_long and 
   assert.ok(startInAppLink("codex", "C:\\p", tooLong).length > 30_000);
   assert.ok(startInAppLink("codex", "C:\\p", justFits).length <= 30_000);
   const touched: string[] = [];
-  const run = fakeRuntime(exits(0), { platform: "win32", isDirectory: async folder => { touched.push(folder); return true; } });
+  const run = fakeRuntime(exits(0), { platform: "win32", existingFolder: async folder => { touched.push(folder); return folder; } });
   assert.deepEqual(await startInApp({ harness: "codex", cwd: "C:\\p", prompt: tooLong }, allowAll, run.value), { ok: false, harness: "codex", code: "prompt_too_long" });
   assert.deepEqual(touched, [], "refused before the folder is looked at");
   assert.equal(run.calls.length, 0);
@@ -305,7 +334,7 @@ test("the tools refuse agent runs before anything else, and no audit record carr
     const audit: any[] = [];
     const run = fakeRuntime(exits(0));
     const asked: string[] = [];
-    const options = { audit: { record: (event: any) => audit.push(event) }, allowedFolder: (cwd: string) => { asked.push(cwd); return true; }, runtime: run.value, sessionRuntime: { homeDirectory: directory, env: {}, platform: "darwin" as const } };
+    const options = { audit: { record: (event: any) => audit.push(event) }, allowedFolder: (cwd: string) => { asked.push(cwd); return cwd; }, runtime: run.value, sessionRuntime: { homeDirectory: directory, env: {}, platform: "darwin" as const } };
     const start = startInAppToolDefinition(options);
     const session = appSessionToolDefinition(options);
     assert.equal(start.name, START_IN_APP_TOOL);
@@ -403,6 +432,16 @@ function sessionRuntime(home: string, overrides: Partial<AppSessionRuntime> = {}
   return { homeDirectory: home, env: {}, platform: process.platform === "win32" ? "win32" : "darwin", ...overrides };
 }
 
+/** A Claude Code transcript as a new session starts: the queued prompt, then the first user line with its folder. */
+function claudeTranscript(cwd: string): string {
+  return [
+    JSON.stringify({ type: "queue-operation", operation: "enqueue", timestamp: SINCE, sessionId: "s", content: `${CONTENT} ${HOSTILE}` }),
+    JSON.stringify({ type: "queue-operation", operation: "dequeue", timestamp: SINCE, sessionId: "s" }),
+    JSON.stringify({ parentUuid: null, isSidechain: false, type: "user", message: { role: "user", content: `${CONTENT}` }, uuid: "u", timestamp: SINCE, userType: "external", entrypoint: "claude-desktop", cwd, sessionId: "s" }),
+    JSON.stringify({ type: "assistant", message: { content: CONTENT }, cwd })
+  ].join("\n") + "\n";
+}
+
 test("app_session input: exactly harness, cwd and since (ISO 8601 with a zone)", () => {
   for (const since of ["2026-11-30T10:00:00Z", "2026-11-30T10:00:00.123456+00:00", "2026-11-30T15:00:00+0500", "2026-11-30T10:00Z"]) {
     assert.equal(parseAppSessionInput({ harness: "codex", cwd: "/p", since }, "darwin").sinceMs, SINCE_MS + (since === "2026-11-30T10:00:00.123456+00:00" ? 123 : 0), since);
@@ -429,7 +468,7 @@ test("Codex: the earliest session of the folder since the time, the newest chang
     await mkdir(elsewhere, { recursive: true });
     await codexRollout(home, ids.early, SINCE_MS - 61_000, project, { modified: SINCE_MS + 500_000 });
     await codexRollout(home, ids.first, SINCE_MS - 30_000, project, { modified: SINCE_MS + 100_000 });
-    await codexRollout(home, ids.second, SINCE_MS + 20_000, `${project}/`, { modified: SINCE_MS + 200_000 });
+    await codexRollout(home, ids.second, SINCE_MS + 20_000, `${project}/`, { modified: SINCE_MS + 400_000 });
     await codexRollout(home, ids.subagent, SINCE_MS + 40_000, project, { modified: SINCE_MS + 300_000, subagentOf: ids.first });
     await codexRollout(home, ids.other, SINCE_MS + 1_000, elsewhere, { modified: SINCE_MS + 900_000 });
     const input = parseAppSessionInput({ harness: "codex", cwd: project, since: SINCE }, "darwin");
@@ -440,6 +479,7 @@ test("Codex: the earliest session of the folder since the time, the newest chang
       found: true,
       session_id: ids.first,
       started_at: new Date(SINCE_MS - 30_000).toISOString(),
+      // Its own file and its subagent's; not the later, independent session's (+400 s).
       last_activity_at: new Date(SINCE_MS + 300_000).toISOString()
     });
     assert.equal(JSON.stringify(result).includes(CONTENT), false);
@@ -455,6 +495,7 @@ test("Codex: the earliest session of the folder since the time, the newest chang
     // Later `since`: the first session is before it.
     const later = await findAppSession({ ...input, sinceMs: SINCE_MS + 60_000 }, sessionRuntime(home));
     assert.equal((later as any).session_id, ids.second);
+    assert.equal((later as any).last_activity_at, new Date(SINCE_MS + 400_000).toISOString(), "the first session's subagent is not its");
 
     // At most maxFiles candidates, the newest by name: the oldest is left out.
     const capped = await findAppSession(input, sessionRuntime(home, { maxFiles: 3 }));
@@ -479,13 +520,70 @@ test("Codex: a first line longer than 64 KB is read only up to 64 KB and still g
     assert.equal((result as any).started_at, new Date(SINCE_MS + 5_000).toISOString());
     // The parser on its own: a cut first line, a complete one, junk.
     const line = JSON.stringify({ timestamp: SINCE, type: "session_meta", payload: { session_id: ids.long, id: ids.long, timestamp: SINCE, cwd: "/a \"quoted\" \\ path", source: "vscode", base_instructions: { text: "y".repeat(100) } } });
-    assert.deepEqual(codexSessionMeta(Buffer.from(line.slice(0, line.length - 20))), { id: ids.long, cwd: "/a \"quoted\" \\ path", began: SINCE_MS, main: true });
-    assert.deepEqual(codexSessionMeta(Buffer.from(`${line}\n{"next":1}`)), { id: ids.long, cwd: "/a \"quoted\" \\ path", began: SINCE_MS, main: true });
+    const meta = { id: ids.long, cwd: "/a \"quoted\" \\ path", began: SINCE_MS, main: true, parent: null, root: ids.long };
+    assert.deepEqual(codexSessionMeta(Buffer.from(line.slice(0, line.length - 20))), meta);
+    assert.deepEqual(codexSessionMeta(Buffer.from(`${line}\n{"next":1}`)), meta);
     assert.equal(codexSessionMeta(Buffer.from(`{"type":"response_item"}\n`)), null);
     assert.equal(codexSessionMeta(Buffer.from("not json\n")), null);
     const subagent = JSON.stringify({ type: "session_meta", payload: { session_id: ids.first, id: ids.subagent, parent_thread_id: ids.first, timestamp: SINCE, cwd: "/a", source: { subagent: {} } } });
-    assert.equal(codexSessionMeta(Buffer.from(subagent))?.main, false);
-    assert.equal(codexSessionMeta(Buffer.from(subagent.slice(0, -5)))?.main, false);
+    for (const start of [Buffer.from(subagent), Buffer.from(subagent.slice(0, -5))]) {
+      const parsed = codexSessionMeta(start);
+      assert.deepEqual([parsed?.main, parsed?.parent, parsed?.root], [false, ids.first, ids.first]);
+    }
+  });
+});
+
+test("Codex: only the first line is read, up to its newline and at most 64 KB", async () => {
+  await withTemp(async directory => {
+    const short = path.join(directory, "short.jsonl");
+    await writeFile(short, `{"type":"session_meta"}\n${CONTENT}${"z".repeat(10_000)}\n`);
+    const first = await readFirstLine(short, 64 * 1024);
+    assert.deepEqual([first?.line.toString("utf8"), first?.complete], ['{"type":"session_meta"}', true]);
+    // A newline exactly at a piece boundary, and one just after it.
+    for (const length of [1023, 1024, 1025, 3000]) {
+      const file = path.join(directory, `edge-${length}.jsonl`);
+      await writeFile(file, `${"a".repeat(length)}\n${CONTENT}`);
+      const read = await readFirstLine(file, 64 * 1024);
+      assert.deepEqual([read?.line.length, read?.complete, read?.line.includes(CONTENT)], [length, true, false], String(length));
+    }
+    const long = path.join(directory, "long.jsonl");
+    await writeFile(long, `${"b".repeat(100_000)}\n${CONTENT}`);
+    const cut = await readFirstLine(long, 64 * 1024);
+    assert.deepEqual([cut?.line.length, cut?.complete], [64 * 1024, false]);
+    const unfinished = path.join(directory, "unfinished.jsonl");
+    await writeFile(unfinished, "c".repeat(500));
+    assert.deepEqual([(await readFirstLine(unfinished, 64 * 1024))?.complete], [false]);
+    assert.equal(await readFirstLine(path.join(directory, "missing.jsonl"), 64 * 1024), null);
+    assert.equal(await readFirstLine(directory, 64 * 1024), null, "a folder is not read");
+  });
+});
+
+test("Claude Code: the recorded working folder is the first \"cwd\" key, found within the scan limit and nothing else kept", async () => {
+  await withTemp(async directory => {
+    const write = async (name: string, text: string) => {
+      const file = path.join(directory, name);
+      await writeFile(file, text);
+      return file;
+    };
+    // A message that quotes a "cwd" key is escaped in JSON and is not taken for one.
+    const quoting = JSON.stringify({ type: "queue-operation", operation: "enqueue", content: `${CONTENT} "cwd":"/evil" ${HOSTILE}` });
+    const line = JSON.stringify({ parentUuid: null, type: "user", message: { role: "user", content: `${CONTENT}` }, cwd: "/work/Проект \"q\" \\ x", sessionId: "s" });
+    assert.equal(await readRecordedCwd(await write("a.jsonl", `${quoting}\n${line}\n`)), "/work/Проект \"q\" \\ x");
+    // The key split between two pieces of the scan, and the value split too.
+    for (const at of [16 * 1024 - 3, 16 * 1024 - 10, 16 * 1024 + 2]) {
+      // The key starts at byte `at`: the filler line is its content plus 25 bytes, then a newline, then 15 bytes before the key.
+      const filler = JSON.stringify({ type: "x", content: "f".repeat(at - 41) });
+      const text = `${filler}\n${JSON.stringify({ type: "user", cwd: "/split/" + "d".repeat(40) })}\n`;
+      assert.equal(text.indexOf('"cwd":"'), at);
+      assert.equal(await readRecordedCwd(await write(`split-${at}.jsonl`, text)), "/split/" + "d".repeat(40), String(at));
+    }
+    // Not within the limit, none at all, not JSON: unverifiable.
+    const far = `${JSON.stringify({ type: "x", content: "g".repeat(300 * 1024) })}\n${JSON.stringify({ cwd: "/late" })}\n`;
+    assert.equal(await readRecordedCwd(await write("far.jsonl", far)), null);
+    assert.equal(await readRecordedCwd(await write("far2.jsonl", far), 512 * 1024), "/late");
+    assert.equal(await readRecordedCwd(await write("none.jsonl", `{"type":"user"}\n`)), null);
+    assert.equal(await readRecordedCwd(await write("broken.jsonl", `{"cwd":"/a\nb"}`)), null);
+    assert.equal(await readRecordedCwd(await write("empty.jsonl", `{"cwd":""}`)), null);
   });
 });
 
@@ -518,16 +616,17 @@ test("Claude Code: the earliest session file of the folder (or a worktree the ap
     for (const folder of [own, worktree, lookalike, path.join(own, ids.first, "subagents")]) await mkdir(folder, { recursive: true });
     const now = Math.floor(Date.now() / 1000) * 1000; // whole seconds: utimes keeps them exactly
     const since = new Date(now - 30_000).toISOString();
-    const write = async (file: string, modified: number) => {
-      await writeFile(file, `{"type":"user","message":"${CONTENT}"}\n`);
+    forgetAppSessionCreationTimes();
+    const write = async (file: string, modified: number, cwd = project) => {
+      await writeFile(file, claudeTranscript(cwd));
       await utimes(file, modified / 1000, modified / 1000);
     };
     await write(path.join(own, `${ids.first}.jsonl`), now + 1_000);
     await new Promise(resolve => setTimeout(resolve, 30));
     await write(path.join(own, `${ids.second.toUpperCase()}.jsonl`), now + 2_000);
-    await write(path.join(worktree, `${ids.other}.jsonl`), now + 5_000);
+    await write(path.join(worktree, `${ids.other}.jsonl`), now + 5_000, path.join(project, ".claude", "worktrees", "brave-otter"));
     await write(path.join(lookalike, `${ids.long}.jsonl`), now + 9_000);
-    await write(path.join(own, ids.first, "subagents", "agent-a1.jsonl"), now + 9_000);
+    await write(path.join(own, ids.first, "subagents", "agent-a1.jsonl"), now + 8_000);
     await write(path.join(own, "notes.jsonl"), now + 9_000);
     await writeFile(path.join(own, `${ids.subagent}.jsonl`), "");
     const input = parseAppSessionInput({ harness: "claude-code", cwd: project, since }, "darwin");
@@ -535,7 +634,7 @@ test("Claude Code: the earliest session file of the folder (or a worktree the ap
     assert.equal(result.ok, true);
     assert.equal(result.found, true);
     assert.equal(result.session_id, ids.first);
-    assert.equal(result.last_activity_at, new Date(now + 5_000).toISOString(), "the worktree session counts; the look-alike folder, subagents and other names do not");
+    assert.equal(result.last_activity_at, new Date(now + 8_000).toISOString(), "its own file and its subagents'; not the other sessions, the look-alike folder or other names");
     assert.ok(Date.parse(result.started_at) >= now - 5_000);
     assert.equal(JSON.stringify(result).includes(CONTENT), false);
 
@@ -547,12 +646,92 @@ test("Claude Code: the earliest session file of the folder (or a worktree the ap
     if (info.birthtimeMs > 0 && info.birthtimeMs < now - 90_000) {
       const again: any = await findAppSession(input, sessionRuntime(home));
       assert.equal(again.session_id, ids.first, "the old file is not chosen");
-      assert.equal(again.last_activity_at, new Date(now + 5_000).toISOString(), "nor counted");
+      assert.equal(again.last_activity_at, new Date(now + 8_000).toISOString(), "nor counted");
     }
 
     // CLAUDE_CONFIG_DIR, when set, is where the projects are.
     assert.equal(((await findAppSession(input, sessionRuntime(path.join(home, "nobody"), { env: { CLAUDE_CONFIG_DIR: path.join(home, ".claude") } }))) as any).session_id, ids.first);
     assert.equal(((await findAppSession({ ...input, cwd: path.join(home, "elsewhere") }, sessionRuntime(home))) as any).found, false);
+
+    // A session of the folder that the app ran in its own worktree is found when it is the only one.
+    const alone = path.join(home, "alone");
+    await mkdir(alone);
+    const aloneWorktree = path.join(projects, `${claudeProjectFolderName(alone)}--claude-worktrees-calm-fox`);
+    await mkdir(aloneWorktree);
+    await write(path.join(aloneWorktree, `${ids.second}.jsonl`), now + 3_000, path.join(alone, ".claude", "worktrees", "calm-fox"));
+    assert.equal(((await findAppSession({ ...input, cwd: alone }, sessionRuntime(home))) as any).session_id, ids.second);
+    // But a worktree name whose file records another folder is not.
+    await write(path.join(aloneWorktree, `${ids.second}.jsonl`), now + 3_000, path.join(home, "unrelated"));
+    assert.equal(((await findAppSession({ ...input, cwd: alone }, sessionRuntime(home))) as any).found, false);
+  });
+});
+
+test("Claude Code: two folders with the same sessions folder name are told apart by the folder each file records", async () => {
+  await withTemp(async home => {
+    forgetAppSessionCreationTimes();
+    const dashed = path.join(home, "app-ui");
+    const nested = path.join(home, "app", "ui");
+    await mkdir(dashed);
+    await mkdir(nested, { recursive: true });
+    assert.equal(claudeProjectFolderName(dashed), claudeProjectFolderName(nested));
+    const shared = path.join(home, ".claude", "projects", claudeProjectFolderName(dashed));
+    await mkdir(shared, { recursive: true });
+    const now = Math.floor(Date.now() / 1000) * 1000;
+    const since = new Date(now - 30_000).toISOString();
+    await writeFile(path.join(shared, `${ids.first}.jsonl`), claudeTranscript(nested));
+    await new Promise(resolve => setTimeout(resolve, 30));
+    await writeFile(path.join(shared, `${ids.second}.jsonl`), claudeTranscript(dashed));
+    await new Promise(resolve => setTimeout(resolve, 30));
+    // Unverifiable: no recorded folder within the scan limit.
+    await writeFile(path.join(shared, `${ids.other}.jsonl`), `${JSON.stringify({ type: "x", content: "h".repeat(300 * 1024) })}\n${JSON.stringify({ cwd: dashed })}\n`);
+    const find = async (cwd: string) => findAppSession(parseAppSessionInput({ harness: "claude-code", cwd, since }, "darwin"), sessionRuntime(home)) as Promise<any>;
+    assert.equal((await find(dashed)).session_id, ids.second);
+    assert.equal((await find(nested)).session_id, ids.first);
+    await rm(path.join(shared, `${ids.first}.jsonl`));
+    assert.equal((await find(nested)).found, false, "the other folder's session is never taken");
+    assert.equal(JSON.stringify(await find(dashed)).includes(CONTENT), false);
+  });
+});
+
+test("Claude Code: the work is bounded before file metadata is read, and a session created seconds ago is still found", async () => {
+  await withTemp(async home => {
+    forgetAppSessionCreationTimes();
+    const project = path.join(home, "proj");
+    await mkdir(project);
+    const folder = path.join(home, ".claude", "projects", claudeProjectFolderName(project));
+    await mkdir(folder, { recursive: true });
+    const now = Math.floor(Date.now() / 1000) * 1000;
+    const old = (now - 7_200_000) / 1000;
+    // A long history: files from long ago.
+    for (let index = 0; index < 60; index += 1) {
+      const file = path.join(folder, `00000000-0000-4000-8000-${String(index).padStart(12, "0")}.jsonl`);
+      await writeFile(file, claudeTranscript(project));
+      await utimes(file, old, old);
+    }
+    const input = parseAppSessionInput({ harness: "claude-code", cwd: project, since: new Date(now - 30_000).toISOString() }, "darwin");
+    // A folder unchanged since the threshold holds no new session: its files are not looked at.
+    await utimes(folder, old, old);
+    assert.equal(((await findAppSession(input, sessionRuntime(home))) as any).found, false);
+    // A session created now changes its folder.
+    await writeFile(path.join(folder, `${ids.first}.jsonl`), claudeTranscript(project));
+    // A slow clock: each call learns only some creation times and answers timeout, never a guess;
+    // the next one goes on from there, and one of them finds the new session.
+    const results: any[] = [];
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      let clock = 0;
+      const result: any = await findAppSession(input, sessionRuntime(home, { now: () => (clock += 100) }));
+      results.push(result);
+      if (result.ok) break;
+    }
+    assert.deepEqual(results[0], { ok: false, harness: "claude-code", code: "timeout" });
+    const last = results[results.length - 1];
+    assert.equal(last.ok, true, JSON.stringify(results.map(result => result.ok)));
+    assert.equal(last.session_id, ids.first);
+    // Warm: the next poll learns nothing new and answers at once.
+    let calls = 0;
+    const warm: any = await findAppSession(input, sessionRuntime(home, { now: () => (calls += 1, 0) }));
+    assert.equal(warm.session_id, ids.first);
+    assert.ok(calls < 20, String(calls));
   });
 });
 

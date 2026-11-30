@@ -84,6 +84,21 @@ async function call(runtime: any, sent: any[], message: any): Promise<any> {
   return answerTo(sent, message.request_id);
 }
 
+/**
+ * Runs `work` as if on macOS, so that the checks after the platform's are
+ * exercised on any host (on Linux start_in_app answers unsupported_platform
+ * first). Every call made inside is refused before anything would open.
+ */
+async function asMacOS<T>(work: () => Promise<T>): Promise<T> {
+  const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...original, value: "darwin" });
+  try {
+    return await work();
+  } finally {
+    Object.defineProperty(process, "platform", original);
+  }
+}
+
 test("the daemon registers start_in_app and app_session with the coding tools, as server-only tools no coding tool list carries", async () => {
   const { daemon, runtime } = makeDaemon();
   try {
@@ -122,12 +137,12 @@ test("start_in_app applies the coding turn's folder policy, refuses agent runs a
     const { daemon, runtime, audit, sent } = makeDaemon();
     try {
       // The folder policy is the coding turn's: configured folders plus the ones the call authorizes.
-      assert.equal(runtime.codingTurnAcceptsFolder(directory), false);
-      assert.equal(await withBackendAuthorizedDirectories([directory], async () => runtime.codingTurnAcceptsFolder(directory)), true);
-      assert.equal(await withBackendAuthorizedDirectories([directory], async () => runtime.codingTurnAcceptsFolder(path.join(directory, ".."))), false);
+      assert.equal(runtime.codingTurnFolder(directory), null);
+      assert.equal(await withBackendAuthorizedDirectories([directory], async () => runtime.codingTurnFolder(directory)), directory);
+      assert.equal(await withBackendAuthorizedDirectories([directory], async () => runtime.codingTurnFolder(path.join(directory, ".."))), null);
       const configured = makeDaemon({ allowedDirectories: [directory] });
       try {
-        assert.equal(configured.runtime.codingTurnAcceptsFolder(directory), true);
+        assert.equal(configured.runtime.codingTurnFolder(directory), directory);
       } finally {
         await shutDown(configured.daemon);
       }
@@ -154,20 +169,30 @@ test("start_in_app applies the coding turn's folder policy, refuses agent runs a
         assert.equal(answer.error_code, "invalid_arguments", requestId);
         assert.equal(answer.message.includes(MARKER), false, requestId);
       }
-      // Refused before anything runs: a folder outside the policy, and one that is not there.
-      const outside = await call(runtime, sent, toolCall("coding_agent.start_in_app", "outside", {}, { harness: "claude-code", cwd: directory, prompt }));
-      assert.deepEqual(outside.result, { ok: false, harness: "claude-code", code: "cwd_not_allowed" });
-      const missing = await call(runtime, sent, toolCall("coding_agent.start_in_app", "missing", {}, { harness: "codex", cwd: path.join(directory, "gone"), prompt }, [directory]));
-      assert.deepEqual(missing.result, { ok: false, harness: "codex", code: "cwd_not_found" });
+      // Refused before anything runs: a folder outside the policy, one that is not
+      // there, and a trailing-space sibling of an authorized folder (the policy
+      // trims it to the authorized one, which is not the folder asked for).
+      const project = path.join(directory, "proj");
+      await mkdir(project);
+      await mkdir(`${project} `);
+      await asMacOS(async () => {
+        const outside = await call(runtime, sent, toolCall("coding_agent.start_in_app", "outside", {}, { harness: "claude-code", cwd: directory, prompt }));
+        assert.deepEqual(outside.result, { ok: false, harness: "claude-code", code: "cwd_not_allowed" });
+        const missing = await call(runtime, sent, toolCall("coding_agent.start_in_app", "missing", {}, { harness: "codex", cwd: path.join(directory, "gone"), prompt }, [directory]));
+        assert.deepEqual(missing.result, { ok: false, harness: "codex", code: "cwd_not_found" });
+        assert.equal(await withBackendAuthorizedDirectories([project], async () => runtime.codingTurnFolder(`${project} `)), project, "the policy trims");
+        const sibling = await call(runtime, sent, toolCall("coding_agent.start_in_app", "sibling", {}, { harness: "codex", cwd: `${project} `, prompt }, [project]));
+        assert.deepEqual(sibling.result, { ok: false, harness: "codex", code: "cwd_not_allowed" });
+      });
 
       const text = JSON.stringify(audit);
       assert.equal(text.includes(MARKER), false, "the prompt is in no audit record");
       assert.equal(text.includes(directory), false, "the folder is in no audit record");
       const generic = audit.filter(event => event.event === "tool_call" && event.tool === "coding_agent.start_in_app");
-      assert.equal(generic.length, 9);
+      assert.equal(generic.length, 10);
       assert.ok(generic.every(event => Object.keys(event.metadata).join() === "harness"), "the generic record keeps only the harness");
       const own = audit.filter(event => event.event === "coding_agent_start_in_app").map(event => event.metadata);
-      assert.deepEqual(own.slice(-2), [{ harness: "claude-code", ok: false, code: "cwd_not_allowed" }, { harness: "codex", ok: false, code: "cwd_not_found" }]);
+      assert.deepEqual(own.slice(-3), [{ harness: "claude-code", ok: false, code: "cwd_not_allowed" }, { harness: "codex", ok: false, code: "cwd_not_found" }, { harness: "codex", ok: false, code: "cwd_not_allowed" }]);
     } finally {
       await shutDown(daemon);
     }
@@ -189,7 +214,7 @@ test("app_session finds the session in the configured harness homes, outside the
     await utimes(rollout, (now + 1_000) / 1000, (now + 1_000) / 1000);
     const claudeFolder = path.join(claudeHome, "projects", claudeProjectFolderName(project));
     await mkdir(claudeFolder, { recursive: true });
-    await writeFile(path.join(claudeFolder, `${SESSION}.jsonl`), `{"message":"${MARKER}"}\n`);
+    await writeFile(path.join(claudeFolder, `${SESSION}.jsonl`), `{"type":"queue-operation","content":"${MARKER}"}\n${JSON.stringify({ type: "user", message: { content: MARKER }, cwd: project })}\n`);
 
     const saved = { CODEX_HOME: process.env.CODEX_HOME, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR };
     process.env.CODEX_HOME = codexHome;
