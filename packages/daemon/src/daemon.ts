@@ -47,6 +47,8 @@ import {
   harnessDetectionGeneration,
   harnessDetectionInput,
   invalidateCodingHarnessDetection,
+  refreshLoginShellPath,
+  resolveCodingAgentCommand,
   stopCodingHarnessDetection
 } from "@clero-local-agent/coding-agents";
 import { APP_SESSION_TOOL, OPEN_IN_APP_TOOL, START_IN_APP_TOOL, auditedToolArguments, withOpenInAppTool, withStartInAppTools } from "@clero-local-agent/coding-agents";
@@ -569,6 +571,9 @@ export class LocalRuntimeDaemon {
   }
 
   async start(): Promise<void> {
+    // The login shell's PATH joins the harness search path once it is read;
+    // nothing waits for it, and a failed read leaves the search path without it.
+    void refreshLoginShellPath().then(() => this.refreshRunnableCodingProviders());
     this.websocket.on("message", (message: unknown) => {
       this.enqueueMessage(message);
     });
@@ -1239,7 +1244,11 @@ export class LocalRuntimeDaemon {
           const configured = this.options.codingAgentConfiguration
             ? await this.options.codingAgentConfiguration.get()
             : undefined;
+          // Every detection (the settings' Refresh) reads the login shell's PATH
+          // again, so a harness installed since the daemon started is found.
+          await refreshLoginShellPath();
           const report = await detectCodingHarnesses(harnessDetectionInput(configured, this.options.capabilities?.codex), { generation });
+          this.refreshRunnableCodingProviders();
           this.auditLogger.record({
             at: new Date().toISOString(),
             event: "coding_harness_detection",
@@ -1486,7 +1495,10 @@ export class LocalRuntimeDaemon {
 
   /**
    * The configured harnesses minus non-default ones the host reported as not
-   * installed for this run. Adapter access still follows the configured list.
+   * installed for this run, unless this daemon now finds their command on the
+   * harness search path (the host's own check knows fewer folders, and the
+   * harness may have been installed since). Adapter access still follows the
+   * configured list.
    */
   private runnableCodingProviders(): { provider: CodingAgentProvider; providers: CodingAgentProvider[] } {
     const configured = normalizeCodingAgentProviders(
@@ -1496,8 +1508,25 @@ export class LocalRuntimeDaemon {
     const unavailable = this.options.unavailableCodingProviders ?? [];
     return {
       provider: configured.provider,
-      providers: configured.providers.filter(provider => provider === configured.provider || !unavailable.includes(provider))
+      providers: configured.providers.filter(provider =>
+        provider === configured.provider ||
+        !unavailable.includes(provider) ||
+        resolveCodingAgentCommand(codingHarnessSettings(provider, this.options.capabilities?.codex).command ?? "").installed
+      )
     };
+  }
+
+  /**
+   * After the harness search path may have grown (the login shell's PATH was
+   * read, a detection ran): a harness the host skipped for this run that is
+   * now found becomes runnable without a restart, and the server hears of it.
+   */
+  private refreshRunnableCodingProviders(): void {
+    if (!this.codingAgentAdapter) return;
+    const runnable = this.runnableCodingProviders();
+    if (JSON.stringify(runnable.providers) === JSON.stringify(this.codingAgentAdapter.providers)) return;
+    this.codingAgentAdapter.configure(runnable.provider, runnable.providers);
+    this.sendHeartbeat();
   }
 
   private createApprovalProvider(): ApprovalProvider {

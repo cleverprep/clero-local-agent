@@ -22,7 +22,10 @@ import {
   saveRuntimeConfig
 } from "../src/runtime-config.ts";
 
-type FakeHarness = CodingAgentAdapter & {
+/** A harness command no computer has, so the daemon's own lookup cannot find it. */
+const MISSING_HARNESS = path.join(os.tmpdir(), "clero-no-such-folder", "missing-harness");
+
+type FakeHarness =CodingAgentAdapter & {
   provider: CodingAgentProvider;
   generation: number;
   disposed: boolean;
@@ -487,15 +490,50 @@ test("harnesses the host reports as not installed are skipped for the run but st
     unavailableCodingProviders: ["cursor", "claude-code"],
     capabilities: {
       browser: { enabled: false },
-      codex: { enabled: true, provider: "claude-code", providers: ["codex", "claude-code", "cursor"] }
+      // Commands this computer cannot have: the daemon's own lookup agrees with the host.
+      codex: { enabled: true, provider: "claude-code", providers: ["codex", "claude-code", "cursor"], claudeCommand: MISSING_HARNESS, cursorCommand: MISSING_HARNESS }
     }
   });
   const runtime = daemon as any;
   assert.deepEqual(runtime.capabilityPayload().settings.coding_agent.providers, ["codex", "claude-code"], "the default is never skipped");
   assert.deepEqual(runtime.codingAgentAdapter.providers, ["codex", "claude-code"]);
   assert.deepEqual(runtime.options.capabilities.codex.providers, ["codex", "claude-code", "cursor"]);
-  runtime.applyCodingAgentConfiguration({ enabled: true, provider: "codex", providers: ["codex", "cursor"] });
+  runtime.applyCodingAgentConfiguration({ enabled: true, provider: "codex", providers: ["codex", "cursor"], cursor_command: MISSING_HARNESS });
   assert.deepEqual(runtime.codingAgentAdapter.providers, ["codex"]);
+});
+
+test("a harness the host skipped is runnable when the daemon's own lookup finds it, also after a Refresh", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "clero-host-skipped-"));
+  try {
+    const cursor = path.join(directory, "agent");
+    const daemon = new LocalRuntimeDaemon({
+      wsUrl: "wss://example.invalid/runtime",
+      token: "synthetic",
+      allowedDirectories: [process.cwd()],
+      logger: { debug() {}, info() {}, warn() {}, error() {} },
+      unavailableCodingProviders: ["cursor"],
+      capabilities: {
+        browser: { enabled: false },
+        codex: { enabled: true, provider: "codex", providers: ["codex", "cursor"], command: MISSING_HARNESS, cursorCommand: cursor }
+      }
+    });
+    const runtime = daemon as any;
+    let heartbeats = 0;
+    runtime.sendHeartbeat = () => { heartbeats += 1; };
+    assert.deepEqual(runtime.codingAgentAdapter.providers, ["codex"], "not there yet: skipped as the host said");
+
+    // Installed after the daemon started: the next detection (Refresh) makes it runnable, no restart.
+    await writeFile(cursor, "#!/bin/sh\nexit 0\n");
+    await chmod(cursor, 0o755);
+    runtime.refreshRunnableCodingProviders();
+    assert.deepEqual(runtime.codingAgentAdapter.providers, ["codex", "cursor"]);
+    assert.deepEqual(runtime.capabilityPayload().settings.coding_agent.providers, ["codex", "cursor"]);
+    assert.equal(heartbeats, 1, "the server hears of it");
+    runtime.refreshRunnableCodingProviders();
+    assert.equal(heartbeats, 1, "nothing changed: no heartbeat");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("a harness skipped for this run does not switch the others to single-harness access", () => {
@@ -511,6 +549,7 @@ test("a harness skipped for this run does not switch the others to single-harnes
         enabled: true,
         provider: "codex",
         providers: ["codex", "claude-code"],
+        claudeCommand: MISSING_HARNESS,
         defaultSandbox: "read-only",
         claudePermissionMode: "bypassPermissions",
         // Shared grants (here from Claude's mode) must not reach Codex.

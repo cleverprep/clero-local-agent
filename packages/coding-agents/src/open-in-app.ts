@@ -7,6 +7,7 @@ import path from "node:path";
 import { ToolExecutionError, type ToolDefinition, type ToolExecutionContext } from "@clero-local-agent/mcp-runtime";
 import { isJsonObject, type JsonObject } from "@clero-local-agent/protocol";
 import { codingAgentCommand, resolveCodingAgentCommand, type CodingAgentProvider } from "./index.ts";
+import { harnessEnvironment } from "./harness-path.ts";
 
 /*
  * Open in the desktop app: on the server's request for the computer owner's own
@@ -268,7 +269,9 @@ export type OpenInAppRuntime = {
 export function defaultOpenInAppRuntime(overrides: Partial<OpenInAppRuntime> | undefined): OpenInAppRuntime {
   return {
     platform: process.platform,
-    env: process.env,
+    // The harness search path (harness-path.ts): the Claude Code executable is
+    // found where a task finds it, and what it starts can find `node` and `git`.
+    env: harnessEnvironment(),
     timeoutMs: OPEN_IN_APP_TIMEOUT_MS,
     maxOutputBytes: OPEN_IN_APP_MAX_OUTPUT_BYTES,
     spawn: spawnProcess as unknown as OpenInAppSpawn,
