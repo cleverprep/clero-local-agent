@@ -143,6 +143,24 @@ test("unit: no page at all is published at once as a no-page meta", async () => 
   await stream.close();
 });
 
+test("unit: with no page only navigate opens one, after checking its URL; without a session it is refused", async () => {
+  const adapter = new ManagedBrowserAdapter({ userDataDir: path.join(os.tmpdir(), "clero-viewer-no-page-unused"), headless: true });
+  let launches = 0;
+  (adapter as any).ensureContext = async () => { launches++; throw new Error("launch attempted"); };
+  const args = { x: 1, y: 1, kind: "click", text: "a", key: "a", page_id: "page_1", url: "https://example.test/" };
+  for (const action of ["frame", "pointer", "text", "key", "back", "forward", "reload", "switch_tab", "close_tab"]) {
+    await assert.rejects(adapter.viewerRequest(action, args), /no longer open/, action);
+  }
+  assert.deepEqual(await adapter.viewerRequest("reset_input", {}), {});
+  await assert.rejects(adapter.viewerRequest("navigate", { url: "javascript:alert(1)" }), /http/);
+  await assert.rejects(adapter.viewerRequest("navigate", {}), /url/);
+  assert.equal(launches, 0, "nothing opened for any of these");
+  await assert.rejects(adapter.viewerRequest("navigate", { url: "https://example.test/" }), /launch attempted/);
+  assert.equal(launches, 1, "navigate opens the browser");
+  const scoped = new AgentScopedManagedBrowserAdapter({ sessionFactory: () => { throw new Error("no session may be created"); } });
+  await assert.rejects(scoped.viewerSessionRequest("7", "navigate", { url: "https://example.test/" }), /no longer open/);
+});
+
 // ---- a real Chrome (headless), launched by Playwright and attached over CDP ----
 
 const pages: Record<string, string> = {

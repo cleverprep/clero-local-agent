@@ -727,10 +727,13 @@ export class ManagedBrowserAdapter implements BrowserAdapter {
   }
 
   async viewerRequest(action: string, args: JsonObject): Promise<JsonObject> {
-    // A viewer never opens a browser: one the person closed stays closed until the agent needs it.
+    // No page (the last tab closed, or the browser window with it): a viewer opens
+    // nothing, except that navigating (which needs the control lease) opens a page,
+    // reopening this session's browser if needed. The URL is checked before that.
     const target = this.viewerTarget();
     if (!target) {
       if (action === "reset_input") return {};
+      if (action === "navigate") return this.openUrl({ url: args.url, new_tab: false });
       throw new Error("The agent's browser is no longer open.");
     }
     const page: ManagedPage = target.page;
