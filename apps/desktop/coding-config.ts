@@ -16,6 +16,31 @@ export type CodingAccessSettings = {
   allow_danger_full_access: boolean;
 };
 
+/**
+ * What a brand-new setup lets a coding harness do: edit files in the task's
+ * folder (Codex, Cursor, Antigravity "workspace-write"; Claude Code
+ * "acceptEdits"). Full local access stays opt-in. The Rust side
+ * (`CodexConfig::default`) and the daemon (`NEW_SETUP_CODING_ACCESS`) start
+ * new configs with exactly this.
+ */
+export const NEW_SETUP_CODING_ACCESS = Object.freeze({
+  claude_permission_mode: "acceptEdits",
+  default_sandbox: "workspace-write",
+  allow_workspace_write: true,
+  allow_danger_full_access: false
+});
+
+/**
+ * A stored config that lacks these settings means what it always meant:
+ * read-only. Never used to widen what a computer already has.
+ */
+export const STORED_CODING_ACCESS = Object.freeze({
+  claude_permission_mode: "default",
+  default_sandbox: "read-only",
+  allow_workspace_write: false,
+  allow_danger_full_access: false
+});
+
 function isCodingProvider(value: unknown): value is CodingProvider {
   return typeof value === "string" && (CODING_PROVIDERS as readonly string[]).includes(value);
 }

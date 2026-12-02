@@ -706,12 +706,14 @@ import {
   fullAccessDefaultHint,
   gitWriteOnlyNote,
   mergeCodingConfigFromDisk,
+  NEW_SETUP_CODING_ACCESS,
   normalizeCodingProviders,
   otherHarnessAccess,
   reconcileCodingAccess,
   selectSingleCodingProvider,
   setFullLocalAccess,
   setWriteAccess,
+  STORED_CODING_ACCESS,
   syncGrantsWithSettings,
   type CodingProvider
 } from "./coding-config";
@@ -1784,6 +1786,8 @@ function normalizeLoadedConfig(nextConfig: RuntimeConfig): RuntimeConfig {
   const loadedCoding: Partial<RuntimeConfig["capabilities"]["codex"]> = normalized.capabilities.codex ?? {};
   normalized.capabilities.codex = {
     ...defaultConfig().capabilities.codex,
+    // A stored config without these settings is read-only, as the host reads it.
+    ...STORED_CODING_ACCESS,
     ...loadedCoding,
     // A config without a harness list enables only its own default harness.
     providers: Array.isArray(loadedCoding.providers) && loadedCoding.providers.length > 0
@@ -1921,11 +1925,9 @@ function defaultConfig(): RuntimeConfig {
         claude_model: "",
         claude_model_custom: "",
         claude_reasoning_effort: "",
-        claude_permission_mode: "default",
-        default_sandbox: "read-only",
-        allow_workspace_write: false,
-        allow_danger_full_access: false
-      },
+        // A brand-new setup, before the host answers: as the host starts one.
+        ...NEW_SETUP_CODING_ACCESS
+      } as RuntimeConfig["capabilities"]["codex"],
       git: {
         read_enabled: true,
         write_enabled: false

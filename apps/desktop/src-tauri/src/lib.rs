@@ -27,7 +27,9 @@ struct RuntimeConfig {
     device_name: String,
     #[serde(default)]
     allowed_directories: Vec<String>,
-    #[serde(default)]
+    /// A config file without this section was written before coding settings
+    /// existed: its harnesses keep the read-only access they always had.
+    #[serde(default = "stored_capability_config")]
     capabilities: CapabilityConfig,
 }
 
@@ -41,7 +43,9 @@ struct CapabilityConfig {
     workspace: WorkspaceConfig,
     #[serde(default)]
     shell: ShellConfig,
-    #[serde(default)]
+    /// Missing from a stored file: the read-only access every earlier version
+    /// gave it (never widened on load). A brand-new config is `Default`.
+    #[serde(default = "stored_codex_config")]
     codex: CodexConfig,
     #[serde(default)]
     git: GitConfig,
@@ -145,9 +149,11 @@ struct CodexConfig {
     claude_model_custom: String,
     #[serde(default)]
     claude_reasoning_effort: String,
-    #[serde(default = "default_claude_permission_mode")]
+    /// Missing from a stored file: "default", as every earlier version read it.
+    #[serde(default = "stored_claude_permission_mode")]
     claude_permission_mode: String,
-    #[serde(default = "default_codex_sandbox")]
+    /// Missing from a stored file: "read-only", as every earlier version read it.
+    #[serde(default = "stored_codex_sandbox")]
     default_sandbox: String,
     #[serde(default)]
     allow_workspace_write: bool,
@@ -306,30 +312,52 @@ impl Default for ShellConfig {
     }
 }
 
+/// A brand-new setup: a harness may edit files in the task's folder (Codex,
+/// Cursor and Antigravity "workspace-write", Claude Code "acceptEdits"), and
+/// the write grant says so. Full local access stays opt-in.
 impl Default for CodexConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            provider: default_coding_provider(),
-            providers: vec![default_coding_provider()],
-            command: String::new(),
-            model: String::new(),
-            reasoning_effort: String::new(),
-            antigravity_command: String::new(),
-            antigravity_model: String::new(),
-            antigravity_reasoning_effort: String::new(),
-            cursor_command: String::new(),
-            cursor_model: String::new(),
-            cursor_model_custom: String::new(),
-            claude_command: String::new(),
-            claude_model: String::new(),
-            claude_model_custom: String::new(),
-            claude_reasoning_effort: String::new(),
-            claude_permission_mode: default_claude_permission_mode(),
-            default_sandbox: default_codex_sandbox(),
-            allow_workspace_write: false,
+            claude_permission_mode: new_setup_claude_permission_mode(),
+            default_sandbox: new_setup_codex_sandbox(),
+            allow_workspace_write: true,
             allow_danger_full_access: false,
+            ..stored_codex_config()
         }
+    }
+}
+
+/// The coding section of a config file that predates it (or lacks it): the
+/// read-only access earlier versions gave it, never widened on load.
+fn stored_codex_config() -> CodexConfig {
+    CodexConfig {
+        enabled: false,
+        provider: default_coding_provider(),
+        providers: vec![default_coding_provider()],
+        command: String::new(),
+        model: String::new(),
+        reasoning_effort: String::new(),
+        antigravity_command: String::new(),
+        antigravity_model: String::new(),
+        antigravity_reasoning_effort: String::new(),
+        cursor_command: String::new(),
+        cursor_model: String::new(),
+        cursor_model_custom: String::new(),
+        claude_command: String::new(),
+        claude_model: String::new(),
+        claude_model_custom: String::new(),
+        claude_reasoning_effort: String::new(),
+        claude_permission_mode: stored_claude_permission_mode(),
+        default_sandbox: stored_codex_sandbox(),
+        allow_workspace_write: false,
+        allow_danger_full_access: false,
+    }
+}
+
+fn stored_capability_config() -> CapabilityConfig {
+    CapabilityConfig {
+        codex: stored_codex_config(),
+        ..CapabilityConfig::default()
     }
 }
 
@@ -2004,11 +2032,25 @@ fn default_coding_provider() -> String {
     "codex".to_string()
 }
 
-fn default_codex_sandbox() -> String {
+/// What a brand-new setup gives Codex, Cursor and Antigravity: edits inside
+/// the task's folder. Mirrors `NEW_SETUP_CODING_ACCESS` in the daemon.
+fn new_setup_codex_sandbox() -> String {
+    "workspace-write".to_string()
+}
+
+/// What a brand-new setup gives Claude Code: it edits files without asking.
+fn new_setup_claude_permission_mode() -> String {
+    "acceptEdits".to_string()
+}
+
+/// A stored config without a sandbox: read-only, as every earlier version
+/// read it. A file that already says "read-only" cannot be told apart from a
+/// deliberate choice, so neither is ever widened on load.
+fn stored_codex_sandbox() -> String {
     "read-only".to_string()
 }
 
-fn default_claude_permission_mode() -> String {
+fn stored_claude_permission_mode() -> String {
     "default".to_string()
 }
 
@@ -2429,5 +2471,85 @@ mod tests {
         }));
         assert!(super::validate_default_coding_dependency(&disabled, &status).is_ok());
         assert!(super::unavailable_coding_providers(&disabled, &status).is_empty());
+    }
+
+    /// (sandbox, claude mode, write grant, full grant)
+    fn access_of(config: &RuntimeConfig) -> (String, String, bool, bool) {
+        let codex = &config.capabilities.codex;
+        (
+            codex.default_sandbox.clone(),
+            codex.claude_permission_mode.clone(),
+            codex.allow_workspace_write,
+            codex.allow_danger_full_access,
+        )
+    }
+
+    fn access(sandbox: &str, mode: &str, write: bool, full: bool) -> (String, String, bool, bool) {
+        (sandbox.to_string(), mode.to_string(), write, full)
+    }
+
+    #[test]
+    fn a_brand_new_config_lets_harnesses_edit_files_but_never_gives_full_access() {
+        let mut fresh = RuntimeConfig::default();
+        assert_eq!(access_of(&fresh), access("workspace-write", "acceptEdits", true, false));
+        assert_eq!(super::derived_coding_grants(&fresh.capabilities.codex), (true, false));
+        let mut claude = fresh.clone();
+        claude.capabilities.codex.provider = "claude-code".to_string();
+        claude.capabilities.codex.providers = list(&["claude-code"]);
+        assert_eq!(super::derived_coding_grants(&claude.capabilities.codex), (true, false));
+        super::normalize_runtime_config(&mut fresh, None);
+        assert_eq!(access_of(&fresh), access("workspace-write", "acceptEdits", true, false));
+    }
+
+    #[test]
+    fn a_stored_read_only_config_is_left_read_only() {
+        let mut stored = coding_config(serde_json::json!({
+            "enabled": true,
+            "provider": "codex",
+            "providers": ["codex"],
+            "claude_permission_mode": "default",
+            "default_sandbox": "read-only",
+            "allow_workspace_write": false,
+            "allow_danger_full_access": false
+        }));
+        super::normalize_runtime_config(&mut stored, Some(&list(&["codex"])));
+        assert_eq!(access_of(&stored), access("read-only", "default", false, false));
+        for raw in [
+            serde_json::json!({ "capabilities": { "codex": { "provider": "codex" } } }),
+            serde_json::json!({ "capabilities": { "browser": { "enabled": true } } }),
+            serde_json::json!({ "backend_url": "https://clero.so" }),
+        ] {
+            let mut loaded: RuntimeConfig = serde_json::from_value(raw.clone()).unwrap();
+            super::normalize_runtime_config(&mut loaded, Some(&list(&["codex"])));
+            assert_eq!(access_of(&loaded), access("read-only", "default", false, false), "{raw}");
+        }
+    }
+
+    #[test]
+    fn turning_a_second_harness_on_keeps_the_level_of_the_one_already_on() {
+        let mut read_codex = coding_config(serde_json::json!({
+            "enabled": true,
+            "provider": "codex",
+            "providers": ["codex", "claude-code"],
+            "claude_permission_mode": "acceptEdits",
+            "default_sandbox": "read-only",
+            "allow_workspace_write": true
+        }));
+        for previous in [list(&["codex", "claude-code"]), list(&["codex"])] {
+            super::normalize_runtime_config(&mut read_codex, Some(&previous));
+            assert_eq!(read_codex.capabilities.codex.default_sandbox, "read-only");
+            assert_eq!(read_codex.capabilities.codex.claude_permission_mode, "acceptEdits");
+            assert!(!read_codex.capabilities.codex.allow_danger_full_access);
+        }
+        let mut read_claude = coding_config(serde_json::json!({
+            "enabled": true,
+            "provider": "claude-code",
+            "providers": ["claude-code", "codex"],
+            "claude_permission_mode": "default",
+            "default_sandbox": "workspace-write",
+            "allow_workspace_write": true
+        }));
+        super::normalize_runtime_config(&mut read_claude, Some(&list(&["claude-code"])));
+        assert_eq!(access_of(&read_claude), access("workspace-write", "default", true, false));
     }
 }

@@ -11,6 +11,8 @@ import {
   fullAccessDefaultHint,
   gitWriteOnlyNote,
   mergeCodingConfigFromDisk,
+  NEW_SETUP_CODING_ACCESS,
+  STORED_CODING_ACCESS,
   setFullLocalAccess,
   setWriteAccess,
   sharedSandboxHarnesses,
@@ -477,4 +479,15 @@ test("what the controls write survives the save-time reconcile unchanged", () =>
   for (const { written, loaded } of cases) {
     assert.deepEqual(save(written, loaded), written, JSON.stringify(written));
   }
+});
+
+test("the settings screen starts a brand-new setup with edits, and reads a stored config without the setting as read-only", () => {
+  const fresh = coding({ ...NEW_SETUP_CODING_ACCESS });
+  assert.deepEqual(derivedCodingGrants(fresh), { allow_workspace_write: true, allow_danger_full_access: false });
+  assert.deepEqual(effectiveCodingAccess(fresh, "codex"), { write: true, full: false });
+  // The same as what the daemon starts with.
+  const daemon = capabilityOptionsFromConfig({ capabilities: { codex: { provider: "codex", providers: ["codex"], ...NEW_SETUP_CODING_ACCESS } } });
+  assert.equal(daemon.codex?.defaultSandbox, "workspace-write");
+  const stored = coding({ ...STORED_CODING_ACCESS });
+  assert.deepEqual(effectiveCodingAccess(stored, "codex"), { write: false, full: false });
 });
