@@ -1,0 +1,222 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { after, before, test } from "node:test";
+import { AgentScopedManagedBrowserAdapter, ManagedBrowserAdapter } from "../src/index.ts";
+import { startViewerStream, type ViewerStreamFrame, type ViewerStreamMeta, type ViewerStreamTarget } from "../src/viewer-stream.ts";
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ---- unit: a fake CDP session ----
+
+class FakeSession extends EventEmitter {
+  readonly sent: Array<{ method: string; params?: any; at: number }> = [];
+  detached = false;
+  async send(method: string, params?: any) { this.sent.push({ method, params, at: Date.now() }); return {}; }
+  async detach() { this.detached = true; }
+  frame(sessionId: number, width = 800, height = 600) {
+    this.emit("Page.screencastFrame", { data: Buffer.from([0xff, 0xd8, sessionId]).toString("base64"), sessionId, metadata: { deviceWidth: width, deviceHeight: height } });
+  }
+}
+
+function fakeTarget(pageId: string, context: EventEmitter & { sessions: FakeSession[] }): ViewerStreamTarget {
+  const page = Object.assign(new EventEmitter(), { closed: false, isClosed() { return this.closed; }, url: () => `https://example.test/${pageId}`, title: async () => pageId });
+  return { context, page, pageId, tabs: async () => [{ page_id: pageId, active: true, url: `https://example.test/${pageId}`, title: pageId }] };
+}
+
+function fakeContext() {
+  const context = Object.assign(new EventEmitter(), {
+    sessions: [] as FakeSession[],
+    pages: () => [],
+    async newCDPSession() { const session = new FakeSession(); context.sessions.push(session); return session; }
+  });
+  return context;
+}
+
+test("unit: screencast settings, CSS size from metadata, and paced acknowledgements", async () => {
+  const context = fakeContext();
+  const target = fakeTarget("page_1", context);
+  const frames: ViewerStreamFrame[] = [];
+  const stream = startViewerStream(() => target, { frame: (frame) => frames.push(frame) });
+  await sleep(30);
+  const session = context.sessions[0];
+  assert.deepEqual(session.sent[0], { method: "Page.startScreencast", params: { format: "jpeg", quality: 60, maxWidth: 1280, maxHeight: 1280, everyNthFrame: 1 }, at: session.sent[0].at });
+  for (let id = 1; id <= 6; id++) session.frame(id, 1440, 757);
+  assert.equal(frames.length, 6);
+  assert.deepEqual({ width: frames[0].width, height: frames[0].height, pageId: frames[0].pageId }, { width: 1440, height: 757, pageId: "page_1" });
+  assert.deepEqual([...frames[0].jpeg], [0xff, 0xd8, 1]);
+  await sleep(450);
+  const acks = session.sent.filter((entry) => entry.method === "Page.screencastFrameAck");
+  assert.deepEqual(acks.map((ack) => ack.params.sessionId), [1, 2, 3, 4, 5, 6]);
+  for (let index = 1; index < acks.length; index++) assert.ok(acks[index].at - acks[index - 1].at >= 60, "acks are at most 15 a second");
+  await stream.close();
+  assert.ok(session.sent.some((entry) => entry.method === "Page.stopScreencast"));
+  assert.equal(session.detached, true);
+});
+
+test("unit: follows the source's target and ends when the session is gone", async () => {
+  const context = fakeContext();
+  const first = fakeTarget("page_1", context), second = fakeTarget("page_2", context);
+  let current: ViewerStreamTarget | null | "ended" = first;
+  let ended = 0;
+  const metas: ViewerStreamMeta[] = [];
+  const stream = startViewerStream(() => current, { frame: () => undefined, meta: (meta) => metas.push(meta), end: () => { ended++; } }, { followMs: 20, metaIntervalMs: 50 });
+  await sleep(80);
+  assert.equal(metas[0]?.page_id, "page_1");
+  current = second;
+  await sleep(150);
+  assert.equal(context.sessions.length, 2);
+  assert.equal(context.sessions[0].detached, true);
+  assert.equal(metas.at(-1)?.page_id, "page_2");
+  current = null; // the browser closed: wait without capturing
+  await sleep(60);
+  assert.equal(context.sessions[1].detached, true);
+  assert.equal(stream.closed, false);
+  current = "ended";
+  await sleep(60);
+  assert.equal(ended, 1);
+  assert.equal(stream?.closed, true);
+});
+
+// ---- a real Chrome (headless), launched by Playwright and attached over CDP ----
+
+const pages: Record<string, string> = {
+  "/anim": `<!doctype html><title>anim</title><body style="margin:0"><canvas id="c" style="width:100vw;height:100vh"></canvas><script>
+    const c = document.getElementById('c'), x = c.getContext('2d'); c.width = innerWidth; c.height = innerHeight; let t = 0;
+    (function f() { t++; x.fillStyle = 'hsl(' + (t * 7 % 360) + ',80%,50%)'; x.fillRect(0, 0, c.width, c.height); requestAnimationFrame(f); })();</script></body>`,
+  "/static": `<!doctype html><title>static</title><body style="font:16px sans-serif"><p>Nothing moves here.</p></body>`
+};
+let server: http.Server;
+let base = "";
+let profileRoot = "";
+let chromeError: string | null = null;
+
+before(async () => {
+  server = http.createServer((request, response) => {
+    const body = pages[new URL(request.url ?? "/", "http://x").pathname];
+    response.writeHead(body ? 200 : 404, { "Content-Type": "text/html" });
+    response.end(body ?? "");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  profileRoot = await mkdtemp(path.join(os.tmpdir(), "clero-viewer-stream-test-"));
+  // Chrome may be missing (for example on CI): the real-browser tests then skip and say why.
+  try {
+    const { chromium } = await import("playwright");
+    const probe = await chromium.launch({ channel: "chrome", headless: true });
+    await probe.close();
+  } catch (error) {
+    chromeError = error instanceof Error ? error.message.split("\n")[0] : String(error);
+  }
+});
+
+after(async () => {
+  server?.close();
+  if (profileRoot) await rm(profileRoot, { recursive: true, force: true });
+});
+
+function collector() {
+  const frames: Array<ViewerStreamFrame & { at: number }> = [];
+  const metas: ViewerStreamMeta[] = [];
+  return {
+    frames, metas,
+    handlers: { frame: (frame: ViewerStreamFrame) => frames.push({ ...frame, at: Date.now() }), meta: (meta: ViewerStreamMeta) => metas.push(meta) },
+    since(at: number) { return frames.filter((frame) => frame.at >= at); }
+  };
+}
+
+test("real Chrome: frames arrive for a changing page, stop when it is idle, and follow tab switches", async (t) => {
+  if (chromeError) return t.skip(`Chrome could not start: ${chromeError}`);
+  const adapter = new ManagedBrowserAdapter({ userDataDir: path.join(profileRoot, "launched"), headless: true, browserChannel: "chrome", viewport: { width: 800, height: 600 } });
+  try {
+    await adapter.openUrl({ url: `${base}/anim`, settle_ms: 0 });
+    const seen = collector();
+    const stream = adapter.viewerStream(seen.handlers);
+    await sleep(2000);
+    const busy = seen.since(Date.now() - 1500);
+    assert.ok(busy.length >= 8, `a changing page streams (${busy.length} frames in 1.5 s)`);
+    assert.ok(busy.length <= 1.5 * 15 + 3, `capped near 15 a second (${busy.length} frames in 1.5 s)`);
+    const sample = busy[0];
+    assert.deepEqual({ width: sample.width, height: sample.height, pageId: sample.pageId }, { width: 800, height: 600, pageId: "page_1" });
+    assert.deepEqual([...sample.jpeg.subarray(0, 2)], [0xff, 0xd8]);
+    assert.ok(seen.metas.some((meta) => meta.page_id === "page_1" && meta.url === `${base}/anim` && meta.title === "anim" && meta.tabs.length === 1));
+
+    await adapter.openUrl({ url: `${base}/static`, settle_ms: 0 });
+    await sleep(800);
+    const quietFrom = Date.now();
+    await sleep(1500);
+    assert.ok(seen.since(quietFrom).length <= 1, `an idle page sends no frames (${seen.since(quietFrom).length})`);
+    assert.ok(seen.metas.some((meta) => meta.url === `${base}/static`));
+
+    await adapter.openUrl({ url: `${base}/anim`, new_tab: true, settle_ms: 0 });
+    await sleep(1200);
+    assert.ok(seen.since(Date.now() - 800).filter((frame) => frame.pageId === "page_2").length >= 4, "follows the new active tab");
+    assert.ok(seen.metas.some((meta) => meta.page_id === "page_2" && meta.tabs.length === 2));
+
+    const switchedAt = Date.now();
+    await adapter.switchTab({ page_id: "page_1" });
+    await sleep(800);
+    const afterSwitch = seen.since(switchedAt + 400);
+    assert.ok(afterSwitch.every((frame) => frame.pageId === "page_1"), "no frames from the tab left behind");
+    assert.ok(seen.since(switchedAt).some((frame) => frame.pageId === "page_1"), "the switched-to tab shows at once");
+
+    await adapter.closeTab({ page_id: "page_1" });
+    const closedAt = Date.now();
+    await sleep(1000);
+    assert.ok(seen.since(closedAt).filter((frame) => frame.pageId === "page_2").length >= 4, "follows when the active tab closes");
+
+    await stream.close();
+    const stoppedAt = Date.now();
+    await sleep(500);
+    assert.equal(seen.since(stoppedAt).length, 0, "nothing after close");
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("real Chrome: a browser attached with connectOverCDP streams too", async (t) => {
+  if (chromeError) return t.skip(`Chrome could not start: ${chromeError}`);
+  const profile = path.join(profileRoot, "attached");
+  const owner = new ManagedBrowserAdapter({ userDataDir: profile, headless: true, browserChannel: "chrome", viewport: { width: 640, height: 480 } });
+  const attached = new ManagedBrowserAdapter({ userDataDir: profile, headless: true, browserChannel: "chrome", viewport: { width: 640, height: 480 } });
+  try {
+    await owner.openUrl({ url: `${base}/anim`, settle_ms: 0 });
+    // The second adapter finds the open profile's debugging port and attaches over CDP.
+    const tabs = await attached.listTabs({});
+    assert.equal((tabs.pages as unknown[]).length, 1);
+    const seen = collector();
+    const stream = attached.viewerStream(seen.handlers);
+    await sleep(1500);
+    assert.ok(seen.frames.length >= 5, `frames over CDP attach (${seen.frames.length})`);
+    assert.equal(seen.frames[0].width, 640);
+    await stream.close();
+  } finally {
+    await attached.dispose();
+    await owner.dispose();
+  }
+});
+
+test("real Chrome: an agent's stream does not keep its browser open and ends with the session", async (t) => {
+  if (chromeError) return t.skip(`Chrome could not start: ${chromeError}`);
+  const adapter = new AgentScopedManagedBrowserAdapter({ userDataDir: path.join(profileRoot, "agents"), headless: true, browserChannel: "chrome", viewport: { width: 800, height: 600 } });
+  let ended = 0;
+  const seen = collector();
+  let stream: ReturnType<AgentScopedManagedBrowserAdapter["viewerSessionStream"]> | null = null;
+  try {
+    await adapter.openUrl({ url: `${base}/anim`, settle_ms: 0 }, { requestId: "r1", agentId: "7" });
+    stream = adapter.viewerSessionStream("7", { ...seen.handlers, end: () => { ended++; } });
+    await sleep(1200);
+    assert.ok(seen.frames.length >= 4, `the agent's browser streams (${seen.frames.length})`);
+    assert.equal(seen.frames.at(-1)?.pageId, "page_1");
+    await assert.rejects(adapter.viewerSessionRequest("8", "frame", {}), /no longer open/);
+  } finally {
+    await adapter.dispose();
+  }
+  await sleep(500);
+  assert.equal(ended, 1, "the stream ends once the session is gone");
+  assert.equal(stream?.closed, true);
+});

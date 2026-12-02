@@ -65,6 +65,8 @@ struct BrowserConfig {
     remember_session: bool,
     #[serde(default)]
     browser_headless: bool,
+    #[serde(default = "default_true")]
+    live_view: bool,
     #[serde(default)]
     browser_viewport: Option<BrowserViewport>,
     #[serde(default)]
@@ -275,6 +277,7 @@ impl Default for BrowserConfig {
             browser_profile_dir: default_browser_profile_dir().to_string_lossy().to_string(),
             remember_session: true,
             browser_headless: false,
+            live_view: true,
             browser_viewport: None,
             mcp_url: None,
         }

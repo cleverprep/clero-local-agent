@@ -339,6 +339,8 @@ clero-connector browser enable --browser-headless --browser-width 1440 --browser
 clero-connector browser enable --browser-profile-dir ~/.clero-local-agent/browser-profile
 clero-connector browser enable --browser-remember-session
 clero-connector browser enable --no-browser-remember-session
+clero-connector browser enable --browser-live-view
+clero-connector browser enable --no-browser-live-view
 clero-connector browser disable
 
 # Browser debugging capability

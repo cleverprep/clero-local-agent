@@ -94,7 +94,7 @@ Usage:
   clero-connector agents list|browser|coding [--json] [--config <path>]
   clero-connector config init|show [--config <path>]
   clero-connector workspaces list|add|remove [--path <path>] [--config <path>]
-  clero-connector browser status|enable|disable [--browser-channel chromium|chrome|chrome-beta|msedge] [--browser-width 1440 --browser-height 900]
+  clero-connector browser status|enable|disable [--browser-channel chromium|chrome|chrome-beta|msedge] [--browser-width 1440 --browser-height 900] [--browser-live-view|--no-browser-live-view]
   clero-connector browser-debug status|enable|disable [--browser-debug-command npx] [--browser-debug-arg <arg>] [--browser-debug-url http://127.0.0.1:9222]
   clero-connector shell status|enable|disable [--shell-access read-only|workspace-write|danger-full-access] [--shell-timeout-ms 30000]
   clero-connector coding status|enable|disable [--provider codex|claude-code|antigravity|cursor] [--providers codex,claude-code] [--sandbox read-only|workspace-write|danger-full-access]
@@ -594,10 +594,10 @@ async function runDaemon(args: CliArgs, runtimeConfig: LocalRuntimeConfig, confi
     },
     // Set by the desktop app for enabled non-default harnesses that are not installed.
     unavailableCodingProviders: unavailableCodingProvidersFromEnvironment(),
-    capabilities: capabilityOptionsFromConfig(
+    capabilities: withLiveViewFlags(capabilityOptionsFromConfig(
       runtimeConfig,
       capabilityOverrides(args)
-    )
+    ), args)
   });
 
   await daemon.start();
@@ -704,6 +704,12 @@ function applyBrowserFlags(config: LocalRuntimeConfig, args: CliArgs): void {
   if (getBoolean(args, "no-browser-headless")) {
     config.capabilities.browser.browser_headless = false;
   }
+  if (getBoolean(args, "browser-live-view")) {
+    config.capabilities.browser.live_view = true;
+  }
+  if (getBoolean(args, "no-browser-live-view")) {
+    config.capabilities.browser.live_view = false;
+  }
   const browserWidth = getString(args, "browser-width");
   const browserHeight = getString(args, "browser-height");
   if (browserWidth || browserHeight) {
@@ -803,6 +809,12 @@ function applyGitFlags(config: LocalRuntimeConfig, args: CliArgs): void {
   if (getBoolean(args, "disable-git-read")) {
     config.capabilities.git.read_enabled = false;
   }
+}
+
+/** `daemon --browser-live-view` / `--no-browser-live-view` override the saved setting for this run. */
+function withLiveViewFlags(capabilities: ReturnType<typeof capabilityOptionsFromConfig>, args: CliArgs): ReturnType<typeof capabilityOptionsFromConfig> {
+  const liveView = getBoolean(args, "no-browser-live-view") ? false : getBoolean(args, "browser-live-view") ? true : undefined;
+  return liveView === undefined ? capabilities : { ...capabilities, browser: { ...capabilities.browser, liveView } };
 }
 
 function capabilityOverrides(args: CliArgs): { gitWriteEnabled?: boolean } {

@@ -144,6 +144,8 @@ export type ToolCallMessage = {
   metadata?: ToolArgumentsPayload;
   authorized_directories?: string[];
   stagehand_token?: string;
+  /** The run's generation; a browser viewer grant is bound to it. */
+  runtime_generation?: number;
 };
 
 export type ToolResultMessage =
@@ -170,7 +172,11 @@ export type ControlAction =
   | "list_capabilities"
   | "detect_coding_agents"
   | "get_coding_agent_config"
-  | "set_coding_agent_config";
+  | "set_coding_agent_config"
+  | "desktop_browser.authorize"
+  | "desktop_browser.take_control"
+  | "desktop_browser.heartbeat"
+  | "desktop_browser.resume";
 
 export type ControlRequestMessage = {
   type: "control_request";

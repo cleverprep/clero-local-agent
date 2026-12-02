@@ -43,6 +43,8 @@ export type LocalRuntimeConfig = {
       browser_headless?: boolean;
       browser_viewport?: BrowserViewport;
       mcp_url?: string;
+      /** Live view of the managed browser in the owner's Clero web page over loopback; default on. */
+      live_view?: boolean;
     };
     browser_debug?: {
       enabled?: boolean;
@@ -138,7 +140,8 @@ export function defaultRuntimeConfig(): LocalRuntimeConfig {
         browser_profile_dir: path.join(os.homedir(), ".clero-local-agent", "browser-profile"),
         remember_session: true,
         browser_headless: false,
-        browser_viewport: undefined
+        browser_viewport: undefined,
+        live_view: true
       },
       browser_debug: {
         enabled: false,
@@ -382,7 +385,8 @@ export function capabilityOptionsFromConfig(
 
   return {
     browser: {
-      enabled: config.capabilities?.browser?.enabled
+      enabled: config.capabilities?.browser?.enabled,
+      liveView: config.capabilities?.browser?.live_view !== false
     },
     browserDebug: {
       enabled: config.capabilities?.browser_debug?.enabled,

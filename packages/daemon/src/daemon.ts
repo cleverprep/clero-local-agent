@@ -93,6 +93,8 @@ import {
   WorkspaceTools
 } from "@clero-local-agent/workspace";
 import { ConsoleAuditLogger, type AuditLogger } from "./audit-log.ts";
+import { DesktopBrowserViewer } from "./desktop-browser-viewer.ts";
+import { LoopbackViewerServer } from "./loopback-viewer-server.ts";
 import { LeaseManager } from "./lease-manager.ts";
 import { ConsoleLogger, type Logger } from "./logger.ts";
 import { RuntimeWebSocketClient } from "./websocket-client.ts";
@@ -132,6 +134,8 @@ export type LocalRuntimeDaemonOptions = {
 export type LocalRuntimeCapabilityOptions = {
   browser?: {
     enabled?: boolean;
+    /** Live view of the managed browser in the owner's Clero web page, over loopback. Default on. */
+    liveView?: boolean;
   };
   browserDebug?: {
     enabled?: boolean;
@@ -544,6 +548,9 @@ export class LocalRuntimeDaemon {
   private readonly pendingApprovalRequests = new Map<string, PendingApprovalRequest>();
   private readonly pendingLocalTaskCompletions = new Map<string, PendingLocalTaskCompletion>();
   private browserDebugAdapter: BrowserDebugAdapter | null = null;
+  private readonly desktopViewer = new DesktopBrowserViewer();
+  private loopbackViewer: LoopbackViewerServer | null = null;
+  private viewerStopped = false;
   private filesystemMcpClient: FilesystemMcpClient | null = null;
   private codingAgentAdapter: CodingAgentRouter | null = null;
   private codingAgentTools: CodingAgentTools | null = null;
@@ -596,6 +603,9 @@ export class LocalRuntimeDaemon {
     this.rejectPendingApprovalRequests("Daemon stopped before approval response");
     stopCodingHarnessDetection();
     this.clearPendingLocalTaskCompletions();
+    this.viewerStopped = true;
+    await this.loopbackViewer?.close();
+    this.desktopViewer.clear();
     await Promise.all([
       this.browserAdapter?.dispose?.(),
       this.browserDebugAdapter?.dispose?.(),
@@ -611,7 +621,9 @@ export class LocalRuntimeDaemon {
     // Harness detection reads the configuration and runs its own bounded
     // processes; it touches no daemon state and must not delay tool calls.
     // A completion ack only forgets a kept completion.
+    // Browser viewer control (take control, heartbeat) must not wait behind a running browser action.
     if (isApprovalResponseMessage(message) || isCompletionAckMessage(message)
+        || (isControlRequestMessage(message) && message.action.startsWith("desktop_browser."))
         || (isControlRequestMessage(message) && message.action === "detect_coding_agents")
         // Opening a session in its desktop app runs one bounded process, and
         // finding the session an app began is a bounded read of file names and
@@ -620,7 +632,7 @@ export class LocalRuntimeDaemon {
         || (isToolCallMessage(message) && (message.tool === OPEN_IN_APP_TOOL || message.tool === START_IN_APP_TOOL || message.tool === APP_SESSION_TOOL))) {
       this.handleMessage(message).catch((error: unknown) => {
         const detail = error instanceof Error ? error.message : String(error);
-        this.logger.error("failed to handle approval response, completion ack or harness detection", { error: detail });
+        this.logger.error("failed to handle approval response, completion ack, viewer control or harness detection", { error: detail });
       });
       return;
     }
@@ -851,10 +863,12 @@ export class LocalRuntimeDaemon {
   }
 
   private capabilityPayload(): {
+    loopback_browser_viewer: boolean;
     tools: ReturnType<ToolRegistry["capabilities"]>;
     settings: RuntimeCapabilitySettings;
   } {
     return {
+      loopback_browser_viewer: this.loopbackViewerEnabled(),
       tools: this.registry.capabilities(),
       settings: {
         browser: {
@@ -1165,8 +1179,52 @@ export class LocalRuntimeDaemon {
     }
   }
 
+  /** Live view in the owner's web page: the per-agent managed browser, with the setting on. */
+  private loopbackViewerEnabled(): boolean {
+    return this.options.capabilities?.browser?.enabled !== false
+      && this.options.capabilities?.browser?.liveView !== false
+      && this.browserAdapter instanceof AgentScopedManagedBrowserAdapter;
+  }
+
+  private loopbackViewerServer(): LoopbackViewerServer {
+    const browser = this.browserAdapter as AgentScopedManagedBrowserAdapter;
+    this.loopbackViewer ??= new LoopbackViewerServer({
+      host: {
+        grants: () => this.desktopViewer.loopbackGrants(),
+        request: (token, action, args) => this.desktopViewer.loopbackRequest(token, { action, arguments: args },
+          (agentId, viewerAction, viewerArgs) => browser.viewerSessionRequest(agentId, viewerAction, viewerArgs)),
+        releaseControl: (token) => this.desktopViewer.releaseControl(token),
+        stream: (agentId, sink) => browser.viewerSessionStream(agentId, sink)
+      },
+      log: (message, fields) => this.logger.info(message, fields)
+    });
+    return this.loopbackViewer;
+  }
+
+  private async handleDesktopBrowserControl(message: ControlRequestMessage, args: JsonObject): Promise<ControlResultMessage> {
+    // The Connector has no native bridge: only loopback grants exist here.
+    const loopback = args.transport === "loopback";
+    if (!loopback || this.viewerStopped || !this.loopbackViewerEnabled()) {
+      return errorControlResult(message.request_id, "tool_failed", "Live view is unavailable on this computer.");
+    }
+    try {
+      const action = message.action.slice("desktop_browser.".length);
+      const state = this.desktopViewer.control(action, args);
+      const listener = this.loopbackViewerServer();
+      const port = await listener.open();
+      listener.refresh();
+      return okControlResult(message.request_id, { ...state, loopback: { port } });
+    } catch (error) {
+      return errorControlResult(message.request_id, "tool_failed", error instanceof Error ? error.message : "Browser control failed.");
+    }
+  }
+
   private async handleControlRequest(message: ControlRequestMessage): Promise<ControlResultMessage> {
     const args = message.arguments ?? {};
+
+    if (message.action.startsWith("desktop_browser.")) {
+      return this.handleDesktopBrowserControl(message, args);
+    }
 
     switch (message.action) {
       case "acquire_lease": {
@@ -1393,7 +1451,12 @@ export class LocalRuntimeDaemon {
 
     if (this.options.capabilities?.browser?.enabled !== false) {
       for (const definition of browserTools.definitions()) {
-        this.registry.register(definition);
+        const handler = definition.handler;
+        // Agent browser actions wait for, and are refused during, a viewer's control lease.
+        this.registry.register({ ...definition, handler: (args, context) => this.desktopViewer.agent(
+          String(context.agentId || ""), String(context.eventRunId || ""), Number(context.runtimeGeneration || 0),
+          () => Promise.resolve(handler(args, context)), definition.name,
+          () => browserAdapter instanceof AgentScopedManagedBrowserAdapter ? browserAdapter.viewerSessionRequest(String(context.agentId), "reset_input", {}) : Promise.resolve({})) });
       }
     }
     if (browserDebugConfig?.enabled === true) {

@@ -6,6 +6,10 @@ import path from "node:path";
 import process from "node:process";
 import { ToolExecutionError, type ToolDefinition, type ToolExecutionContext } from "@clero-local-agent/mcp-runtime";
 import { isJsonObject, type JsonObject, type JsonValue } from "@clero-local-agent/protocol";
+import { startViewerStream, type ViewerStream, type ViewerStreamHandlers, type ViewerStreamOptions, type ViewerStreamTarget } from "./viewer-stream.ts";
+
+export { startViewerStream } from "./viewer-stream.ts";
+export type { ViewerStream, ViewerStreamFrame, ViewerStreamHandlers, ViewerStreamMeta, ViewerStreamOptions, ViewerStreamTab, ViewerStreamTarget } from "./viewer-stream.ts";
 
 type JsonRpcResponse = {
   jsonrpc?: "2.0";
@@ -19,6 +23,9 @@ type JsonRpcResponse = {
 };
 
 export interface BrowserAdapter {
+  viewerRequest?(action: string, args: JsonObject): Promise<JsonObject>;
+  /** The page a live view shows now, without opening a browser or a page. */
+  viewerTarget?(): ViewerStreamTarget | null;
   dispose?(): Promise<void>;
   stagehand?(args: JsonObject, context?: ToolExecutionContext): Promise<JsonObject>;
   listTabs(args: JsonObject, context?: ToolExecutionContext): Promise<JsonObject>;
@@ -698,6 +705,76 @@ export class ManagedBrowserAdapter implements BrowserAdapter {
     return this.describePage(page);
   }
 
+  viewerTarget(): ViewerStreamTarget | null {
+    const context = this.context;
+    if (!context) return null;
+    let pages: ManagedPage[];
+    try { pages = context.pages(); } catch { return null; }
+    const page = this.activePage && !this.activePage.isClosed() ? this.activePage : pages.find((candidate) => !candidate.isClosed());
+    if (!page) return null;
+    return {
+      context, page, pageId: this.pageId(page),
+      tabs: async () => {
+        const open: ManagedPage[] = context.pages();
+        return (await Promise.all(open.map((tab) => this.describePage(tab)))) as Array<{ page_id: string; active?: boolean; url: string; title: string }>;
+      }
+    };
+  }
+
+  /** Screencast of the active page for a live view; it never opens or keeps open a browser. */
+  viewerStream(handlers: ViewerStreamHandlers, options?: ViewerStreamOptions): ViewerStream {
+    return startViewerStream(() => this.viewerTarget(), handlers, options);
+  }
+
+  async viewerRequest(action: string, args: JsonObject): Promise<JsonObject> {
+    // A viewer never opens a browser: one the person closed stays closed until the agent needs it.
+    const target = this.viewerTarget();
+    if (!target) {
+      if (action === "reset_input") return {};
+      throw new Error("The agent's browser is no longer open.");
+    }
+    const page: ManagedPage = target.page;
+    const pageId = target.pageId;
+    if (args.expected_page_id && args.expected_page_id !== pageId) throw new Error("The browser tab changed. Inspect it before continuing.");
+    if (action === "reset_input") { await page.mouse.up({ button: "left" }).catch(() => {}); await page.mouse.up({ button: "right" }).catch(() => {}); return {}; }
+    if (action === "frame") {
+      const image = await page.screenshot({ type: "jpeg", quality: 65, timeout: 5000, scale: "css" });
+      const size = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+      return { image: image.toString("base64"), width: size.width, height: size.height,
+        page_id: pageId, url: page.url(), title: await page.title(), tabs: (await target.tabs()) as JsonObject[] };
+    }
+    if (action === "navigate") return this.openUrl({ url: args.url, new_tab: false });
+    if (action === "switch_tab") return this.switchTab({ page_id: args.page_id });
+    if (action === "close_tab") return this.closeTab({ page_id: args.page_id });
+    if (action === "back") return this.goBack({});
+    if (action === "forward") return this.goForward({});
+    if (action === "reload") { await page.reload({ waitUntil: "domcontentloaded", timeout: 15000 }); return {}; }
+    if (action === "pointer") {
+      const size = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+      const x = Number(args.x), y = Number(args.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > size.width || y > size.height) throw new Error("Invalid browser coordinates.");
+      const button = args.button === "right" ? "right" : "left";
+      if (args.kind === "scroll") await page.mouse.wheel(Math.max(-2000, Math.min(2000, Number(args.dx) || 0)), Math.max(-2000, Math.min(2000, Number(args.dy) || 0)));
+      else {
+        await page.mouse.move(x, y);
+        if (args.kind === "down") await page.mouse.down({ button });
+        else if (args.kind === "up") await page.mouse.up({ button });
+        else if (args.kind === "click") await page.mouse.click(x, y, { button });
+        else if (args.kind !== "move") throw new Error("Invalid pointer event.");
+      }
+      return { editable: await page.evaluate(() => { const e = document.activeElement; return !!e && (e.matches("input,textarea") || (e as HTMLElement).isContentEditable); }) };
+    }
+    if (action === "text") {
+      if (typeof args.text !== "string" || args.text.length > 4000) throw new Error("Invalid browser text.");
+      await page.keyboard.insertText(args.text); return {};
+    }
+    if (action === "key") {
+      if (typeof args.key !== "string" || args.key.length > 80 || !/^[A-Za-z0-9+_ .\[\]\/\\;:,<>?~`!@#$%^&*()=\-{}|'"]+$/.test(args.key)) throw new Error("Invalid browser key.");
+      await page.keyboard.press(args.key); return {};
+    }
+    throw new Error("Unsupported local browser action.");
+  }
+
   private async snapshot(args: JsonObject, filter: string): Promise<JsonObject> {
     const page = await this.ensurePage(pageIdArg(args));
     const pageId = this.pageId(page);
@@ -1339,6 +1416,22 @@ export class AgentScopedManagedBrowserAdapter implements BrowserAdapter {
 
   async goForward(args: JsonObject, context?: ToolExecutionContext): Promise<JsonObject> {
     return this.withSession(context, (adapter) => adapter.goForward(args));
+  }
+
+  async viewerSessionRequest(agentId: string, action: string, args: JsonObject): Promise<JsonObject> {
+    const session = this.sessions.get(`agent-${safePathSegment(agentId)}`);
+    if (!session?.adapter.viewerRequest) throw new Error("The agent's browser is no longer open.");
+    return session.adapter.viewerRequest(action, args);
+  }
+
+  /** Screencast of an agent's browser. It follows a session that reopens its browser and ends when the session is gone. */
+  viewerSessionStream(agentId: string, handlers: ViewerStreamHandlers, options?: ViewerStreamOptions): ViewerStream {
+    const sessionId = `agent-${safePathSegment(agentId)}`;
+    return startViewerStream(() => {
+      const session = this.sessions.get(sessionId);
+      if (!session) return "ended";
+      return session.adapter.viewerTarget?.() ?? null;
+    }, handlers, options);
   }
 
   private async withSession(
