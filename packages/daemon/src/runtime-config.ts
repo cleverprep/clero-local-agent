@@ -99,6 +99,32 @@ export type AgentsSyncSnapshot = {
   agents: SyncedAgent[];
 };
 
+/**
+ * What a brand-new setup lets a coding harness do: edit files in the task's
+ * folder (Codex, Cursor and Antigravity "workspace-write", Claude Code
+ * "acceptEdits"), with the write grant that goes with it. Full local access
+ * stays opt-in. The desktop app's host starts new configs the same way.
+ */
+export const NEW_SETUP_CODING_ACCESS = {
+  claude_permission_mode: "acceptEdits",
+  default_sandbox: "workspace-write",
+  allow_workspace_write: true,
+  allow_danger_full_access: false
+} as const satisfies Partial<CodingAgentRuntimeConfig>;
+
+/**
+ * A stored config file that lacks these settings is read as every earlier
+ * version read it: read-only. A file that already says "read-only" cannot be
+ * told apart from a deliberate choice, so loading or saving never widens it.
+ */
+export const STORED_CODING_ACCESS = {
+  claude_permission_mode: "default",
+  default_sandbox: "read-only",
+  allow_workspace_write: false,
+  allow_danger_full_access: false
+} as const satisfies Partial<CodingAgentRuntimeConfig>;
+
+/** A brand-new config (no file yet): coding harnesses may edit files in the task's folder. */
 export function defaultRuntimeConfig(): LocalRuntimeConfig {
   return {
     backend_url: process.env.CLERO_BACKEND_URL ?? "https://clero.so",
@@ -149,10 +175,7 @@ export function defaultRuntimeConfig(): LocalRuntimeConfig {
         claude_model: "",
         claude_model_custom: "",
         claude_reasoning_effort: undefined,
-        claude_permission_mode: "default",
-        default_sandbox: "read-only",
-        allow_workspace_write: false,
-        allow_danger_full_access: false
+        ...NEW_SETUP_CODING_ACCESS
       },
       git: {
         read_enabled: true,
@@ -160,6 +183,13 @@ export function defaultRuntimeConfig(): LocalRuntimeConfig {
       }
     }
   };
+}
+
+/** The base a stored file is read over: the defaults, with the access a file without settings always had. */
+function storedRuntimeConfigBase(): LocalRuntimeConfig {
+  const base = defaultRuntimeConfig();
+  base.capabilities!.codex = { ...base.capabilities!.codex, ...STORED_CODING_ACCESS };
+  return base;
 }
 
 function defaultAllowedDirectories(): string[] {
@@ -176,7 +206,7 @@ function defaultAllowedDirectories(): string[] {
 
 export async function loadRuntimeConfig(configPath: string): Promise<LocalRuntimeConfig> {
   const raw = await readFile(configPath, "utf8");
-  return mergeRuntimeConfig(defaultRuntimeConfig(), JSON.parse(raw) as LocalRuntimeConfig);
+  return mergeRuntimeConfig(storedRuntimeConfigBase(), JSON.parse(raw) as LocalRuntimeConfig);
 }
 
 export async function resolveDeviceToken(
@@ -200,7 +230,8 @@ export async function resolveDeviceToken(
 
 export async function saveRuntimeConfig(configPath: string, config: LocalRuntimeConfig): Promise<void> {
   await mkdir(path.dirname(configPath), { recursive: true });
-  await writeFile(configPath, `${JSON.stringify(mergeRuntimeConfig(defaultRuntimeConfig(), config), null, 2)}\n`);
+  // A brand-new config already carries its own access; any other is never widened here.
+  await writeFile(configPath, `${JSON.stringify(mergeRuntimeConfig(storedRuntimeConfigBase(), config), null, 2)}\n`);
 }
 
 export function codingAgentConfigFromRuntimeConfig(config: LocalRuntimeConfig): JsonObject {
@@ -223,8 +254,9 @@ export function codingAgentConfigFromRuntimeConfig(config: LocalRuntimeConfig): 
     claude_model: coding.claude_model ?? "",
     claude_model_custom: coding.claude_model_custom ?? "",
     claude_reasoning_effort: coding.claude_reasoning_effort ?? "",
-    claude_permission_mode: coding.claude_permission_mode ?? "default",
-    default_sandbox: coding.default_sandbox ?? "read-only",
+    // Not stored: read-only, as a file without the setting always meant.
+    claude_permission_mode: coding.claude_permission_mode ?? STORED_CODING_ACCESS.claude_permission_mode,
+    default_sandbox: coding.default_sandbox ?? STORED_CODING_ACCESS.default_sandbox,
     allow_workspace_write: coding.allow_workspace_write === true,
     allow_danger_full_access: coding.allow_danger_full_access === true
   };

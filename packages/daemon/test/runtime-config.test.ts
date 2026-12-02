@@ -17,6 +17,8 @@ import {
   saveRuntimeConfig,
   updateCodingAgentRuntimeConfig,
   loadRuntimeConfig,
+  NEW_SETUP_CODING_ACCESS,
+  STORED_CODING_ACCESS,
   type CodingAgentRuntimeConfig,
   type LocalRuntimeConfig
 } from "../src/runtime-config.ts";
@@ -167,7 +169,8 @@ test("maps runtime config to daemon capability options", () => {
     claudeCommand: "",
     claudeModel: "",
     claudeReasoningEffort: undefined,
-    claudePermissionMode: "default",
+    // A brand-new config: Claude Code edits files too (NEW_SETUP_CODING_ACCESS).
+    claudePermissionMode: "acceptEdits",
     defaultSandbox: "workspace-write",
     allowWorkspaceWrite: true,
     allowDangerFullAccess: false
@@ -832,4 +835,58 @@ test("CLI harness changes recompute grants, explicit grant flags still apply", (
   // Same harness list: the explicit grant is kept.
   applyCodingFlags(config, { provider: "codex", sandbox: "read-only" }, true);
   assert.equal(config.capabilities?.codex?.allow_workspace_write, true);
+});
+
+// ---- Write access by default (a brand-new setup), never on an existing file ----------------
+
+test("a brand-new config lets coding harnesses edit files in the task's folder, never full access", () => {
+  const fresh = defaultRuntimeConfig();
+  const codex = fresh.capabilities!.codex!;
+  assert.deepEqual(
+    [codex.claude_permission_mode, codex.default_sandbox, codex.allow_workspace_write, codex.allow_danger_full_access],
+    [NEW_SETUP_CODING_ACCESS.claude_permission_mode, "workspace-write", true, false]
+  );
+  assert.deepEqual(accessFor(fresh).codex, writeAccess);
+  const claudeOnly = defaultRuntimeConfig();
+  claudeOnly.capabilities!.codex = { ...claudeOnly.capabilities!.codex, provider: "claude-code", providers: ["claude-code"] };
+  assert.deepEqual(accessFor(claudeOnly).claude, writeAccess);
+  const reported = codingAgentConfigFromRuntimeConfig(fresh);
+  assert.deepEqual([reported.default_sandbox, reported.claude_permission_mode, reported.allow_workspace_write], ["workspace-write", "acceptEdits", true]);
+  assert.deepEqual(derivedCodingAgentGrants(codex), { allow_workspace_write: true, allow_danger_full_access: false });
+});
+
+test("a stored read-only config stays read-only when loaded and saved; a file without the settings reads read-only", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "clero-stored-access-"));
+  try {
+    const configPath = path.join(directory, "config.json");
+    await writeFile(configPath, JSON.stringify({ capabilities: { codex: { enabled: true, provider: "codex", providers: ["codex"], ...STORED_CODING_ACCESS } } }));
+    const stored = await loadRuntimeConfig(configPath);
+    assert.deepEqual(accessFor(stored).codex, noAccess);
+    await saveRuntimeConfig(configPath, stored);
+    assert.equal(JSON.parse(await readFile(configPath, "utf8")).capabilities.codex.default_sandbox, "read-only");
+    for (const raw of [{ capabilities: { codex: { enabled: true, provider: "codex" } } }, { capabilities: { browser: { enabled: true } } }, {}]) {
+      await writeFile(configPath, JSON.stringify(raw));
+      const loaded = await loadRuntimeConfig(configPath);
+      assert.equal(loaded.capabilities?.codex?.default_sandbox, "read-only", JSON.stringify(raw));
+      assert.deepEqual(accessFor(loaded).codex, noAccess, JSON.stringify(raw));
+      await saveRuntimeConfig(configPath, loaded);
+      const saved = JSON.parse(await readFile(configPath, "utf8"));
+      assert.deepEqual([saved.capabilities.codex.default_sandbox, saved.capabilities.codex.allow_workspace_write], ["read-only", false], JSON.stringify(raw));
+    }
+    await saveRuntimeConfig(configPath, defaultRuntimeConfig());
+    assert.equal(JSON.parse(await readFile(configPath, "utf8")).capabilities.codex.default_sandbox, "workspace-write");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("turning a second harness on gives it edits and leaves the first one's level as it was", () => {
+  const readOnly: LocalRuntimeConfig = { capabilities: { codex: { provider: "codex", providers: ["codex"], ...STORED_CODING_ACCESS } } };
+  applyCodingAgentConfigUpdate(readOnly, { providers: ["codex", "claude-code"], claude_permission_mode: "acceptEdits" });
+  assert.deepEqual(accessFor(readOnly).codex, noAccess);
+  assert.deepEqual(accessFor(readOnly).claude, writeAccess);
+  const claude: LocalRuntimeConfig = { capabilities: { codex: { provider: "claude-code", providers: ["claude-code"], ...STORED_CODING_ACCESS } } };
+  applyCodingAgentConfigUpdate(claude, { providers: ["claude-code", "codex"], default_sandbox: "workspace-write" });
+  assert.deepEqual(accessFor(claude).claude, noAccess);
+  assert.deepEqual(accessFor(claude).codex, writeAccess);
 });
