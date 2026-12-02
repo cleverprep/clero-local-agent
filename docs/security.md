@@ -1,6 +1,6 @@
 # Local Security Model
 
-Clero Local Agent lets Clero agents use local tools without exposing local ports. The daemon initiates an outbound WebSocket connection to Clero and enforces local access rules before executing tool calls.
+Clero Local Agent lets Clero agents use local tools without exposing local ports (the one exception is the loopback-only live view listener described under Browser Control). The daemon initiates an outbound WebSocket connection to Clero and enforces local access rules before executing tool calls.
 
 ## Trust Boundaries
 
@@ -86,6 +86,16 @@ Managed browser sessions use a dedicated profile. This avoids requiring a preins
 Browser tools should avoid exposing more data than requested. Snapshots, screenshots, console logs, network events, and page content are sensitive and should be audited.
 
 The optional `browser_debug` capability bridges to Chrome DevTools MCP. It can expose DevTools data, page content, console output, network details, and performance traces to agents. Keep it disabled by default and grant it only to agents that should debug browser sessions.
+
+### Live view in the browser
+
+The owner of the computer can watch the agent's managed browser from the Clero web page, and take control of it, in a desktop web browser on the same computer. For this the Connector opens a small WebSocket listener. It is the only local port the Connector opens.
+
+- **Loopback only.** It listens on `127.0.0.1` on a port the system picks. Other devices on the network cannot reach it.
+- **Only while someone is watching.** It opens when Clero authorizes a viewer for the owner (over the Connector's own authenticated connection) and closes once no viewer authorization is left. Each authorization lasts 90 seconds unless the open page renews it.
+- **What is checked.** Plain HTTP requests get `404`. A connection is accepted only on `/viewer`, with `Host` exactly `127.0.0.1:<port>` and an `Origin` that Clero named when it authorized the viewer. The page must then prove, within 5 seconds, that it holds the viewer's one-time token: it answers a random challenge with an HMAC-SHA256 of it, and the Connector answers the page's own challenge the same way. The token itself never crosses the socket, so a program that listens on the port first learns nothing it can reuse. At most 8 connections, 2 per viewer; messages from the page are capped at 16 KB.
+- **What it exposes.** Pictures of the agent's current tab (JPEG, at most 15 per second, only while the page asks for them), the tab list with URLs and titles, and the same viewer actions as the Clero desktop app: navigate, back, forward, reload, switch or close a tab. Pointer and keyboard input are refused unless the viewer holds the control lease, and while it does, the agent's browser actions wait. Closing the page's last connection gives control back to the agent.
+- **When it is off.** There is no listener when the Browser capability is off, when the browser is your own Chrome through the extension, or when live view is turned off: untick "Live view in the browser" in the Connector app, or run `clero-connector browser enable --no-browser-live-view` (`--browser-live-view` turns it back on). Restart the Connector for the change to apply.
 
 ## Coding Agents
 

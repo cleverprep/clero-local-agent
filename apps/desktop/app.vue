@@ -292,6 +292,13 @@
                 </button>
               </div>
               <label class="check wide">
+                <input v-model="config.capabilities.browser.live_view" type="checkbox" />
+                Live view in the browser
+              </label>
+              <div class="setting-action-row wide">
+                <span>Lets you watch the agent's browser from Clero in your web browser on this computer.</span>
+              </div>
+              <label class="check wide">
                 <input v-model="config.capabilities.browser_debug.enabled" type="checkbox" />
                 DevTools debugging
               </label>
@@ -739,6 +746,7 @@ type RuntimeConfig = {
       browser_profile_dir: string;
       remember_session: boolean;
       browser_headless: boolean;
+      live_view: boolean;
       browser_viewport?: {
         width: number;
         height: number;
@@ -1801,6 +1809,7 @@ function normalizeLoadedConfig(nextConfig: RuntimeConfig): RuntimeConfig {
   normalized.capabilities.browser.mcp_url = undefined;
   normalized.capabilities.browser.browser_profile_dir ??= "";
   normalized.capabilities.browser.remember_session = normalized.capabilities.browser.remember_session !== false;
+  normalized.capabilities.browser.live_view = normalized.capabilities.browser.live_view !== false;
 
   if (backendWasLocal || isLocalEndpoint(normalized.websocket_url)) {
     normalized.websocket_url = "";
@@ -1888,6 +1897,7 @@ function defaultConfig(): RuntimeConfig {
         browser_profile_dir: "",
         remember_session: true,
         browser_headless: false,
+        live_view: true,
         browser_viewport: undefined
       },
       browser_debug: {

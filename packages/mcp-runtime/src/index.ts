@@ -23,6 +23,7 @@ export type ToolExecutionContext = {
   agentId?: string;
   taskId?: string;
   eventRunId?: string;
+  runtimeGeneration?: number;
   requestedActionKey?: string;
   stagehandToken?: string;
   stagehandRelayUrl?: string;
@@ -135,6 +136,7 @@ export class ToolRegistry {
         agentId: runContext.agentId,
         taskId: runContext.taskId,
         eventRunId: runContext.eventRunId,
+        runtimeGeneration: message.runtime_generation,
         requestedActionKey: message.requested_action_key
       });
       return okToolResult(message.request_id, result);
