@@ -126,7 +126,7 @@ function loopbackFixture() {
 
 test('a loopback grant keeps its origin and is listed for the listener', () => {
   const { viewer } = loopbackFixture();
-  assert.deepEqual(viewer.loopbackGrants(), [{ token, origin, agentId: '7', userId: 3, expires: 90_000 }]);
+  assert.deepEqual(viewer.loopbackGrants(), [{ token, origin, agentId: '7', scope: '11\n1', userId: 3, expires: 90_000 }]);
 });
 
 test('a loopback authorize needs an exact web origin', () => {
@@ -193,4 +193,70 @@ test('loopback grants disappear on expiry, a new run generation and detach', asy
   viewer.control('authorize', { ...args, generation: 2 });
   await viewer.loopbackRequest(token, { action: 'detach' }, async () => ({}));
   assert.deepEqual(viewer.loopbackGrants(), []);
+});
+
+// ---- review fixes: input bound to its lease; observation must succeed ----
+
+test('queued input is bound to the lease it was sent under, not a later one with the same token', async () => {
+  const { viewer, args } = fixture();
+  viewer.control('take_control', args);
+  let finish!: () => void;
+  const calls: string[] = [];
+  const first = viewer.request(3, { token, action: 'text' }, () => new Promise(resolve => { calls.push('first'); finish = () => resolve({}); }));
+  await Promise.resolve();
+  const queued = viewer.request(3, { token, action: 'key', arguments: { key: 'Enter' } }, async () => { calls.push('stale'); return {}; });
+  viewer.control('resume', args);
+  viewer.control('take_control', args);
+  finish(); await first;
+  await assert.rejects(queued, /Take control/);
+  await viewer.request(3, { token, action: 'key', arguments: { key: 'Enter' } }, async () => { calls.push('new lease'); return {}; });
+  assert.deepEqual(calls, ['first', 'new lease']);
+});
+
+test('taking control again while holding it keeps the lease and its queued input', async () => {
+  const { viewer, args } = fixture();
+  viewer.control('take_control', args);
+  let finish!: () => void;
+  const calls: string[] = [];
+  const first = viewer.request(3, { token, action: 'text' }, () => new Promise(resolve => { calls.push('first'); finish = () => resolve({}); }));
+  await Promise.resolve();
+  const queued = viewer.request(3, { token, action: 'key' }, async () => { calls.push('queued'); return {}; });
+  assert.equal(viewer.control('take_control', args).controller, 'user');
+  finish(); await first; await queued;
+  assert.deepEqual(calls, ['first', 'queued']);
+});
+
+test('a failed observation does not count: the agent must still observe', async () => {
+  const { viewer, args } = fixture();
+  viewer.control('take_control', args);
+  viewer.control('resume', args);
+  await assert.rejects(viewer.agent('7', '11', 1, async () => { throw new Error('page crashed'); }, 'browser.observe'), /crashed/);
+  await assert.rejects(viewer.agent('7', '11', 1, async () => ({}), 'browser.act'), /Observe/);
+  await viewer.agent('7', '11', 1, async () => ({}), 'browser.get_snapshot');
+  await viewer.agent('7', '11', 1, async () => ({}), 'browser.act');
+});
+
+test('a takeover during an observation needs another observation', async () => {
+  const { viewer, args } = fixture();
+  viewer.control('take_control', args);
+  viewer.control('resume', args);
+  let started = false;
+  let finish!: () => void;
+  const observation = viewer.agent('7', '11', 1, () => new Promise<void>(resolve => { started = true; finish = resolve; }), 'browser.observe');
+  for (let tick = 0; tick < 20 && !started; tick++) await Promise.resolve();
+  assert.equal(started, true);
+  assert.equal(viewer.control('take_control', args).controller, 'taking_control');
+  viewer.control('resume', args);
+  finish(); await observation;
+  await assert.rejects(viewer.agent('7', '11', 1, async () => ({}), 'browser.act'), /Observe/);
+  await viewer.agent('7', '11', 1, async () => ({}), 'browser.observe');
+  await viewer.agent('7', '11', 1, async () => ({}), 'browser.act');
+});
+
+test('loopback grants name their run, which changes with a new run generation', () => {
+  const { viewer, args } = loopbackFixture();
+  assert.equal(viewer.loopbackGrants()[0].scope, '11\n1');
+  viewer.track('7', '11', 2);
+  viewer.control('authorize', { ...args, generation: 2 });
+  assert.equal(viewer.loopbackGrants()[0].scope, '11\n2');
 });

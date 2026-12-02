@@ -8,9 +8,14 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Socket } from "node:net";
 import type { JsonObject, JsonValue } from "@clero-local-agent/protocol";
 
-/** A live loopback grant: its token is the shared secret the page proves. */
-export type LoopbackViewerGrant = { token: string; origin: string; agentId: string };
+/**
+ * A live loopback grant: its token is the shared secret the page proves. `scope`
+ * names the run it belongs to; a socket only ever receives data while its grant
+ * is still live with the same scope.
+ */
+export type LoopbackViewerGrant = { token: string; origin: string; agentId: string; scope: string };
 export type LoopbackViewerFrame = { jpeg: Buffer; width: number; height: number; pageId: string };
+/** `page_id: ""` (with empty url and title and no tabs) means the browser shows no page. */
 export type LoopbackViewerMeta = { page_id: string; url: string; title: string; tabs: unknown[] };
 export type LoopbackViewerStreamSink = {
   frame(frame: LoopbackViewerFrame): void;
@@ -75,7 +80,9 @@ type Conn = {
   frameTimer: ReturnType<typeof setTimeout> | null;
 };
 
+/** One frame source per agent and run: cached frames never cross from one run to another. */
 type AgentStream = {
+  key: string;
   agentId: string;
   conns: Set<Conn>;
   handle: { close(): unknown } | null;
@@ -131,9 +138,9 @@ export class LoopbackViewerServer {
   refresh(): void {
     if (!this.server) return;
     const grants = this.liveGrants();
-    const tokens = new Set(grants.map((grant) => grant.token));
+    const live = liveScopes(grants);
     for (const conn of this.conns) {
-      if (conn.state === "ready" && conn.grant && !tokens.has(conn.grant.token)) this.closeConn(conn, LOOPBACK_VIEWER_CLOSE.expired, "Viewer authorization expired.");
+      if (conn.state === "ready") this.stillLive(conn, live);
     }
     if (grants.length === 0) void this.shutdown();
   }
@@ -197,6 +204,14 @@ export class LoopbackViewerServer {
 
   private liveGrants(): LoopbackViewerGrant[] {
     try { return this.host.grants(); } catch { return []; }
+  }
+
+  /** Closes (4403) a socket whose grant was revoked, expired or moved to another run. */
+  private stillLive(conn: Conn, live: Map<string, string> = liveScopes(this.liveGrants())): boolean {
+    if (conn.state !== "ready" || !conn.grant) return false;
+    if (live.get(conn.grant.token) === conn.grant.scope) return true;
+    this.closeConn(conn, LOOPBACK_VIEWER_CLOSE.expired, "Viewer authorization expired.");
+    return false;
   }
 
   private upgrade(server: Server, request: IncomingMessage, socket: Socket, head: Buffer): void {
@@ -340,7 +355,7 @@ export class LoopbackViewerServer {
     const token = matched.token;
     const sockets = [...this.conns].filter((other) => other.state === "ready" && other.grant?.token === token).length;
     if (sockets >= this.maxSocketsPerGrant) return this.closeConn(conn, LOOPBACK_VIEWER_CLOSE.tooMany, "Too many live views for this viewer.");
-    conn.grant = { token, origin: matched.origin, agentId: matched.agentId };
+    conn.grant = { token, origin: matched.origin, agentId: matched.agentId, scope: matched.scope };
     conn.state = "ready";
     this.sendJson(conn, { type: "ready", proof: hmac(token, `${PROOF_PREFIX}|server|${conn.serverNonce}|${clientNonce}`).toString("base64url") });
   }
@@ -375,9 +390,11 @@ export class LoopbackViewerServer {
 
   private startStreaming(conn: Conn): void {
     if (conn.streaming) return;
-    const agentId = conn.grant!.agentId;
+    if (!this.stillLive(conn)) return;
+    const { agentId, scope } = conn.grant!;
+    const key = `${agentId}\n${scope}`;
     conn.streaming = true;
-    const existing = this.streams.get(agentId);
+    const existing = this.streams.get(key);
     if (existing) {
       existing.conns.add(conn);
       // A later viewer of an idle page still gets the current picture.
@@ -385,28 +402,40 @@ export class LoopbackViewerServer {
       if (existing.lastFrame) this.offer(conn, existing.lastFrame);
       return;
     }
-    const created: AgentStream = { agentId, conns: new Set([conn]), handle: null, lastFrame: null, lastMeta: null };
-    this.streams.set(agentId, created);
+    const created: AgentStream = { key, agentId, conns: new Set([conn]), handle: null, lastFrame: null, lastMeta: null };
+    this.streams.set(key, created);
     try {
       const handle = this.host.stream(agentId, {
         frame: (frame) => {
-          if (this.streams.get(agentId) !== created) return;
+          if (this.streams.get(key) !== created) return;
+          // A revoked grant gets nothing more, not even what was captured before it learns.
+          const live = liveScopes(this.liveGrants());
+          const subscribers = [...created.conns].filter((subscriber) => this.stillLive(subscriber, live));
+          if (this.streams.get(key) !== created) return;
           created.lastFrame = frame;
-          for (const subscriber of created.conns) this.offer(subscriber, frame);
+          for (const subscriber of subscribers) this.offer(subscriber, frame);
         },
         meta: (meta) => {
-          if (this.streams.get(agentId) !== created) return;
+          if (this.streams.get(key) !== created) return;
+          const live = liveScopes(this.liveGrants());
+          const subscribers = [...created.conns].filter((subscriber) => this.stillLive(subscriber, live));
+          if (this.streams.get(key) !== created) return;
           created.lastMeta = meta;
-          for (const subscriber of created.conns) this.sendMeta(subscriber, meta);
+          if (meta.page_id === "") {
+            // No page: forget the picture so nobody is shown (or later replayed) a page that is gone.
+            created.lastFrame = null;
+            for (const subscriber of created.conns) subscriber.pending = null;
+          }
+          for (const subscriber of subscribers) this.sendMeta(subscriber, meta);
         },
         end: () => {
-          if (this.streams.get(agentId) !== created) return;
+          if (this.streams.get(key) !== created) return;
           for (const subscriber of [...created.conns]) this.closeConn(subscriber, LOOPBACK_VIEWER_CLOSE.expired, "The browser session ended.");
           this.stopStream(created);
         }
       });
       // Stopped while starting: close what just started.
-      if (this.streams.get(agentId) === created) created.handle = handle;
+      if (this.streams.get(key) === created) created.handle = handle;
       else void Promise.resolve(handle.close()).catch(() => undefined);
     } catch (error) {
       this.log("loopback viewer stream failed", { error: error instanceof Error ? error.message : String(error) });
@@ -421,14 +450,14 @@ export class LoopbackViewerServer {
     conn.unacked = null;
     if (conn.frameTimer) clearTimeout(conn.frameTimer);
     conn.frameTimer = null;
-    const stream = conn.grant ? this.streams.get(conn.grant.agentId) : undefined;
+    const stream = conn.grant ? this.streams.get(`${conn.grant.agentId}\n${conn.grant.scope}`) : undefined;
     if (!stream) return;
     stream.conns.delete(conn);
     if (stream.conns.size === 0) this.stopStream(stream);
   }
 
   private stopStream(stream: AgentStream): void {
-    if (this.streams.get(stream.agentId) === stream) this.streams.delete(stream.agentId);
+    if (this.streams.get(stream.key) === stream) this.streams.delete(stream.key);
     for (const conn of stream.conns) { conn.streaming = false; conn.pending = null; }
     stream.conns.clear();
     const handle = stream.handle;
@@ -437,7 +466,7 @@ export class LoopbackViewerServer {
   }
 
   private sendMeta(conn: Conn, meta: LoopbackViewerMeta): void {
-    if (conn.state !== "ready" || !conn.streaming) return;
+    if (conn.state !== "ready" || !conn.streaming || !this.stillLive(conn)) return;
     this.sendJson(conn, { type: "meta", page_id: meta.page_id, url: meta.url, title: meta.title, tabs: meta.tabs as JsonValue[] });
   }
 
@@ -462,6 +491,7 @@ export class LoopbackViewerServer {
     const gap = conn.lastSentAt + this.frameGapMs - now;
     if (gap > 0) return this.wake(conn, gap);
     if (conn.socket.writableLength > this.maxBufferedBytes) return; // "drain" pumps again.
+    if (!this.stillLive(conn)) return;
     const frame = conn.pending;
     conn.pending = null;
     conn.seq++;
@@ -546,6 +576,11 @@ export class LoopbackViewerServer {
     if ([...this.conns].some((other) => other !== conn && other.state === "ready" && other.grant?.token === token)) return;
     try { this.host.releaseControl(token); } catch { /* the grant is already gone */ }
   }
+}
+
+/** Live grant token -> its run scope. */
+function liveScopes(grants: LoopbackViewerGrant[]): Map<string, string> {
+  return new Map(grants.map((grant) => [grant.token, grant.scope]));
 }
 
 function hmac(token: string, message: string): Buffer {

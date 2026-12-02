@@ -5,8 +5,13 @@
 /** One screencast frame. width/height are the page's CSS pixel size, which pointer coordinates use. */
 export type ViewerStreamFrame = { jpeg: Buffer; width: number; height: number; pageId: string };
 export type ViewerStreamTab = { page_id: string; active?: boolean; url: string; title: string };
-/** Same field shapes as the viewer's `frame` action. */
+/**
+ * Same field shapes as the viewer's `frame` action. NO_PAGE_META (empty page_id,
+ * url and title, no tabs) means the browser shows no page: the last tab closed or
+ * the browser is not open; the last picture no longer applies.
+ */
 export type ViewerStreamMeta = { page_id: string; url: string; title: string; tabs: ViewerStreamTab[] };
+export const NO_PAGE_META: ViewerStreamMeta = Object.freeze({ page_id: "", url: "", title: "", tabs: [] }) as ViewerStreamMeta;
 
 /** What the stream needs from a browser: the context and the page the agent works on now. */
 export type ViewerStreamTarget = {
@@ -215,6 +220,8 @@ export function startViewerStream(source: ViewerStreamSource, handlers: ViewerSt
       await detach();
       markMeta();
     }
+    // No page at all (last tab closed, browser closed): say so at once.
+    if (!target) publishNoPage();
     if (!closed && target && !current && !isClosed(target.page)) await attach(target);
     if (current) {
       // Navigations inside a page and tabs closing in the background change the meta without a frame.
@@ -239,6 +246,14 @@ export function startViewerStream(source: ViewerStreamSource, handlers: ViewerSt
     if (closed || metaTimer || metaRunning || !handlers.meta) return;
     const wait = Math.max(0, lastMetaAt + settings.metaIntervalMs - Date.now());
     metaTimer = setTimeout(() => { metaTimer = null; void sendMeta(); }, wait);
+  }
+
+  function publishNoPage(): void {
+    if (closed || !handlers.meta) return;
+    const json = JSON.stringify(NO_PAGE_META);
+    if (json === lastMetaJson) return;
+    lastMetaJson = json;
+    handlers.meta({ ...NO_PAGE_META, tabs: [] });
   }
 
   async function sendMeta(): Promise<void> {

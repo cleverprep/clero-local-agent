@@ -494,3 +494,73 @@ test("closing the listener closes sockets with 1001", async () => {
   assert.equal((await pending!.closed()).code, 1001);
   assert.equal(h.server.port, null);
 });
+
+// ---- review fixes: nothing from a new run reaches an old run's socket; "no page" clears the picture ----
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("a new run revokes the old run's socket before any of the new run's meta or frames reach it", async () => {
+  // The periodic grant check is far away: only the per-update check can protect the socket.
+  await withHarness({ checkIntervalMs: 5_000 }, async (h) => {
+    const client = await h.ready();
+    client.send({ type: "stream", enabled: true });
+    await sleep(20);
+    const sink = h.streams[0].sink;
+    sink.frame(frame(1));
+    assert.equal((await client.json()).seq, 1);
+    await client.next();
+    h.viewer.track("7", "11", 2); // a new run generation takes the agent's browser
+    sink.meta({ page_id: "page_9", url: "https://example.test/new-run", title: "New run", tabs: [] });
+    sink.frame(frame(9));
+    client.send({ type: "ack", seq: 1 });
+    const next = await client.next();
+    assert.deepEqual({ kind: next.kind, code: (next as { code?: number }).code }, { kind: "close", code: 4403 });
+    await sleep(50);
+    assert.equal(h.streams[0].closed, true, "the old run's source stopped with its last socket");
+    // The new run's viewer gets its own source; the old run's cached frame is not replayed.
+    h.viewer.control("authorize", { ...h.grantArgs(OTHER), generation: 2 });
+    const fresh = await h.ready(OTHER);
+    fresh.send({ type: "stream", enabled: true });
+    await sleep(20);
+    assert.equal(h.streams.length, 2);
+    await fresh.nothingFor(150);
+    fresh.destroy();
+  });
+});
+
+test("a frame waiting for its ack is not sent once the grant is revoked", async () => {
+  await withHarness({ checkIntervalMs: 5_000 }, async (h) => {
+    const client = await h.ready();
+    client.send({ type: "stream", enabled: true });
+    await sleep(20);
+    const sink = h.streams[0].sink;
+    sink.frame(frame(1));
+    await client.json(); await client.next();
+    sink.frame(frame(2)); // waits for the ack of frame 1
+    h.viewer.track("7", "11", 2);
+    client.send({ type: "ack", seq: 1 });
+    const next = await client.next();
+    assert.deepEqual({ kind: next.kind, code: (next as { code?: number }).code }, { kind: "close", code: 4403 });
+  });
+});
+
+test("a no-page meta reaches viewers and clears the picture: later viewers get no stale frame", async () => {
+  await withHarness({}, async (h) => {
+    const first = await h.ready();
+    first.send({ type: "stream", enabled: true });
+    await sleep(20);
+    const sink = h.streams[0].sink;
+    sink.meta({ page_id: "page_1", url: "https://example.test/", title: "Example", tabs: [{ page_id: "page_1", active: true, url: "https://example.test/", title: "Example" }] });
+    sink.frame(frame(1));
+    assert.equal((await first.json()).page_id, "page_1");
+    assert.equal((await first.json()).type, "frame");
+    await first.next();
+    sink.meta({ page_id: "", url: "", title: "", tabs: [] });
+    assert.deepEqual(await first.json(), { type: "meta", page_id: "", url: "", title: "", tabs: [] });
+    const second = await h.ready();
+    second.send({ type: "stream", enabled: true });
+    assert.deepEqual(await second.json(), { type: "meta", page_id: "", url: "", title: "", tabs: [] });
+    await second.nothingFor(150);
+    first.destroy(); second.destroy();
+  });
+});

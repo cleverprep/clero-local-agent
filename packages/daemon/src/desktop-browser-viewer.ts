@@ -2,11 +2,14 @@ import type { JsonObject } from "@clero-local-agent/protocol";
 
 /** "native": the Clero desktop app's own bridge. "loopback": a web page over the local loopback socket. */
 export type ViewerTransport = "native" | "loopback";
-export type LoopbackViewerGrantInfo = { token: string; origin: string; agentId: string; userId: number; expires: number };
+/** `scope` names the run (and generation) the grant belongs to; it changes when a new run takes the browser. */
+export type LoopbackViewerGrantInfo = { token: string; origin: string; agentId: string; scope: string; userId: number; expires: number };
 
 type Grant = { token: string; userId: number; agentId: string; runId: string; generation: number; expires: number; transport: ViewerTransport; origin?: string };
+/** One control lease. A new take_control after a release is a new lease, even for the same token. */
 type Control = { token: string; expires: number };
-type BrowserSession = { runId: string; generation: number; active: number; tail: Promise<void>; dirty?: boolean; resetInput?: boolean; control?: Control };
+/** `dirty` is the number of the last takeover the agent has not yet observed. */
+type BrowserSession = { runId: string; generation: number; active: number; tail: Promise<void>; dirty?: number; takeovers: number; resetInput?: boolean; control?: Control };
 type RunViewerAction = (agentId: string, action: string, args: JsonObject) => Promise<JsonObject>;
 
 const VIEWER_ACTIONS = ["frame", "navigate", "back", "forward", "reload", "switch_tab", "close_tab", "pointer", "text", "key"];
@@ -27,7 +30,7 @@ export class DesktopBrowserViewer {
     const old = this.sessions.get(agentId);
     if (old && old.runId === runId && old.generation === generation) return;
     for (const [token, grant] of this.grants) if (grant.agentId === agentId) this.grants.delete(token);
-    this.sessions.set(agentId, { runId, generation, active: 0, tail: Promise.resolve() });
+    this.sessions.set(agentId, { runId, generation, active: 0, takeovers: 0, tail: Promise.resolve() });
   }
 
   async agent<T>(agentId: string, runId: string, generation: number, run: () => Promise<T>, toolName = "browser.observe", resetInput?: () => Promise<unknown>): Promise<T> {
@@ -38,12 +41,16 @@ export class DesktopBrowserViewer {
     return this.serialized(session, async () => {
       this.prune();
       if (session.control) throw new Error("The user has browser control. Inspect the page after they return control; this action was not executed.");
-      if (session.dirty && !OBSERVING_TOOLS.includes(toolName)) throw new Error("The user changed the browser. Observe the page before choosing another action.");
-      session.dirty = false;
+      const observing = OBSERVING_TOOLS.includes(toolName);
+      if (session.dirty && !observing) throw new Error("The user changed the browser. Observe the page before choosing another action.");
+      const unobserved = session.dirty;
       session.active++;
       try {
         if (session.resetInput) { session.resetInput = false; await resetInput?.(); }
-        return await run();
+        const result = await run();
+        // Only a successful observation counts, and only for the takeovers it could have seen.
+        if (observing && unobserved !== undefined && session.dirty === unobserved) session.dirty = undefined;
+        return result;
       } finally { session.active--; }
     });
   }
@@ -83,8 +90,10 @@ export class DesktopBrowserViewer {
     if ((transport && transport !== grant.transport) || (origin !== undefined && origin !== grant.origin)) throw new Error("Invalid viewer scope.");
     if (action === "take_control") {
       if (session.control && session.control.token !== token) throw new Error("Another viewer has control.");
-      session.control = { token, expires: this.now() + 45_000 };
-      session.dirty = true;
+      // Taking control again while holding it keeps the same lease.
+      if (session.control) session.control.expires = this.now() + 45_000;
+      else session.control = { token, expires: this.now() + 45_000 };
+      session.dirty = ++session.takeovers;
     } else if (action === "heartbeat") {
       if (session.control?.token === token) session.control.expires = this.now() + 45_000;
       grant.expires = this.now() + 90_000;
@@ -121,10 +130,13 @@ export class DesktopBrowserViewer {
     if (!VIEWER_ACTIONS.includes(action)) throw new Error("Unsupported viewer action.");
     const args = input.arguments;
     if (args && (Array.isArray(args) || typeof args !== "object")) throw new Error("Invalid browser arguments.");
+    // Input is bound to the lease held when it was sent: a release and a new take_control
+    // before it runs (even with the same token) make it stale.
+    const lease = session.control?.token === grant.token ? session.control : undefined;
     const execute = async () => {
       this.requireGrant(userId, grant.token, grant.transport);
       this.prune();
-      if (action !== "frame" && session.control?.token !== grant.token) throw new Error("Take control before interacting with this browser.");
+      if (action !== "frame" && (!lease || session.control !== lease)) throw new Error("Take control before interacting with this browser.");
       const result = await run(grant.agentId, action, (args || {}) as JsonObject);
       this.requireGrant(userId, grant.token, grant.transport);
       return result;
@@ -139,7 +151,7 @@ export class DesktopBrowserViewer {
     for (const grant of this.grants.values()) {
       const session = this.sessions.get(grant.agentId);
       if (grant.transport !== "loopback" || !grant.origin || !session || session.runId !== grant.runId || session.generation !== grant.generation) continue;
-      live.push({ token: grant.token, origin: grant.origin, agentId: grant.agentId, userId: grant.userId, expires: grant.expires });
+      live.push({ token: grant.token, origin: grant.origin, agentId: grant.agentId, scope: `${grant.runId}\n${grant.generation}`, userId: grant.userId, expires: grant.expires });
     }
     return live;
   }

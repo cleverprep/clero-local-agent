@@ -125,6 +125,24 @@ test("unit: follows the source's target and ends when the session is gone", asyn
   assert.equal(stream?.closed, true);
 });
 
+test("unit: no page at all is published at once as a no-page meta", async () => {
+  const context = fakeContext();
+  const target = fakeTarget("page_1", context);
+  let current: ViewerStreamTarget | null = target;
+  const metas: ViewerStreamMeta[] = [];
+  const stream = startViewerStream(() => current, { frame: () => undefined, meta: (meta) => metas.push(meta) }, { followMs: 20, metaIntervalMs: 1000 });
+  await sleep(60);
+  assert.equal(metas.at(-1)?.page_id, "page_1");
+  current = null; // the last tab closed
+  await sleep(60); // well inside the 1 s meta interval
+  assert.deepEqual(metas.at(-1), { page_id: "", url: "", title: "", tabs: [] });
+  assert.equal(metas.filter((meta) => meta.page_id === "").length, 1, "sent once");
+  current = target;
+  await sleep(1100);
+  assert.equal(metas.at(-1)?.page_id, "page_1", "a page again replaces it");
+  await stream.close();
+});
+
 // ---- a real Chrome (headless), launched by Playwright and attached over CDP ----
 
 const pages: Record<string, string> = {
@@ -217,6 +235,11 @@ test("real Chrome: frames arrive for a changing page, stop when it is idle, and 
     const closedAt = Date.now();
     await sleep(1000);
     assert.ok(seen.since(closedAt).filter((frame) => frame.pageId === "page_2").length >= 4, "follows when the active tab closes");
+
+    // Closing the last tab: the viewer is told there is no page.
+    await adapter.closeTab({ page_id: "page_2" });
+    await sleep(500);
+    assert.deepEqual(seen.metas.at(-1), { page_id: "", url: "", title: "", tabs: [] });
 
     await stream.close();
     const stoppedAt = Date.now();
