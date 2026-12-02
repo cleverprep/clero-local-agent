@@ -16,11 +16,22 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 class FakeSession extends EventEmitter {
   readonly sent: Array<{ method: string; params?: any; at: number }> = [];
   detached = false;
-  async send(method: string, params?: any) { this.sent.push({ method, params, at: Date.now() }); return {}; }
-  async detach() { this.detached = true; }
-  frame(sessionId: number, width = 800, height = 600) {
-    this.emit("Page.screencastFrame", { data: Buffer.from([0xff, 0xd8, sessionId]).toString("base64"), sessionId, metadata: { deviceWidth: width, deviceHeight: height } });
+  pageSize: [number, number] | null = null;
+  async send(method: string, params?: any) {
+    this.sent.push({ method, params, at: Date.now() });
+    if (method === "Runtime.evaluate" && this.pageSize) return { result: { value: this.pageSize } };
+    if (method === "Browser.getWindowForTarget") return { windowId: 5, bounds: { width: 1440, height: 900, windowState: "normal" } };
+    return {};
   }
+  async detach() { this.detached = true; }
+  frame(sessionId: number, width = 800, height = 600, image?: [number, number]) {
+    this.emit("Page.screencastFrame", { data: (image ? jpegHeader(image[0], image[1]) : Buffer.from([0xff, 0xd8, sessionId])).toString("base64"), sessionId, metadata: { deviceWidth: width, deviceHeight: height } });
+  }
+}
+
+/** The start of a JPEG: SOI and a baseline start-of-frame marker with the pixel size. */
+function jpegHeader(width: number, height: number): Buffer {
+  return Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, height >> 8, height & 255, width >> 8, width & 255, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11]);
 }
 
 function fakeTarget(pageId: string, context: EventEmitter & { sessions: FakeSession[] }): ViewerStreamTarget {
@@ -58,6 +69,38 @@ test("unit: screencast settings, CSS size from metadata, and paced acknowledgeme
   assert.equal(session.detached, true);
 });
 
+test("unit: the reported size is what the image shows, and a cropped view is grown once", async () => {
+  const context = fakeContext();
+  const target = fakeTarget("page_1", context);
+  const frames: ViewerStreamFrame[] = [];
+  const stream = startViewerStream(() => target, { frame: (frame) => frames.push(frame) });
+  await sleep(30);
+  const session = context.sessions[0];
+  session.pageSize = [1440, 900];
+  // Headless with an emulated 1440x900 viewport: the frame shows only the top 813 CSS px.
+  session.frame(1, 1440, 813, [1280, 723]);
+  await sleep(20);
+  session.frame(2, 1440, 813, [1280, 723]);
+  assert.deepEqual(frames.map((frame) => [frame.width, frame.height]), [[1440, 813], [1440, 813]]);
+  await sleep(20);
+  const grow = session.sent.filter((entry) => entry.method === "Browser.setWindowBounds");
+  assert.deepEqual(grow.map((entry) => entry.params), [{ windowId: 5, bounds: { width: 1440, height: 987 } }]);
+  // After the window grew: the whole viewport.
+  session.frame(3, 1440, 900, [1280, 800]);
+  await sleep(20);
+  session.frame(4, 1440, 900, [1280, 800]);
+  assert.deepEqual(frames.slice(2).map((frame) => [frame.width, frame.height]), [[1440, 900], [1440, 900]]);
+  // The whole viewport shrunk into a smaller frame, with a wrong reported height: the page's size.
+  session.pageSize = [800, 600];
+  session.frame(5, 800, 513, [684, 513]);
+  assert.deepEqual([frames[4].width, frames[4].height], [800, 600], "first frame of a size: the image's proportions");
+  await sleep(20);
+  session.frame(6, 800, 513, [684, 513]);
+  assert.deepEqual([frames[5].width, frames[5].height], [800, 600]);
+  assert.equal(session.sent.filter((entry) => entry.method === "Browser.setWindowBounds").length, 1, "nothing was cropped");
+  await stream.close();
+});
+
 test("unit: follows the source's target and ends when the session is gone", async () => {
   const context = fakeContext();
   const first = fakeTarget("page_1", context), second = fakeTarget("page_2", context);
@@ -88,6 +131,12 @@ const pages: Record<string, string> = {
   "/anim": `<!doctype html><title>anim</title><body style="margin:0"><canvas id="c" style="width:100vw;height:100vh"></canvas><script>
     const c = document.getElementById('c'), x = c.getContext('2d'); c.width = innerWidth; c.height = innerHeight; let t = 0;
     (function f() { t++; x.fillStyle = 'hsl(' + (t * 7 % 360) + ',80%,50%)'; x.fillRect(0, 0, c.width, c.height); requestAnimationFrame(f); })();</script></body>`,
+  // Black squares at known CSS points; one is in the bottom 87 px that headless emulation used to crop.
+  "/marks": `<!doctype html><title>marks</title><body style="margin:0;background:#fff;overflow:hidden">
+    <div style="position:fixed;left:100px;top:100px;width:40px;height:40px;background:#000"></div>
+    <div style="position:fixed;left:1360px;top:840px;width:40px;height:40px;background:#000"></div>
+    <div id="tick" style="position:fixed;left:700px;top:0;width:4px;height:4px;background:#888"></div>
+    <script>let t = 0; setInterval(() => { document.getElementById("tick").style.opacity = (++t % 2) ? "1" : "0.6"; }, 50);</script></body>`,
   "/static": `<!doctype html><title>static</title><body style="font:16px sans-serif"><p>Nothing moves here.</p></body>`
 };
 let server: http.Server;
@@ -140,7 +189,7 @@ test("real Chrome: frames arrive for a changing page, stop when it is idle, and 
     const busy = seen.since(Date.now() - 1500);
     assert.ok(busy.length >= 8, `a changing page streams (${busy.length} frames in 1.5 s)`);
     assert.ok(busy.length <= 1.5 * 15 + 3, `capped near 15 a second (${busy.length} frames in 1.5 s)`);
-    const sample = busy[0];
+    const sample = busy.at(-1)!;
     assert.deepEqual({ width: sample.width, height: sample.height, pageId: sample.pageId }, { width: 800, height: 600, pageId: "page_1" });
     assert.deepEqual([...sample.jpeg.subarray(0, 2)], [0xff, 0xd8]);
     assert.ok(seen.metas.some((meta) => meta.page_id === "page_1" && meta.url === `${base}/anim` && meta.title === "anim" && meta.tabs.length === 1));
@@ -174,6 +223,43 @@ test("real Chrome: frames arrive for a changing page, stop when it is idle, and 
     await sleep(500);
     assert.equal(seen.since(stoppedAt).length, 0, "nothing after close");
   } finally {
+    await adapter.dispose();
+  }
+});
+
+test("real Chrome: headless 1440x900, the reported frame size maps page points to the right pixels", async (t) => {
+  if (chromeError) return t.skip(`Chrome could not start: ${chromeError}`);
+  const adapter = new ManagedBrowserAdapter({ userDataDir: path.join(profileRoot, "marks"), headless: true, browserChannel: "chrome", viewport: { width: 1440, height: 900 } });
+  const { chromium } = await import("playwright");
+  const decoder = await chromium.launch({ channel: "chrome", headless: true });
+  try {
+    await adapter.openUrl({ url: `${base}/marks`, settle_ms: 0 });
+    const seen = collector();
+    const stream = adapter.viewerStream(seen.handlers);
+    await sleep(1500);
+    await stream.close();
+    const frame = seen.frames.at(-1)!;
+    assert.deepEqual([frame.width, frame.height], [1440, 900], "the whole viewport is shown");
+    const decodePage = await decoder.newPage();
+    // Image pixel for a CSS point, through the reported size; null when outside the frame.
+    const pixel = async (x: number, y: number) => decodePage.evaluate(async ({ src, x, y, width, height }) => {
+      const image = new Image(); image.src = src; await image.decode();
+      const canvas = document.createElement("canvas"); canvas.width = image.width; canvas.height = image.height;
+      const context = canvas.getContext("2d")!; context.drawImage(image, 0, 0);
+      const ix = Math.floor(x * image.width / width), iy = Math.floor(y * image.height / height);
+      if (ix >= image.width || iy >= image.height) return null;
+      const [r, g, b] = context.getImageData(ix, iy, 1, 1).data; return r + g + b;
+    }, { src: `data:image/jpeg;base64,${frame.jpeg.toString("base64")}`, x, y, width: frame.width, height: frame.height });
+    for (const [x, y] of [[120, 120], [1380, 860], [1365, 845], [1395, 875]]) {
+      const value = await pixel(x, y);
+      assert.ok(value !== null && value < 150, `CSS (${x}, ${y}) is black in the frame (got ${value})`);
+    }
+    for (const [x, y] of [[720, 450], [1380, 820], [1380, 895], [160, 120]]) {
+      const value = await pixel(x, y);
+      assert.ok(value !== null && value > 600, `CSS (${x}, ${y}) is white in the frame (got ${value})`);
+    }
+  } finally {
+    await decoder.close();
     await adapter.dispose();
   }
 });

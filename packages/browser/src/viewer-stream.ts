@@ -133,16 +133,37 @@ export function startViewerStream(source: ViewerStreamSource, handlers: ViewerSt
       return;
     }
     attached.session = session;
-    // The frame metadata's size is wrong under viewport emulation (headless Chrome
-    // reports the window, not the emulated viewport, while the image shows the
-    // viewport). The page's own innerWidth/innerHeight are read once per size change.
+    // What a frame shows (measured on Chrome 158): normally the whole viewport, and
+    // deviceWidth/deviceHeight say its CSS size. Under Playwright's viewport
+    // emulation in headless Chrome the window's view is smaller than the emulated
+    // viewport (by the 87 px of simulated browser UI), and frames show only the
+    // view's top-left part, with deviceWidth/deviceHeight giving that part's size;
+    // a frame can also show the whole viewport shrunk into it. So the reported size
+    // follows the image's proportions: the page's own size when the image has them,
+    // else the size Chrome reports. A crop is also corrected once, by growing the
+    // window to the viewport (emulation keeps the page's size; only the view grows).
     let sizeKey = "";
-    let cssSize: { width: number; height: number } | null = null;
-    const readCssSize = (key: string) => {
+    let pageSize: { width: number; height: number } | null = null;
+    let last: { image: { width: number; height: number } | null; meta: { width: number; height: number } } | null = null;
+    let cropFixed = false;
+    const fixCrop = () => {
+      const seen = last;
+      if (cropFixed || !seen || !pageSize || !shows(seen.image, seen.meta) || shows(seen.image, pageSize)) return;
+      const grow = { width: Math.max(0, pageSize.width - seen.meta.width), height: Math.max(0, pageSize.height - seen.meta.height) };
+      if (grow.width + grow.height <= 2) return;
+      cropFixed = true;
+      void (async () => {
+        const { windowId, bounds } = await session.send("Browser.getWindowForTarget");
+        if (closed || current !== attached || !bounds || (bounds.windowState && bounds.windowState !== "normal")) return;
+        await session.send("Browser.setWindowBounds", { windowId, bounds: { width: bounds.width + grow.width, height: bounds.height + grow.height } });
+      })().catch(() => undefined);
+    };
+    const readPageSize = (key: string) => {
       session.send("Runtime.evaluate", { expression: "[innerWidth, innerHeight]", returnByValue: true }).then((reply: any) => {
         const value = reply?.result?.value;
-        if (key === sizeKey && Array.isArray(value) && value.every((n: unknown) => Number.isFinite(n) && Number(n) > 0)) {
-          cssSize = { width: Math.round(value[0]), height: Math.round(value[1]) };
+        if (key === sizeKey && Array.isArray(value) && value.length === 2 && value.every((n: unknown) => Number.isFinite(n) && Number(n) > 0)) {
+          pageSize = { width: Math.round(value[0]), height: Math.round(value[1]) };
+          fixCrop();
         }
       }, () => undefined);
     };
@@ -153,12 +174,13 @@ export function startViewerStream(source: ViewerStreamSource, handlers: ViewerSt
       if (typeof event?.data === "string" && metaWidth > 0 && metaHeight > 0) {
         const jpeg = Buffer.from(event.data, "base64");
         const image = jpegSize(jpeg);
+        const meta = { width: metaWidth, height: metaHeight };
         const key = `${image?.width}x${image?.height}|${metaWidth}x${metaHeight}`;
-        if (key !== sizeKey) { sizeKey = key; cssSize = null; readCssSize(key); }
-        // Until the page answers: the image's aspect ratio at the reported width.
-        const size = cssSize ?? { width: metaWidth, height: image ? Math.round(metaWidth * image.height / image.width) : metaHeight };
-        handlers.frame({ jpeg, width: size.width, height: size.height, pageId: target.pageId });
+        if (key !== sizeKey) { sizeKey = key; pageSize = null; readPageSize(key); }
+        last = { image, meta };
+        handlers.frame({ jpeg, ...frameSize(image, meta, pageSize), pageId: target.pageId });
         markMeta();
+        fixCrop();
       }
       // Pacing the acknowledgements caps how many frames Chrome renders.
       const now = Date.now();
@@ -249,6 +271,22 @@ export function startViewerStream(source: ViewerStreamSource, handlers: ViewerSt
 
 function isClosed(page: any): boolean {
   try { return page.isClosed?.() === true; } catch { return true; }
+}
+
+type Size = { width: number; height: number };
+
+/** Whether an image has these proportions, within the rounding of its scaling. */
+function shows(image: Size | null, size: Size): boolean {
+  return !!image && Math.abs(Math.round(image.width * size.height / size.width) - image.height) <= 2
+    && Math.abs(Math.round(image.height * size.width / size.height) - image.width) <= 2;
+}
+
+/** The CSS size a frame shows, so that image pixel (x, y) is CSS point (x * width / imageWidth, y * height / imageHeight). */
+function frameSize(image: Size | null, meta: Size, page: Size | null): Size {
+  if (page && shows(image, page)) return page;
+  if (!image || shows(image, meta)) return meta;
+  // Neither: the reported width with the image's proportions.
+  return { width: meta.width, height: Math.round(meta.width * image.height / image.width) };
 }
 
 /** Pixel size from the JPEG's start-of-frame marker. */
