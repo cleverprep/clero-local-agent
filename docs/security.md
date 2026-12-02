@@ -122,12 +122,25 @@ Restrictions:
 - nothing in a command line comes from the request, the server or the CLI's own output
 - a sign-in or model command runs only when the CLI's own `--help` lists that subcommand in its commands section
 - commands run only while coding is enabled and only for the harnesses enabled in the local configuration
-- only a file with the harness's own name (`codex`; `claude`; `agy` or `antigravity`; `agent` or `cursor-agent`) at an absolute path, found for a bare name only in an absolute `PATH` entry; on Windows never a `.cmd` or `.bat` file
-- no shell, no stdin, the home folder as working directory, the daemon's own credentials removed from the environment
+- only a file with the harness's own name (`codex`; `claude`; `agy` or `antigravity`; `agent` or `cursor-agent`) at an absolute path, found for a bare name only in an absolute folder of the harness search path (below); on Windows never a `.cmd` or `.bat` file
+- no shell, no stdin, the home folder as working directory, the daemon's own credentials removed from the environment, the harness search path added after the probe's own `PATH`
 - a time limit per command (5 to 15 seconds) and 40 seconds for the whole detection, 256 KB of output per stream; on a limit the command's process group is stopped (SIGTERM, then SIGKILL)
 - one detection at a time; probes are stopped when the daemon stops
 
 No command output leaves the computer. The answer holds only the resolved path, a version number, a sign-in word (`signed_in`, `signed_out` or `unknown`) and model ids and names that pass a strict character allow-list. Each detection writes one local audit record with the request id and, per harness that ran, its path and check results, never any output.
+
+#### Harness search path
+
+An app opened from the macOS Finder or Dock, or a daemon started by a service manager, does not get the `PATH` of the person's terminal. A bare harness command (the default, or a configured name without a folder) is therefore looked up, in this order and without duplicates, in:
+
+1. the absolute entries of the daemon's own `PATH`;
+2. the absolute entries of the person's login-shell `PATH` (macOS and Linux);
+3. the well-known install folders that exist: `~/.local/bin` (the Claude Code and Codex installers), `/opt/homebrew/bin` and `/usr/local/bin` (Homebrew, and npm's global folder for the official and Homebrew Node), `$NPM_CONFIG_PREFIX/bin`, `~/.npm-global/bin`, `~/.bun/bin` and `~/.volta/bin`; on Windows `%USERPROFILE%\.local\bin` (the Claude Code installer), `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` (the Codex installer), `%LOCALAPPDATA%\Microsoft\WinGet\Links`, `%APPDATA%\npm`, `%NPM_CONFIG_PREFIX%`, `%USERPROFILE%\.bun\bin` and `%LOCALAPPDATA%\Volta\bin`; then, on every platform, the folders the desktop app's own pre-start check accepts: `~/.codex/bin`, `~/.gemini/antigravity-cli/bin` and `~/.cursor/bin` (and `%USERPROFILE%\.npm-global\bin` on Windows);
+4. on macOS, last, the Codex desktop app's bundled CLI folder when it exists: `~/Applications/Codex.app/Contents/Resources`, then `/Applications/Codex.app/Contents/Resources`. A CLI the person installed anywhere above wins over it. This folder is never added to a process's `PATH`, because it also holds the app's own helper programs: a Codex found only there is started by its absolute path.
+
+A relative or empty entry (the current folder) is never searched. Detection, every coding task (first start, retry, follow-up, Cursor's chat creation) and opening a session in the Claude desktop app use the same search path, and every harness process gets a `PATH` made of its original entries first and the added folders after them, so what the harness itself needs (`node` for an npm-installed CLI, `git`) is found too. A command configured with a folder (a custom command) is used as is and always wins over anything found.
+
+The login-shell `PATH` is read when the daemon starts and again before every detection (the settings' **Refresh**), so a harness installed since is found without a restart. This is the one place a shell runs: the person's login shell (`$SHELL`, else the account's shell; only `sh`, `bash`, `zsh`, `dash`, `ksh`, `mksh`, `yash` or `fish` at an absolute path) is started as `<shell> -l -c` with a fixed script that only prints `$PATH` between two markers; without a terminal, with stdin closed, in its own process group, with the daemon's own credentials removed from its environment, and stopped with whatever it started after 5 seconds. Only the text between the markers is read, and only its absolute entries are kept. A failed, empty or timed-out read is ignored (the last successful one stays in use). When the desktop host reported an enabled harness as not installed for the run but the daemon now finds it on this search path, the daemon runs it anyway and reports it in its next heartbeat.
 
 ### Open in the desktop app
 
@@ -142,7 +155,7 @@ Restrictions:
 
 - the input is exactly a harness name (`codex` or `claude-code`) and a session id; any other key, any other harness and an id that is not a UUID (8-4-4-4-12 hexadecimal, any version) are refused before any process starts
 - `<id>` is that UUID, lower-cased; `<claude>` is the Claude Code command from the local coding configuration, resolved the way the Claude Code adapter runs it; nothing else in a command line comes from the request
-- no shell, no stdin, the daemon's own working directory, the daemon's own credentials removed from the environment
+- no shell, no stdin, the daemon's own working directory, the daemon's own credentials removed from the environment, the harness search path added after its own `PATH`
 - on Windows PowerShell joins the arguments after `-Command` into the command text, so the link is parsed as part of it; this is safe because the link is `codex://threads/` and a strictly checked lower-case UUID (hexadecimal digits and hyphens only)
 - on Windows `<claude>` and `<id>` never appear in the command text: they reach the fixed script only as the values of the environment variables `CLERO_OPEN_IN_APP_EXECUTABLE` and `CLERO_OPEN_IN_APP_SESSION_ID`, passed to its script block as parameters; a `.cmd` or `.bat` launcher (an npm install) is started by `Start-Process` through its file association, which runs it with `cmd.exe`, and one whose path holds `%` or `!` (which `cmd.exe` would expand) is refused
 - 20 seconds for the whole run; on the limit, macOS: the command's process group, every process below it and their own process groups get SIGKILL (the process list is read with `/bin/ps -A -o pid=,ppid=,pgid=` under a 1 second limit, because `script` starts Claude Code in a session of its own); Windows: only the started process (PowerShell) is ended, not its tree, so a desktop app it already launched keeps running; for Claude Code the script itself stops Claude Code, and only that process, after 15 seconds, and the result is `timeout`

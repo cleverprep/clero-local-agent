@@ -8,6 +8,7 @@ import type { ApprovalProvider } from "@clero-local-agent/approvals";
 import { ToolExecutionError, type ToolDefinition, type ToolExecutionContext } from "@clero-local-agent/mcp-runtime";
 import { isJsonObject, type JsonObject, type JsonValue } from "@clero-local-agent/protocol";
 import type { WorkspacePolicy } from "@clero-local-agent/workspace";
+import { harnessEnvironment, harnessLookupEnvironment, isAppBundleHarnessDirectory } from "./harness-path.ts";
 
 export type CodingTaskStatus = "running" | "completed" | "failed" | "blocked" | "cancelled";
 export type CodingAgentProvider = "codex" | "claude-code" | "antigravity" | "cursor";
@@ -220,10 +221,12 @@ export type CodingAgentCommandLookup = {
  * spawn does not expand it. A bare name is looked up on PATH; on Windows a
  * name with an extension is tried as is, then with .COM and .EXE (libuv's
  * search), quoted PATH entries are unquoted, and .cmd/.bat files are never
- * candidates because Node refuses to spawn them without a shell.
+ * candidates because Node refuses to spawn them without a shell. Without
+ * `lookup.env` the PATH is this process's widened to the harness search path
+ * (harness-path.ts), which is where the adapters find it (harnessSpawnCommand).
  */
 export function codingAgentCommandCandidates(command: string, lookup: CodingAgentCommandLookup = {}): string[] {
-  const env = lookup.env ?? process.env;
+  const env = lookup.env ?? harnessLookupEnvironment();
   const windows = (lookup.platform ?? process.platform) === "win32";
   const paths = windows ? path.win32 : path.posix;
   const trimmed = command.trim();
@@ -261,6 +264,19 @@ export function resolveCodingAgentCommand(
   return { installed: false, path: null };
 }
 
+/**
+ * What an adapter passes to spawn for `command`, started with
+ * harnessEnvironment(): the command itself, except a bare name that is found
+ * only in an app bundle folder (the Codex app's bundled CLI), which is not on
+ * the child's PATH and is therefore given as its absolute path.
+ */
+export function harnessSpawnCommand(command: string): string {
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.includes("/") || (process.platform === "win32" && trimmed.includes("\\"))) return command;
+  const resolved = resolveCodingAgentCommand(trimmed, { env: harnessLookupEnvironment() });
+  return resolved.installed && resolved.path && isAppBundleHarnessDirectory(path.dirname(resolved.path)) ? resolved.path : command;
+}
+
 export type DetectedCodingAgent = {
   provider: CodingAgentProvider;
   installed: boolean;
@@ -283,10 +299,11 @@ export function detectCodingAgents(
     antigravity: config.antigravity_command,
     cursor: config.cursor_command
   };
+  const resolvedLookup = { ...lookup, env: lookup.env ?? harnessLookupEnvironment() };
   return CODING_AGENT_PROVIDERS.map(provider => {
     const value = configured[provider];
-    const command = codingAgentCommand(provider, typeof value === "string" ? value : undefined, lookup.env);
-    return { provider, command, ...resolveCodingAgentCommand(command, lookup) };
+    const command = codingAgentCommand(provider, typeof value === "string" ? value : undefined, resolvedLookup.env);
+    return { provider, command, ...resolveCodingAgentCommand(command, resolvedLookup) };
   });
 }
 
@@ -525,9 +542,11 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       sessionPlan,
       gitBranch === undefined
     );
-    const child = spawn(this.command, cliArgs, {
+    // A bare name is found on the harness search path, which the process also gets.
+    const child = spawn(harnessSpawnCommand(this.command),cliArgs, {
       cwd,
-      stdio: "pipe"
+      stdio: "pipe",
+      env: harnessEnvironment()
     });
 
     const task: StoredCodingTask = {
@@ -1157,11 +1176,11 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
   }
 
   private spawnAntigravityProcess(cliArgs: string[], cwd: string): ChildProcessWithoutNullStreams {
-    return spawn(this.command, cliArgs, {
+    return spawn(harnessSpawnCommand(this.command),cliArgs, {
       cwd,
       stdio: "pipe",
       env: {
-        ...process.env,
+        ...harnessEnvironment(),
         CI: process.env.CI ?? "1",
         TERM: process.env.TERM ?? "dumb",
         NO_COLOR: process.env.NO_COLOR ?? "1"
@@ -1610,11 +1629,11 @@ export class CursorCliAdapter implements CodingAgentAdapter {
   }
 
   private spawnCursorProcess(cliArgs: string[], cwd: string): ChildProcessWithoutNullStreams {
-    return spawn(this.command, cliArgs, {
+    return spawn(harnessSpawnCommand(this.command),cliArgs, {
       cwd,
       stdio: "pipe",
       env: {
-        ...process.env,
+        ...harnessEnvironment(),
         CI: process.env.CI ?? "1",
         TERM: process.env.TERM ?? "dumb",
         NO_COLOR: process.env.NO_COLOR ?? "1"
@@ -1624,10 +1643,10 @@ export class CursorCliAdapter implements CodingAgentAdapter {
 
   private async createCursorChatId(): Promise<string | undefined> {
     return new Promise((resolve) => {
-      const child = spawn(this.command, ["create-chat"], {
+      const child = spawn(harnessSpawnCommand(this.command),["create-chat"], {
         stdio: "pipe",
         env: {
-          ...process.env,
+          ...harnessEnvironment(),
           CI: process.env.CI ?? "1",
           TERM: process.env.TERM ?? "dumb",
           NO_COLOR: process.env.NO_COLOR ?? "1"
@@ -1963,9 +1982,11 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     const reasoningEffort =
       claudeReasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort;
     const cliArgs = this.claudeArgs(permissionMode, model, reasoningEffort, sessionPlan);
-    const child = spawn(this.command, cliArgs, {
+    // A bare name is found on the harness search path, which the process also gets.
+    const child = spawn(harnessSpawnCommand(this.command),cliArgs, {
       cwd,
-      stdio: "pipe"
+      stdio: "pipe",
+      env: harnessEnvironment()
     });
 
     const task: StoredCodingTask = {
@@ -3311,5 +3332,6 @@ function appendBounded(current: string, addition: string, maxBytes: number): str
 }
 
 export * from "./detection.ts";
+export * from "./harness-path.ts";
 export * from "./open-in-app.ts";
 export * from "./start-in-app.ts";

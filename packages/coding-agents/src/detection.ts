@@ -8,6 +8,15 @@ import {
   type CodingAgentProvider
 } from "./index.ts";
 import { lookupDesktopApp, type DesktopAppLookupOptions, type HarnessDesktopApp } from "./open-in-app.ts";
+import {
+  absolutePathEntries,
+  harnessSearchDirectories,
+  isAppBundleHarnessDirectory,
+  normalizedDirectory,
+  pathKeys,
+  withHarnessSearchPath,
+  type HarnessSearchPathOptions
+} from "./harness-path.ts";
 
 /*
  * Harness detection: on request, reports which coding harnesses this computer
@@ -17,6 +26,12 @@ import { lookupDesktopApp, type DesktopAppLookupOptions, type HarnessDesktopApp 
  * an absolute location, each without a shell and without stdin, bounded in time
  * and output. Only parsed values leave this module: never a CLI's stdout,
  * stderr, exit text, environment or error.
+ *
+ * A bare harness name is looked up in the harness search path
+ * (harness-path.ts): this process's absolute PATH entries, then the login
+ * shell's, then the well-known install folders that exist, then (macOS) the
+ * Codex app's bundled CLI folder. The probes run with that path, app bundle
+ * folders left out, after their own PATH, as a task's harness does.
  */
 
 export const HARNESS_DETECTION_REPORT_VERSION = 1;
@@ -91,6 +106,13 @@ export type HarnessDetectionOptions = {
   now?: () => Date;
   /** Environment for the command lookup and the probes (default: this process's). */
   env?: NodeJS.ProcessEnv;
+  /**
+   * How the lookup goes beyond `env`'s own PATH (harness-path.ts); `false`
+   * searches only its absolute entries. Default: the login shell's PATH and
+   * the well-known install folders for this process's own environment, and
+   * nothing more for an explicit `env`, which is taken as complete.
+   */
+  searchPath?: HarnessSearchPathOptions | false;
   /** Working directory of every probe (default: the user's home directory). */
   homeDirectory?: string;
   /** Default HARNESS_DETECTION_REUSE_MS; 0 always runs afresh. */
@@ -245,10 +267,18 @@ export function detectCodingHarnesses(
   const env = options.env ?? process.env;
   const limits = detectionLimits(options.limits);
   const homeDirectory = options.homeDirectory ?? os.homedir();
-  const plans = harnessPlans(input, env);
-  const key = JSON.stringify({ plans, limits, homeDirectory });
+  const windows = process.platform === "win32";
+  const searchPath = options.searchPath ?? (options.env === undefined ? {} : false);
+  const searchDirectories = searchPath === false
+    ? uniqueEntries(absolutePathEntries(env, process.platform), windows)
+    : harnessSearchDirectories(env, { ...searchPath, platform: process.platform });
+  const plans = harnessPlans(input, env, searchDirectories);
+  const key = JSON.stringify({ plans, limits, homeDirectory, searchDirectories });
   const reuseWindowMs = Math.max(0, options.reuseWindowMs ?? HARNESS_DETECTION_REUSE_MS);
-  const job: DetectionJob = { key, plans, limits, env, homeDirectory, now: options.now ?? (() => new Date()), reuseWindowMs, desktopApps: options.desktopApps };
+  // The probes get the search path after their own PATH, as a task's harness
+  // does: without app bundle folders, whose harness runs by its absolute path anyway.
+  const probeEnv = withHarnessSearchPath(env, searchDirectories.filter(directory => !isAppBundleHarnessDirectory(directory, process.platform)), process.platform);
+  const job: DetectionJob = { key, plans, limits, env: probeEnv, homeDirectory, now: options.now ?? (() => new Date()), reuseWindowMs, desktopApps: options.desktopApps };
 
   if (lastDetection && lastDetection.key === key && Date.now() - lastDetection.finishedAt < Math.min(reuseWindowMs, lastDetection.reuseWindowMs)) {
     return Promise.resolve(lastDetection.report);
@@ -345,13 +375,12 @@ function deferred(): Deferred {
   return { promise, resolve, reject };
 }
 
-function harnessPlans(input: HarnessDetectionInput, env: NodeJS.ProcessEnv): HarnessPlan[] {
+function harnessPlans(input: HarnessDetectionInput, env: NodeJS.ProcessEnv, searchDirectories: string[]): HarnessPlan[] {
   const windows = process.platform === "win32";
   const { providers } = normalizeCodingAgentProviders(input.provider, input.providers);
-  const absoluteEntries = absolutePathEntries(env, windows);
-  // A bare name is looked up only in absolute PATH entries: never in the
-  // daemon's current folder or a relative PATH entry.
-  return detectCodingAgents(input, { env: withPathEntries(env, absoluteEntries, windows) }).map(agent => {
+  // A bare name is looked up only in the absolute folders of the search path:
+  // never in the daemon's current folder or a relative PATH entry.
+  return detectCodingAgents(input, { env: withPathEntries(env, searchDirectories, windows) }).map(agent => {
     const unanswerable = isTaskRelativeCommand(agent.command, windows) ||
       (!agent.installed && bareLookupDependsOnTask(agent.command, env, process.platform));
     const enabled = input.codingEnabled === true && providers.includes(agent.provider);
@@ -364,14 +393,14 @@ function harnessPlans(input: HarnessDetectionInput, env: NodeJS.ProcessEnv): Har
       command: agent.command,
       path: resolved,
       probe: enabled && installed === true && resolved !== null &&
-        mayProbe(agent.provider, agent.command, resolved, absoluteEntries, windows)
+        mayProbe(agent.provider, agent.command, resolved, searchDirectories, windows)
     };
   });
 }
 
 /**
  * Only the harness's own executable, at an absolute path, found for a bare
- * name in an absolute PATH entry. On Windows a `.cmd` or `.bat` file is never
+ * name in an absolute folder of the search path. On Windows a `.cmd` or `.bat` file is never
  * run: it would go through cmd.exe, which is a shell.
  */
 function mayProbe(
@@ -408,21 +437,6 @@ function isTaskRelativeCommand(command: string, windows: boolean): boolean {
   return hasPathSeparator(trimmed, windows) && !(windows ? path.win32 : path.posix).isAbsolute(trimmed);
 }
 
-function pathKeys(env: NodeJS.ProcessEnv, windows: boolean): string[] {
-  return windows ? Object.keys(env).filter(name => name.toUpperCase() === "PATH") : ["PATH"];
-}
-
-function absolutePathEntries(env: NodeJS.ProcessEnv, windows: boolean): string[] {
-  const paths = windows ? path.win32 : path.posix;
-  const key = pathKeys(env, windows)[0];
-  const value = key ? env[key] : undefined;
-  return (value ?? "")
-    .split(windows ? ";" : ":")
-    .map(entry => windows ? entry.trim().replace(/^"(.*)"$/, "$1") : entry)
-    .filter(entry => entry !== "" && paths.isAbsolute(entry))
-    .map(entry => normalizedDirectory(entry, windows));
-}
-
 /**
  * Whether a bare command name not found in the absolute PATH entries could
  * still be found by a task: only through a relative (or empty) PATH entry,
@@ -450,19 +464,23 @@ function hasRelativePathEntry(env: NodeJS.ProcessEnv, windows: boolean): boolean
     .some(entry => entry === "" || !paths.isAbsolute(entry));
 }
 
-function normalizedDirectory(directory: string, windows: boolean): string {
-  const paths = windows ? path.win32 : path.posix;
-  const normalized = paths.normalize(directory);
-  const root = paths.parse(normalized).root;
-  return normalized.length > root.length ? normalized.replace(/[\\/]+$/, "") : normalized;
-}
-
+/** `env` whose PATH is exactly `entries`: all the bare-name lookup searches. */
 function withPathEntries(env: NodeJS.ProcessEnv, entries: string[], windows: boolean): NodeJS.ProcessEnv {
   const lookup: NodeJS.ProcessEnv = { ...env };
-  for (const key of pathKeys(env, windows)) {
-    if (lookup[key] !== undefined) lookup[key] = entries.join(windows ? ";" : ":");
-  }
+  const keys = pathKeys(env, windows);
+  for (const key of keys.slice(1)) delete lookup[key];
+  lookup[keys[0] ?? "PATH"] = entries.join(windows ? ";" : ":");
   return lookup;
+}
+
+function uniqueEntries(entries: string[], windows: boolean): string[] {
+  const seen = new Set<string>();
+  return entries.filter(entry => {
+    const key = windows ? entry.toLowerCase() : entry;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 async function runDetection(job: DetectionJob, stop: AbortSignal): Promise<HarnessDetectionReport> {
