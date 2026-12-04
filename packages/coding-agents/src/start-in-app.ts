@@ -3,7 +3,7 @@ import { lstat, open as openFile, readdir, realpath, stat, type FileHandle } fro
 import os from "node:os";
 import path from "node:path";
 import { ToolExecutionError, type ToolDefinition, type ToolExecutionContext } from "@clero-local-agent/mcp-runtime";
-import { isJsonObject, type JsonObject } from "@clero-local-agent/protocol";
+import { isJsonObject, redactTurnImagePayloads, type JsonObject } from "@clero-local-agent/protocol";
 import {
   MACOS_OPEN,
   OPEN_IN_APP_HARNESSES,
@@ -1037,10 +1037,11 @@ export function withStartInAppTools(definitions: ToolDefinition[], options: Star
 /**
  * What a generic audit record may keep of a call's arguments: for these two
  * tools only the harness (never the folder or the prompt); every other tool's
- * arguments as they are.
+ * arguments as they are, except attached images (coding_agent.start_task
+ * `images`), which keep only { name, mime_type, bytes }, never their bytes.
  */
 export function auditedToolArguments(tool: string, args: JsonObject): JsonObject {
-  if (tool !== START_IN_APP_TOOL && tool !== APP_SESSION_TOOL) return args;
+  if (tool !== START_IN_APP_TOOL && tool !== APP_SESSION_TOOL) return redactTurnImagePayloads(args) as JsonObject;
   const harness = args.harness === "codex" || args.harness === "claude-code" ? args.harness : null;
   return { harness };
 }

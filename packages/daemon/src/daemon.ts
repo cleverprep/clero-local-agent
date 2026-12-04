@@ -24,6 +24,7 @@ import {
   CODING_AGENT_GRANT_RULES_VERSION,
   CODING_AGENT_PROVIDERS,
   CodingAgentTools,
+  sweepStaleTurnImageDirectories,
   codingAgentCommand,
   codingTaskEventItemType,
   detectCodingAgents,
@@ -84,6 +85,7 @@ import {
   type JsonValue,
   type LocalTaskCompletedMessage,
   type LocalTaskEventMessage,
+  codingTurnImageLimits,
   type RuntimeCapabilitySettings,
   type RuntimeMessage
 } from "@clero-local-agent/protocol";
@@ -592,6 +594,8 @@ export class LocalRuntimeDaemon {
       this.stopConnectionRefresh();
     });
     await this.codingTurns.recoverAfterRestart();
+    // Image folders of turns a crash interrupted; recent ones may belong to another running Connector.
+    void sweepStaleTurnImageDirectories().catch(() => undefined);
     await this.websocket.start();
   }
 
@@ -880,7 +884,8 @@ export class LocalRuntimeDaemon {
         coding_agent: {
           enabled: this.codingAgentEnabled(),
           ...this.runnableCodingProviders(),
-          sandbox: this.options.capabilities?.codex?.defaultSandbox ?? "read-only"
+          sandbox: this.options.capabilities?.codex?.defaultSandbox ?? "read-only",
+          turn_images: codingTurnImageLimits(this.runnableCodingProviders().providers)
         },
         shell: {
           default_access: this.options.capabilities?.shell?.defaultAccess ?? "read-only",
