@@ -118,7 +118,12 @@ export class ToolRegistry {
     const args = toolCallArguments(message);
     const argumentError = validateToolArguments(definition.inputSchema ?? inputSchemaForTool(definition.name), args);
     if (argumentError) {
-      return errorToolResult(message.request_id, "invalid_arguments", argumentError);
+      return errorToolResult(
+        message.request_id,
+        "invalid_arguments",
+        argumentError.message,
+        argumentErrorDetails(definition.name, argumentError.key)
+      );
     }
 
     const runContext = toolCallRunContext(message);
@@ -228,13 +233,22 @@ function capabilityAccessForDefinition(definition: ToolDefinition): Capability["
   return toolCapabilityAccess(definition.name);
 }
 
-function validateToolArguments(schema: JsonSchema, args: JsonObject): string | undefined {
+/**
+ * The details a tool promises for a refused argument, so a call the registry
+ * refuses carries them too: a coding_agent.start_task `images` that is not a
+ * list is images_invalid, as the coding adapters report it.
+ */
+function argumentErrorDetails(tool: ToolName, key: string): JsonObject | undefined {
+  return tool === "coding_agent.start_task" && key === "images" ? { code: "images_invalid" } : undefined;
+}
+
+function validateToolArguments(schema: JsonSchema, args: JsonObject): { key: string; message: string } | undefined {
   const properties = isJsonObject(schema.properties) ? schema.properties : {};
   for (const key of stringArrayFromSchema(schema.required)) {
     const value = args[key];
     const propertySchema = isJsonObject(properties[key]) ? properties[key] : undefined;
     if (value === undefined || (propertySchema?.type === "string" && value === "")) {
-      return `${key} is required`;
+      return { key, message: `${key} is required` };
     }
   }
 
@@ -246,7 +260,7 @@ function validateToolArguments(schema: JsonSchema, args: JsonObject): string | u
 
     const typeError = validateJsonType(key, value, propertySchema);
     if (typeError) {
-      return typeError;
+      return { key, message: typeError };
     }
   }
 

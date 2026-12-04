@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { ToolExecutionError } from "@clero-local-agent/mcp-runtime";
+import { ToolExecutionError, ToolRegistry } from "@clero-local-agent/mcp-runtime";
 import {
   CODING_TURN_IMAGE_MAX_BYTES,
   codingTurnImageLimits,
@@ -19,6 +19,7 @@ import {
   AntigravityCliAdapter,
   ClaudeCodeAdapter,
   CodexCliAdapter,
+  CodingAgentTools,
   CursorCliAdapter,
   TURN_IMAGE_DIRECTORY_PREFIX,
   TurnImageStore,
@@ -356,6 +357,50 @@ test("audited arguments and logs keep only name, type and size of attached image
   assert.match(JSON.stringify(redactTurnImagePayloads({ result: { data_base64: data } })), /redacted \d+ base64 chars/);
   // Summaries stay summaries.
   assert.deepEqual(redactTurnImagePayloads({ images: [{ name: "a", mime_type: "image/png", bytes: 7 }] }), { images: [{ name: "a", mime_type: "image/png", bytes: 7 }] });
+  // Arguments sent as a JSON-encoded string (a form the registry accepts), at any alias, even encoded twice.
+  for (const message of [
+    { type: "tool_call", arguments: JSON.stringify(args) },
+    { type: "tool_call", input: { arguments: JSON.stringify(args) } },
+    { type: "tool_call", arguments: JSON.stringify(JSON.stringify(args)) }
+  ]) {
+    const redacted = JSON.stringify(redactTurnImagePayloads(message));
+    assert.equal(redacted.includes(data), false);
+    assert.match(redacted, /shot\.png/);
+  }
+  const parsed = redactTurnImagePayloads({ arguments: JSON.stringify(args) }) as { arguments: string };
+  assert.deepEqual(JSON.parse(parsed.arguments), audited);
+  // Text that is not JSON loses its long base64 runs; other text is kept as it is.
+  const long = Buffer.concat([PNG, Buffer.alloc(300, 7)]).toString("base64");
+  const broken = String(redactTurnImagePayloads(`{"images":[{"name":"a.png","data_base64":"${long}"`));
+  assert.equal(broken.includes(long.slice(0, 64)), false);
+  assert.match(broken, /^\{"images":\[\{"name":"a\.png","data_base64":"\[redacted \d+ base64 chars\]"$/);
+  assert.equal(redactTurnImagePayloads("what does data_base64 mean?"), "what does data_base64 mean?");
+  assert.equal(redactTurnImagePayloads('{"a": 1, "note": "data_base64"}'), '{"a": 1, "note": "data_base64"}');
+});
+
+test("the registry refuses a start_task whose images is not a list with images_invalid, like the adapter", async () => {
+  const registry = new ToolRegistry();
+  const adapter = new CodexCliAdapter({ workspacePolicy: new WorkspacePolicy({ allowedDirectories: [os.tmpdir()] }), command: "no-such-codex" });
+  for (const definition of new CodingAgentTools(adapter).definitions()) registry.register(definition);
+  const leaseGuard = { hasActiveLease: () => true };
+  const call = (images: JsonObject["images"]) =>
+    registry.execute({ type: "tool_call", request_id: "r", lease_id: "l", tool: "coding_agent.start_task", arguments: { prompt: "look", images } }, leaseGuard);
+  for (const images of ["x", { name: "a.png" }, 3]) {
+    const result = await call(images);
+    assert.ok(result.status === "error");
+    assert.equal(result.error_code, "invalid_arguments");
+    assert.equal(result.details?.code, "images_invalid");
+  }
+  // A list reaches the adapter, which refuses a bad item with the same code.
+  const item = await call(["x"]);
+  assert.ok(item.status === "error");
+  assert.equal(item.error_code, "invalid_arguments");
+  assert.equal(item.details?.code, "images_invalid");
+  // Other refused arguments keep no details.
+  const prompt = await registry.execute({ type: "tool_call", request_id: "r", lease_id: "l", tool: "coding_agent.start_task", arguments: { prompt: 3 } }, leaseGuard);
+  assert.ok(prompt.status === "error");
+  assert.equal(prompt.error_code, "invalid_arguments");
+  assert.equal(prompt.details, undefined);
 });
 
 test("start_task advertises the images property with its limits; settings list the harnesses that take images", () => {
@@ -385,8 +430,10 @@ test("start_task advertises the images property with its limits; settings list t
 test("Codex gets --image flags on a first turn and on resume; the files are gone when the turn ends", { skip: !POSIX }, async (t) => {
   const workspace = await realpath(await mkdtemp(path.join(os.tmpdir(), "clero-images-test-")));
   t.after(() => rm(workspace, { recursive: true, force: true }));
+  const echoed = PNG.toString("base64");
   const { command, runs } = await fakeHarness(workspace, "codex", [
     '{"type":"thread.started","thread_id":"thread_img"}',
+    `{"type":"item.completed","item":{"id":"i0","type":"mcp_tool_call","result":{"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"${echoed}"}}]}}}`,
     '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"saw it"}}'
   ]);
   const events: string[] = [];
@@ -433,8 +480,17 @@ test("Codex gets --image flags on a first turn and on resume; the files are gone
   assert.deepEqual(await readFile(path.join(secondRun.directory, "image-1")), PNG);
   await waitUntilGone(imageDirectoryOf(secondRun.args));
 
-  // Nothing kept or reported carries the bytes; the start event names the images.
-  const kept = JSON.stringify([events, await adapter.getOutput(String(first.task_id)), await adapter.getStatus(String(first.task_id))]);
+  // Nothing kept or reported carries the bytes, raw stdout included; the start event names the images.
+  const raw = await adapter.getOutput(String(first.task_id), { include_raw: true });
+  assert.match(String(raw.stdout), /image bytes omitted/);
+  assert.match(String(raw.stdout), /"thread_id":"thread_img"/);
+  const kept = JSON.stringify([
+    events,
+    await adapter.getOutput(String(first.task_id)),
+    raw,
+    await adapter.getOutput(String(first.task_id), { debug: true }),
+    await adapter.getStatus(String(first.task_id))
+  ]);
   assert.equal(kept.includes(PNG.toString("base64")), false);
   assert.equal(kept.includes(JPEG.toString("base64")), false);
   const started = events.map(event => JSON.parse(event)).find(event => event.type === "process.started");
@@ -500,6 +556,73 @@ test("Codex refuses invalid images before running anything", { skip: !POSIX }, a
   assert.deepEqual(await readdir(runs), []);
 });
 
+test("Codex removes the image files when its CLI arguments refuse the turn", { skip: !POSIX }, async (t) => {
+  const workspace = await realpath(await mkdtemp(path.join(os.tmpdir(), "clero-images-test-")));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const { command, runs } = await fakeHarness(workspace, "codex", []);
+  const adapter = new CodexCliAdapter({ workspacePolicy: new WorkspacePolicy({ allowedDirectories: [workspace] }), command });
+  // The image directory goes to the temp directory, here a private one.
+  const temp = path.join(workspace, "temp");
+  await mkdir(temp);
+  const originalTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = temp;
+  t.after(() => {
+    if (originalTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = originalTmpdir;
+  });
+  assert.equal(os.tmpdir(), temp);
+  // The shared schema allows "max"; Codex does not take it.
+  await assert.rejects(
+    adapter.startTask({ prompt: "x", cwd: workspace, reasoning_effort: "max", images: [image("a.png", "image/png", PNG)] }, { requestId: "r", taskId: "t" }),
+    /reasoning_effort must be one of/
+  );
+  assert.deepEqual(await readdir(temp), []);
+  assert.deepEqual(await readdir(runs), []);
+});
+
+test("approval previews keep the prompt visible however long the image names are", async (t) => {
+  const workspace = await realpath(await mkdtemp(path.join(os.tmpdir(), "clero-images-test-")));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const workspacePolicy = new WorkspacePolicy({ allowedDirectories: [workspace] });
+  const requests: JsonObject[] = [];
+  const approvalProvider = {
+    requestApproval: async (request: { metadata?: JsonObject }) => {
+      requests.push(request.metadata ?? {});
+      return { approved: false, reason: "no" };
+    }
+  };
+  const missing = path.join(workspace, "no-such-harness");
+  const prompt = "Please make the header match the screenshot.";
+  const images = [image(`${"a".repeat(251)}.png`, "image/png", PNG), image(`${"b".repeat(251)}.png`, "image/png", PNG)];
+  const context = { requestId: "r", taskId: "t" };
+  const denied = { errorCode: "approval_denied" };
+  await assert.rejects(
+    new CodexCliAdapter({ workspacePolicy, command: missing, approvalProvider }).startTask({ prompt, cwd: workspace, sandbox: "workspace-write", images }, context),
+    denied
+  );
+  await assert.rejects(
+    new ClaudeCodeAdapter({ workspacePolicy, command: missing, approvalProvider }).startTask({ prompt, cwd: workspace, permission_mode: "acceptEdits", images }, context),
+    denied
+  );
+  assert.equal(requests.length, 2);
+  for (const metadata of requests) {
+    const preview = String(metadata.prompt_preview);
+    assert.ok(preview.length <= 500);
+    assert.ok(preview.startsWith("[2 images attached: aaa"), preview.slice(0, 40));
+    assert.ok(preview.endsWith(`\n${prompt}`), preview.slice(-80));
+  }
+  // A short note is shown whole.
+  const shortRequests = requests.length;
+  await assert.rejects(
+    new CodexCliAdapter({ workspacePolicy, command: missing, approvalProvider }).startTask(
+      { prompt, cwd: workspace, sandbox: "workspace-write", images: [image("shot.png", "image/png", PNG)] },
+      context
+    ),
+    denied
+  );
+  assert.equal(requests[shortRequests]!.prompt_preview, `[1 image attached: shot.png]\n${prompt}`);
+});
+
 test("Claude Code gets the images in a stream-json stdin message on a first turn and on resume", { skip: !POSIX }, async (t) => {
   const workspace = await realpath(await mkdtemp(path.join(os.tmpdir(), "clero-images-test-")));
   t.after(() => rm(workspace, { recursive: true, force: true }));
@@ -543,8 +666,11 @@ test("Claude Code gets the images in a stream-json stdin message on a first turn
   assert.deepEqual(secondRun.args.slice(6), ["--input-format", "stream-json", "--resume", "sess_img"]);
   assert.equal(JSON.parse(secondRun.stdin).message.content[0].source.media_type, "image/jpeg");
 
-  // The echoed image block lost its bytes before it was kept or forwarded.
-  const kept = JSON.stringify([events, await adapter.getOutput(String(first.task_id))]);
+  // The echoed image block lost its bytes before it was kept or forwarded, raw stdout included.
+  const raw = await adapter.getOutput(String(first.task_id), { include_raw: true });
+  assert.match(String(raw.stdout), /image bytes omitted/);
+  assert.match(String(raw.stdout), /"result":"a cat"/);
+  const kept = JSON.stringify([events, await adapter.getOutput(String(first.task_id)), raw, await adapter.getOutput(String(first.task_id), { debug: true })]);
   assert.equal(kept.includes(echoed), false);
 
   // Without images the prompt stays plain text on stdin.

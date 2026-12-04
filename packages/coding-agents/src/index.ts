@@ -552,24 +552,20 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     const sessionPlan = codingSessionPlan(args, context, cwd, this.sessions);
     const taskId = `codex_${randomUUID()}`;
     const imageFiles = await this.turnImages.write(taskId, images);
-    let imageArgs: string[];
-    try {
-      imageArgs = codexImageArgs(imageFiles?.paths ?? []);
-    } catch (error: unknown) {
-      await this.turnImages.release(taskId);
-      throw error;
-    }
-    const cliArgs = this.codexExecArgs(
-      args,
-      cwd,
-      sandbox,
-      sessionPlan,
-      gitBranch === undefined,
-      imageArgs
-    );
-    // A bare name is found on the harness search path, which the process also gets.
+    // Whatever refuses the turn from here on (image paths, CLI arguments such as
+    // an effort Codex does not take, spawn) removes the image files first.
+    let cliArgs: string[];
     let child: ChildProcessWithoutNullStreams;
     try {
+      cliArgs = this.codexExecArgs(
+        args,
+        cwd,
+        sandbox,
+        sessionPlan,
+        gitBranch === undefined,
+        codexImageArgs(imageFiles?.paths ?? [])
+      );
+      // A bare name is found on the harness search path, which the process also gets.
       child = spawn(harnessSpawnCommand(this.command),cliArgs, {
         cwd,
         stdio: "pipe",
@@ -817,7 +813,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
   }
 
   private handleStdoutChunk(task: StoredCodingTask, text: string): void {
-    task.stdout = appendBounded(task.stdout, text, this.maxOutputBytes);
+    // task.stdout gets each complete line in handleStdoutLine, once its image bytes are gone.
     task.stdoutBuffer += text;
 
     const lines = task.stdoutBuffer.split(/\r?\n/);
@@ -840,19 +836,23 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       return;
     }
 
-    const event = parseJsonObject(line);
-    if (!event) {
+    const rawEvent = parseJsonObject(line);
+    if (!rawEvent) {
+      task.stdout = appendBounded(task.stdout, `${line}\n`, this.maxOutputBytes);
       task.output = appendBounded(task.output, `${line}\n`, this.maxOutputBytes);
       this.appendTextEvent(task, "stdout", "stdout.line", line);
       this.markBlockedFromText(task, line);
       return;
     }
 
+    // Raw stdout (get_output include_raw) keeps the line, without image bytes.
+    const event = redactHarnessEventImages(rawEvent);
+    task.stdout = appendBounded(task.stdout, `${event === rawEvent ? line : JSON.stringify(event)}\n`, this.maxOutputBytes);
     this.handleCodexEvent(task, event);
   }
 
-  private handleCodexEvent(task: StoredCodingTask, rawEvent: JsonObject): void {
-    const event = redactHarnessEventImages(rawEvent);
+  /** `event` has lost its image bytes already (redactHarnessEventImages). */
+  private handleCodexEvent(task: StoredCodingTask, event: JsonObject): void {
     const type = stringValue(event.type) ?? "codex.event";
     const actions = normalizeCodingTaskActions("codex", event, task.actionState);
     this.appendEvent(task, {
@@ -2252,7 +2252,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
   }
 
   private handleStdoutChunk(task: StoredCodingTask, text: string): void {
-    task.stdout = appendBounded(task.stdout, text, this.maxOutputBytes);
+    // task.stdout gets each complete line in handleStdoutLine, once its image bytes are gone.
     task.stdoutBuffer += text;
 
     const lines = task.stdoutBuffer.split(/\r?\n/);
@@ -2275,19 +2275,23 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       return;
     }
 
-    const event = parseJsonObject(line);
-    if (!event) {
+    const rawEvent = parseJsonObject(line);
+    if (!rawEvent) {
+      task.stdout = appendBounded(task.stdout, `${line}\n`, this.maxOutputBytes);
       task.output = appendBounded(task.output, `${line}\n`, this.maxOutputBytes);
       this.appendTextEvent(task, "stdout", "stdout.line", line);
       this.markBlockedFromText(task, line);
       return;
     }
 
+    // Raw stdout (get_output include_raw) keeps the line, without image bytes.
+    const event = redactHarnessEventImages(rawEvent);
+    task.stdout = appendBounded(task.stdout, `${event === rawEvent ? line : JSON.stringify(event)}\n`, this.maxOutputBytes);
     this.handleClaudeEvent(task, event);
   }
 
-  private handleClaudeEvent(task: StoredCodingTask, rawEvent: JsonObject): void {
-    const event = redactHarnessEventImages(rawEvent);
+  /** `event` has lost its image bytes already (redactHarnessEventImages). */
+  private handleClaudeEvent(task: StoredCodingTask, event: JsonObject): void {
     const type = stringValue(event.type) ?? "claude.event";
     const actions = normalizeCodingTaskActions("claude-code", event, task.actionState);
     this.appendEvent(task, {
@@ -2442,9 +2446,15 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
   }
 }
 
-/** The prompt as an approval preview shows it: the text plus a note naming the attached images. */
+/** Characters the images note may take of a 500-character approval preview, so the prompt always shows. */
+const IMAGES_NOTE_PREVIEW_MAX = 120;
+
+/** The prompt as an approval preview shows it: the text plus a note naming the attached images, cut short when long. */
 function promptWithImagesNote(prompt: string, images: readonly TurnImage[]): string {
-  return images.length > 0 ? `${turnImagesNote(images)}\n${prompt}` : prompt;
+  if (images.length === 0) return prompt;
+  const note = turnImagesNote(images);
+  const shown = note.length <= IMAGES_NOTE_PREVIEW_MAX ? note : `${note.slice(0, IMAGES_NOTE_PREVIEW_MAX - 4)}...]`;
+  return `${shown}\n${prompt}`;
 }
 
 function requiredString(args: JsonObject, key: string): string {

@@ -90,8 +90,14 @@ export function base64DecodedLength(value: string): number {
  * A copy of `value` safe to log or store: every `images` array of
  * `{ name, mime_type, data_base64 }` items becomes `{ name, mime_type, bytes }`,
  * and any other `data_base64` string becomes a short "[redacted …]" marker.
+ * A string that mentions data_base64 (tool arguments may arrive as a
+ * JSON-encoded string) is redacted as the JSON it holds; when it is not valid
+ * JSON, its long base64 runs are.
  */
 export function redactTurnImagePayloads(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") {
+    return depth <= 32 && value.includes("data_base64") ? redactTurnImagePayloadText(value, depth) : value;
+  }
   if (depth > 32 || value === null || typeof value !== "object") {
     return value;
   }
@@ -109,6 +115,18 @@ export function redactTurnImagePayloads(value: unknown, depth = 0): unknown {
     }
   }
   return out;
+}
+
+/** A JSON text with its image bytes redacted; the text itself when it holds none. */
+function redactTurnImagePayloadText(text: string, depth: number): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text.replace(/[A-Za-z0-9+/]{64,}={0,2}/g, run => `[redacted ${run.length} base64 chars]`);
+  }
+  const redacted = JSON.stringify(redactTurnImagePayloads(parsed, depth + 1));
+  return redacted === JSON.stringify(parsed) ? text : redacted;
 }
 
 /** `{ name, mime_type, bytes }` of one `images` entry, never its bytes. */

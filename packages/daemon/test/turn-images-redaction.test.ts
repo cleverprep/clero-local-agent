@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { ConsoleAuditLogger } from "../src/audit-log.ts";
 import { RuntimeWebSocketClient } from "../src/websocket-client.ts";
 
@@ -34,7 +34,8 @@ test("the audit log keeps only name, type and size of a turn's images", (t) => {
   assert.equal(audit.metadata.prompt, "what is on the screenshot?");
 });
 
-test("the inbound websocket log never contains a turn's image bytes", (t) => {
+/** Feeds raw websocket frames to a client and returns what it logged and emitted. */
+function receiveFrames(t: TestContext, frames: string[]): { logged: unknown[]; received: unknown[] } {
   type Listener = (event: any) => void;
   class FakeWebSocket {
     static readonly OPEN = 1;
@@ -67,13 +68,35 @@ test("the inbound websocket log never contains a turn's image bytes", (t) => {
   client.on("message", (message) => received.push(message));
   void client.start();
   t.after(() => client.stop());
-  FakeWebSocket.last!.emit("message", {
-    data: JSON.stringify({ type: "tool_call", request_id: "r", tool: "coding_agent.start_task", arguments: startTaskArguments })
-  });
+  for (const data of frames) FakeWebSocket.last!.emit("message", { data });
+  return { logged, received };
+}
+
+test("the inbound websocket log never contains a turn's image bytes", (t) => {
+  const { logged, received } = receiveFrames(t, [
+    JSON.stringify({ type: "tool_call", request_id: "r", tool: "coding_agent.start_task", arguments: startTaskArguments })
+  ]);
   const text = JSON.stringify(logged);
   assert.match(text, /shot\.png/);
   assert.equal(text.includes(PNG_BASE64.slice(20, 80)), false);
   assert.match(text, /"bytes":\d+/);
   // The daemon itself still gets the bytes.
   assert.equal(JSON.stringify(received).includes(PNG_BASE64), true);
+});
+
+test("the inbound websocket log never contains image bytes of arguments sent as a JSON string", (t) => {
+  const encoded = JSON.stringify(startTaskArguments);
+  const { logged, received } = receiveFrames(t, [
+    JSON.stringify({ type: "tool_call", request_id: "r1", tool: "coding_agent.start_task", arguments: encoded }),
+    JSON.stringify({ type: "tool_call", request_id: "r2", tool: "coding_agent.start_task", input: { arguments: encoded } }),
+    JSON.stringify({ type: "tool_call", request_id: "r3", tool: "coding_agent.start_task", params: encoded })
+  ]);
+  assert.equal(logged.length >= 3, true);
+  const text = JSON.stringify(logged);
+  assert.equal(text.includes(PNG_BASE64.slice(20, 80)), false);
+  assert.equal(text.match(/shot\.png/g)?.length, 3);
+  assert.match(text, /\\"bytes\\":\d+/);
+  // The daemon itself still gets the bytes.
+  assert.equal(received.length, 3);
+  assert.equal(JSON.stringify(received).split(PNG_BASE64).length - 1, 3);
 });
