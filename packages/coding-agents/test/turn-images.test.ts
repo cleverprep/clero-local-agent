@@ -336,7 +336,9 @@ test("harness events lose base64 image bytes; other events are kept as they are"
     message: {
       content: [{ type: "tool_result", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data } }, { type: "text", text: "ok" }] }]
     },
-    extra: { data_base64: data, image_url: `data:image/png;base64,${data}` }
+    extra: { data_base64: data, image_url: `data:image/png;base64,${data}` },
+    // An MCP tool result as Codex reports it: image content carries its bytes in `data`.
+    item: { type: "mcp_tool_call", result: { content: [{ type: "image", data, mimeType: "image/png" }] } }
   };
   const redacted = redactHarnessEventImages(event);
   const text = JSON.stringify(redacted);

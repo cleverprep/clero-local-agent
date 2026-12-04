@@ -370,8 +370,9 @@ export function claudeStreamJsonUserMessage(prompt: string, images: readonly Tur
 
 /**
  * A harness event safe to keep and forward: base64 image blocks
- * (`{ type: "image", source: { type: "base64", data } }`) and `data_base64`
- * strings lose their bytes. Returns the event itself when nothing matched.
+ * (`{ type: "image", source: { type: "base64", data } }`, and MCP's
+ * `{ type: "image", data, mimeType }`) and `data_base64` strings lose their
+ * bytes. Returns the event itself when nothing matched.
  */
 export function redactHarnessEventImages(event: JsonObject): JsonObject {
   const redacted = redactImageValue(event, 0);
@@ -399,7 +400,8 @@ function redactImageValue(value: JsonValue, depth: number): { value: JsonValue; 
       changed = true;
       continue;
     }
-    if (key === "data" && typeof item === "string" && value.type === "base64" && item.length > 0) {
+    // Anthropic image source blocks ({ type: "base64", data }) and MCP image content ({ type: "image", data, mimeType }).
+    if (key === "data" && typeof item === "string" && (value.type === "base64" || value.type === "image") && item.length > 0) {
       out[key] = `[image bytes omitted: ${item.length} base64 chars]`;
       changed = true;
       continue;
