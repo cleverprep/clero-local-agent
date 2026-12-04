@@ -9,6 +9,18 @@ import { ToolExecutionError, type ToolDefinition, type ToolExecutionContext } fr
 import { isJsonObject, type JsonObject, type JsonValue } from "@clero-local-agent/protocol";
 import type { WorkspacePolicy } from "@clero-local-agent/workspace";
 import { harnessEnvironment, harnessLookupEnvironment, isAppBundleHarnessDirectory } from "./harness-path.ts";
+import {
+  TurnImageStore,
+  claudeStreamJsonUserMessage,
+  codexImageArgs,
+  parseTurnImages,
+  redactHarnessEventImages,
+  refuseTurnImages,
+  summarizeTurnImages,
+  turnImagesNote,
+  type TurnImage,
+  type TurnImageSummary
+} from "./turn-images.ts";
 
 export type CodingTaskStatus = "running" | "completed" | "failed" | "blocked" | "cancelled";
 export type CodingAgentProvider = "codex" | "claude-code" | "antigravity" | "cursor";
@@ -121,6 +133,8 @@ export type CodingTask = {
   cursor_chat_id?: string;
   /** The harness process id while it runs, for the daemon's registry of running turns. */
   pid?: number | null;
+  /** The images attached to this turn: name, type and size only, never their bytes. */
+  images?: TurnImageSummary[];
   /** Why a failed turn failed, when it is known: a resumed Codex thread held by another writer (the Codex app). */
   failure_code?: "session_in_use";
 };
@@ -362,7 +376,7 @@ export class CodingAgentTools {
     return [
       {
         name: "coding_agent.start_task",
-        description: "Start a non-interactive local Codex, Claude Code, Antigravity, or Cursor task in a discovered project. Prefer project over absolute cwd. Pass provider to choose one of the enabled coding harnesses; omit it to use the default.",
+        description: "Start a non-interactive local Codex, Claude Code, Antigravity, or Cursor task in a discovered project. Prefer project over absolute cwd. Pass provider to choose one of the enabled coding harnesses; omit it to use the default. Pass images to attach pictures to the turn (Codex and Claude Code only).",
         handler: (args, context) => this.adapter.startTask(args, context)
       },
       {
@@ -517,6 +531,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
   private readonly options: CodexCliAdapterOptions;
   private readonly maxEvents: number;
   private readonly maxOutputBytes: number;
+  private readonly turnImages = new TurnImageStore();
 
   constructor(options: CodexCliAdapterOptions) {
     this.options = options;
@@ -528,26 +543,38 @@ export class CodexCliAdapter implements CodingAgentAdapter {
 
   async startTask(args: JsonObject, context: ToolExecutionContext): Promise<JsonObject> {
     const prompt = requiredString(args, "prompt");
+    const images = parseTurnImages(args);
     const cwd = this.options.workspacePolicy.resolveProjectDirectory(optionalString(args, "project") ?? optionalString(args, "cwd"));
     await ensureExistingDirectory(cwd);
     const gitBranch = await gitBranchFromDirectory(cwd);
     const sandbox = effectiveSandbox(args, this.options.defaultSandbox);
-    const approval = await this.ensureSandboxApproval(sandbox, cwd, prompt);
+    const approval = await this.ensureSandboxApproval(sandbox, cwd, promptWithImagesNote(prompt, images));
     const sessionPlan = codingSessionPlan(args, context, cwd, this.sessions);
     const taskId = `codex_${randomUUID()}`;
-    const cliArgs = this.codexExecArgs(
-      args,
-      cwd,
-      sandbox,
-      sessionPlan,
-      gitBranch === undefined
-    );
-    // A bare name is found on the harness search path, which the process also gets.
-    const child = spawn(harnessSpawnCommand(this.command),cliArgs, {
-      cwd,
-      stdio: "pipe",
-      env: harnessEnvironment()
-    });
+    const imageFiles = await this.turnImages.write(taskId, images);
+    // Whatever refuses the turn from here on (image paths, CLI arguments such as
+    // an effort Codex does not take, spawn) removes the image files first.
+    let cliArgs: string[];
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      cliArgs = this.codexExecArgs(
+        args,
+        cwd,
+        sandbox,
+        sessionPlan,
+        gitBranch === undefined,
+        codexImageArgs(imageFiles?.paths ?? [])
+      );
+      // A bare name is found on the harness search path, which the process also gets.
+      child = spawn(harnessSpawnCommand(this.command),cliArgs, {
+        cwd,
+        stdio: "pipe",
+        env: harnessEnvironment()
+      });
+    } catch (error: unknown) {
+      await this.turnImages.release(taskId);
+      throw error;
+    }
 
     const task: StoredCodingTask = {
       task_id: taskId,
@@ -587,7 +614,8 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       nextEventIndex: 0,
       stdoutBuffer: "",
       leaseHeartbeatTimer: null,
-      actionState: new Map()
+      actionState: new Map(),
+      ...(images.length > 0 ? { images: summarizeTurnImages(images) } : {})
     };
 
     this.tasks.set(taskId, task);
@@ -596,7 +624,8 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       command: this.command,
       args: cliArgs,
       cwd,
-      sandbox
+      sandbox,
+      ...(task.images ? { images: task.images as unknown as JsonValue } : {})
     });
 
     child.stdout.on("data", (chunk: Buffer) => {
@@ -610,6 +639,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       this.markBlockedFromText(task, text);
     });
     child.on("error", (error) => {
+      void this.turnImages.release(taskId);
       task.status = "failed";
       task.stderr = appendBounded(task.stderr, `${error.message}\n`, this.maxOutputBytes);
       task.output = appendBounded(task.output, `${error.message}\n`, this.maxOutputBytes);
@@ -619,6 +649,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       this.notifyTerminal(task);
     });
     child.on("close", (code) => {
+      void this.turnImages.release(taskId);
       this.flushStdoutBuffer(task);
       task.exit_code = code;
       if (task.status !== "cancelled") {
@@ -636,8 +667,13 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       this.notifyTerminal(task);
     });
 
+    child.stdin.on("error", () => undefined);
     child.stdin.end(prompt);
     return this.publicTask(task);
+  }
+
+  async dispose(): Promise<void> {
+    await this.turnImages.releaseAll();
   }
 
   async getStatus(taskId: string): Promise<JsonObject> {
@@ -672,10 +708,11 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     cwd: string,
     sandbox: CodexSandbox,
     sessionPlan: CodingSessionPlan,
-    workspaceNeedsGitCheckBypass: boolean
+    workspaceNeedsGitCheckBypass: boolean,
+    imageArgs: string[] = []
   ): string[] {
     if (sessionPlan.resumed && sessionPlan.providerSessionId) {
-      const cliArgs = ["--ask-for-approval", "never", "--sandbox", sandbox, "--cd", cwd, "exec", "resume", "--json"];
+      const cliArgs = ["--ask-for-approval", "never", "--sandbox", sandbox, "--cd", cwd, "exec", "resume", ...imageArgs, "--json"];
       const model = optionalString(args, "model") ?? this.options.defaultModel;
       if (model) {
         cliArgs.push("--model", model);
@@ -694,7 +731,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       return cliArgs;
     }
 
-    const cliArgs = ["--ask-for-approval", "never", "exec", "--json", "--sandbox", sandbox, "--cd", cwd];
+    const cliArgs = ["--ask-for-approval", "never", "exec", ...imageArgs, "--json", "--sandbox", sandbox, "--cd", cwd];
     const model = optionalString(args, "model") ?? this.options.defaultModel;
     if (model) {
       cliArgs.push("--model", model);
@@ -776,7 +813,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
   }
 
   private handleStdoutChunk(task: StoredCodingTask, text: string): void {
-    task.stdout = appendBounded(task.stdout, text, this.maxOutputBytes);
+    // task.stdout gets each complete line in handleStdoutLine, once its image bytes are gone.
     task.stdoutBuffer += text;
 
     const lines = task.stdoutBuffer.split(/\r?\n/);
@@ -799,17 +836,22 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       return;
     }
 
-    const event = parseJsonObject(line);
-    if (!event) {
+    const rawEvent = parseJsonObject(line);
+    if (!rawEvent) {
+      task.stdout = appendBounded(task.stdout, `${line}\n`, this.maxOutputBytes);
       task.output = appendBounded(task.output, `${line}\n`, this.maxOutputBytes);
       this.appendTextEvent(task, "stdout", "stdout.line", line);
       this.markBlockedFromText(task, line);
       return;
     }
 
+    // Raw stdout (get_output include_raw) keeps the line, without image bytes.
+    const event = redactHarnessEventImages(rawEvent);
+    task.stdout = appendBounded(task.stdout, `${event === rawEvent ? line : JSON.stringify(event)}\n`, this.maxOutputBytes);
     this.handleCodexEvent(task, event);
   }
 
+  /** `event` has lost its image bytes already (redactHarnessEventImages). */
   private handleCodexEvent(task: StoredCodingTask, event: JsonObject): void {
     const type = stringValue(event.type) ?? "codex.event";
     const actions = normalizeCodingTaskActions("codex", event, task.actionState);
@@ -950,6 +992,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
 
     task.terminalCallbackCalled = true;
     this.stopLeaseHeartbeat(task);
+    void this.turnImages.release(task.task_id);
     this.options.onTaskTerminal?.(task);
   }
 
@@ -992,6 +1035,7 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
 
   async startTask(args: JsonObject, context: ToolExecutionContext): Promise<JsonObject> {
     const prompt = requiredString(args, "prompt");
+    refuseTurnImages(args, "antigravity", "Antigravity");
     const cwd = this.options.workspacePolicy.resolveProjectDirectory(optionalString(args, "project") ?? optionalString(args, "cwd"));
     await ensureExistingDirectory(cwd);
     const sandbox = effectiveSandbox(args, this.options.defaultSandbox);
@@ -1468,6 +1512,7 @@ export class CursorCliAdapter implements CodingAgentAdapter {
 
   async startTask(args: JsonObject, context: ToolExecutionContext): Promise<JsonObject> {
     const prompt = requiredString(args, "prompt");
+    refuseTurnImages(args, "cursor", "Cursor");
     const cwd = this.options.workspacePolicy.resolveProjectDirectory(optionalString(args, "project") ?? optionalString(args, "cwd"));
     await ensureExistingDirectory(cwd);
     const sandbox = effectiveSandbox(args, this.options.defaultSandbox);
@@ -1972,16 +2017,17 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
 
   async startTask(args: JsonObject, context: ToolExecutionContext): Promise<JsonObject> {
     const prompt = requiredString(args, "prompt");
+    const images = parseTurnImages(args);
     const cwd = this.options.workspacePolicy.resolveProjectDirectory(optionalString(args, "project") ?? optionalString(args, "cwd"));
     await ensureExistingDirectory(cwd);
     const permissionMode = claudePermissionModeArg(args, "permission_mode") ?? this.options.permissionMode ?? "default";
-    const approval = await this.ensurePermissionApproval(permissionMode, cwd, prompt);
+    const approval = await this.ensurePermissionApproval(permissionMode, cwd, promptWithImagesNote(prompt, images));
     const sessionPlan = codingSessionPlan(args, context, cwd, this.sessions);
     const taskId = `claude_${randomUUID()}`;
     const model = optionalString(args, "model") ?? this.options.defaultModel;
     const reasoningEffort =
       claudeReasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort;
-    const cliArgs = this.claudeArgs(permissionMode, model, reasoningEffort, sessionPlan);
+    const cliArgs = this.claudeArgs(permissionMode, model, reasoningEffort, sessionPlan, images.length > 0);
     // A bare name is found on the harness search path, which the process also gets.
     const child = spawn(harnessSpawnCommand(this.command),cliArgs, {
       cwd,
@@ -2027,7 +2073,8 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       nextEventIndex: 0,
       stdoutBuffer: "",
       leaseHeartbeatTimer: null,
-      actionState: new Map()
+      actionState: new Map(),
+      ...(images.length > 0 ? { images: summarizeTurnImages(images) } : {})
     };
 
     this.tasks.set(taskId, task);
@@ -2036,7 +2083,8 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       command: this.command,
       args: cliArgs,
       cwd,
-      permission_mode: permissionMode
+      permission_mode: permissionMode,
+      ...(task.images ? { images: task.images as unknown as JsonValue } : {})
     });
 
     child.stdout.on("data", (chunk: Buffer) => {
@@ -2073,7 +2121,8 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       this.notifyTerminal(task);
     });
 
-    child.stdin.end(prompt);
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(images.length > 0 ? claudeStreamJsonUserMessage(prompt, images) : prompt);
     return this.publicTask(task);
   }
 
@@ -2108,9 +2157,14 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     permissionMode: ClaudeCodePermissionMode,
     model?: string,
     reasoningEffort?: ClaudeCodeReasoningEffort,
-    sessionPlan?: CodingSessionPlan
+    sessionPlan?: CodingSessionPlan,
+    withImages = false
   ): string[] {
     const cliArgs = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", permissionMode];
+    if (withImages) {
+      // The turn arrives as one stream-json user message carrying the image blocks.
+      cliArgs.push("--input-format", "stream-json");
+    }
     if (sessionPlan?.resumed && sessionPlan.providerSessionId) {
       cliArgs.push("--resume", sessionPlan.providerSessionId);
     }
@@ -2198,7 +2252,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
   }
 
   private handleStdoutChunk(task: StoredCodingTask, text: string): void {
-    task.stdout = appendBounded(task.stdout, text, this.maxOutputBytes);
+    // task.stdout gets each complete line in handleStdoutLine, once its image bytes are gone.
     task.stdoutBuffer += text;
 
     const lines = task.stdoutBuffer.split(/\r?\n/);
@@ -2221,17 +2275,22 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       return;
     }
 
-    const event = parseJsonObject(line);
-    if (!event) {
+    const rawEvent = parseJsonObject(line);
+    if (!rawEvent) {
+      task.stdout = appendBounded(task.stdout, `${line}\n`, this.maxOutputBytes);
       task.output = appendBounded(task.output, `${line}\n`, this.maxOutputBytes);
       this.appendTextEvent(task, "stdout", "stdout.line", line);
       this.markBlockedFromText(task, line);
       return;
     }
 
+    // Raw stdout (get_output include_raw) keeps the line, without image bytes.
+    const event = redactHarnessEventImages(rawEvent);
+    task.stdout = appendBounded(task.stdout, `${event === rawEvent ? line : JSON.stringify(event)}\n`, this.maxOutputBytes);
     this.handleClaudeEvent(task, event);
   }
 
+  /** `event` has lost its image bytes already (redactHarnessEventImages). */
   private handleClaudeEvent(task: StoredCodingTask, event: JsonObject): void {
     const type = stringValue(event.type) ?? "claude.event";
     const actions = normalizeCodingTaskActions("claude-code", event, task.actionState);
@@ -2385,6 +2444,17 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     clearInterval(task.leaseHeartbeatTimer);
     task.leaseHeartbeatTimer = null;
   }
+}
+
+/** Characters the images note may take of a 500-character approval preview, so the prompt always shows. */
+const IMAGES_NOTE_PREVIEW_MAX = 120;
+
+/** The prompt as an approval preview shows it: the text plus a note naming the attached images, cut short when long. */
+function promptWithImagesNote(prompt: string, images: readonly TurnImage[]): string {
+  if (images.length === 0) return prompt;
+  const note = turnImagesNote(images);
+  const shown = note.length <= IMAGES_NOTE_PREVIEW_MAX ? note : `${note.slice(0, IMAGES_NOTE_PREVIEW_MAX - 4)}...]`;
+  return `${shown}\n${prompt}`;
 }
 
 function requiredString(args: JsonObject, key: string): string {
@@ -2623,6 +2693,9 @@ function publicTask(task: CodingTask): JsonObject {
   }
   if (task.lease_id) {
     result.lease_id = task.lease_id;
+  }
+  if (task.images?.length) {
+    result.images = task.images as unknown as JsonValue;
   }
   return result;
 }
@@ -3333,5 +3406,6 @@ function appendBounded(current: string, addition: string, maxBytes: number): str
 
 export * from "./detection.ts";
 export * from "./harness-path.ts";
+export * from "./turn-images.ts";
 export * from "./open-in-app.ts";
 export * from "./start-in-app.ts";

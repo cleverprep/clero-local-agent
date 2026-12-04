@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import type { RuntimeMessage } from "@clero-local-agent/protocol";
+import { redactTurnImagePayloads, type RuntimeMessage } from "@clero-local-agent/protocol";
 import type { Logger } from "./logger.ts";
 
 type RuntimeWebSocket = {
@@ -78,7 +78,7 @@ export class RuntimeWebSocketClient extends EventEmitter {
     socket.addEventListener("message", (event: { data: string }) => {
       try {
         const message: unknown = JSON.parse(event.data);
-        this.options.logger.info("received websocket message", { inbound: isRecord(message) && "stagehand_token" in message ? { ...message, stagehand_token: "[redacted]" } : message });
+        this.options.logger.info("received websocket message", { inbound: redactTurnImagePayloads(isRecord(message) && "stagehand_token" in message ? { ...message, stagehand_token: "[redacted]" } : message) });
         if (!this.authenticated && isAuthAcknowledgementMessage(message)) {
           this.authenticated = true;
           this.options.logger.info("local runtime websocket authenticated");

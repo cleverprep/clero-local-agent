@@ -1,4 +1,4 @@
-import type { JsonObject, JsonValue } from "@clero-local-agent/protocol";
+import { codingTurnImageSummary, type JsonObject, type JsonValue } from "@clero-local-agent/protocol";
 
 export type AuditEvent = {
   at: string;
@@ -28,6 +28,11 @@ function redactSensitive(value: JsonValue | undefined): JsonValue | undefined {
   if (typeof value === "object") {
     const out: JsonObject = {};
     for (const [key, val] of Object.entries(value)) {
+      if (key === "images" && Array.isArray(val)) {
+        // Images attached to a coding turn: name, type and size, never the bytes.
+        out[key] = val.map((image) => codingTurnImageSummary(image));
+        continue;
+      }
       if (SENSITIVE_FIELDS.has(key) && typeof val === "string" && val.length > MAX_SENSITIVE_FIELD_LEN) {
         out[key] = `${val.slice(0, MAX_SENSITIVE_FIELD_LEN)}...[truncated ${val.length} chars]`;
       } else {

@@ -13,6 +13,7 @@ import {
   type CodingSessionState
 } from "@clero-local-agent/coding-agents";
 import type { JsonObject } from "@clero-local-agent/protocol";
+import { codingTurnImageLimits } from "@clero-local-agent/protocol";
 import { CodingAgentRouter, LocalRuntimeDaemon } from "../src/daemon.ts";
 import {
   applyCodingAgentConfigUpdate,
@@ -152,7 +153,8 @@ test("disabled coding keeps its harness list but registers no coding tools", () 
   });
   const runtime = daemon as any;
   assert.deepEqual(runtime.capabilityPayload().settings.coding_agent, {
-    enabled: false, provider: "claude-code", providers: ["codex", "claude-code"], sandbox: "read-only"
+    enabled: false, provider: "claude-code", providers: ["codex", "claude-code"], sandbox: "read-only",
+    turn_images: codingTurnImageLimits(["codex", "claude-code"])
   });
   assert.equal(runtime.registry.has("coding_agent.start_task"), false);
   runtime.applyCodingAgentConfiguration({ enabled: true, provider: "claude-code", providers: ["codex", "claude-code"] });
@@ -395,7 +397,8 @@ process.stdin.on("end", () => {
   };
   try {
     assert.deepEqual(runtime.capabilityPayload().settings.coding_agent, {
-      enabled: true, provider: "codex", providers: ["codex", "claude-code"], sandbox: "read-only"
+      enabled: true, provider: "codex", providers: ["codex", "claude-code"], sandbox: "read-only",
+      turn_images: codingTurnImageLimits(["codex", "claude-code"])
     });
 
     const claudeTask = await router.startTask({ prompt: "one", cwd: directory, continue_session: true, provider: "claude-code" }, codingContext);

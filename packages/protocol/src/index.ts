@@ -1,3 +1,5 @@
+import { codingTurnImagesSchema, type CodingTurnImageLimits } from "./turn-images.ts";
+
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonObject | JsonValue[];
 export type JsonObject = { [key: string]: JsonValue };
@@ -102,6 +104,8 @@ export type RuntimeCapabilitySettings = {
     /** Enabled harnesses; always contains provider. */
     providers?: Array<"codex" | "claude-code" | "antigravity" | "cursor" | string>;
     sandbox?: "read-only" | "workspace-write" | "danger-full-access" | string;
+    /** Limits of coding_agent.start_task `images`, and the enabled harnesses that accept them. */
+    turn_images?: CodingTurnImageLimits;
   };
   shell?: {
     default_access?: "read-only" | "workspace-write" | "danger-full-access" | string;
@@ -731,7 +735,8 @@ export function inputSchemaForTool(tool: string): JsonSchema {
             "Optional Claude Code permission mode override. Risky modes require local approval."
           ),
           ephemeral: booleanSchema("Codex only: run without persisting session rollout files."),
-          skip_git_repo_check: booleanSchema("Allow running outside a git repository.")
+          skip_git_repo_check: booleanSchema("Allow running outside a git repository."),
+          images: codingTurnImagesSchema()
         },
         ["prompt"]
       );
@@ -894,7 +899,7 @@ export function defaultCapabilities(): Capability[] {
     capability("filesystem.write_file", "Create or overwrite a text file in a local project through the MCP Filesystem server."),
     capability("filesystem.edit_file", "Apply exact text edits to a file and return a diff through the MCP Filesystem server."),
     capability("shell.run", "Run a bounded local shell command in a discovered project. Shell permission and approval are controlled by Clero backend guardrails."),
-    capability("coding_agent.start_task", "Start a local Codex, Claude Code, Antigravity, or Cursor task in a discovered project. Prefer project over absolute cwd. Pass provider to pick one of the enabled coding harnesses, or omit it for the default. Set continue_session=true to resume prior context for the same agent/project when available; without provider it continues on the harness that owns that session. Returns immediately with task_id; poll coding_agent.get_status/get_output."),
+    capability("coding_agent.start_task", "Start a local Codex, Claude Code, Antigravity, or Cursor task in a discovered project. Prefer project over absolute cwd. Pass provider to pick one of the enabled coding harnesses, or omit it for the default. Set continue_session=true to resume prior context for the same agent/project when available; without provider it continues on the harness that owns that session. Returns immediately with task_id; poll coding_agent.get_status/get_output. Pass images to attach pictures to the turn (Codex and Claude Code only)."),
     capability("coding_agent.get_status", "Get local coding-agent task status by task_id."),
     capability("coding_agent.get_output", "Read the latest concise progress update or final result plus recent coding activity for a local coding-agent task."),
     capability("coding_agent.cancel", "Cancel a running local coding-agent task."),
@@ -1008,3 +1013,5 @@ function stringEnumSchema(values: string[], description: string): JsonSchema {
     enum: values
   };
 }
+
+export * from "./turn-images.ts";
