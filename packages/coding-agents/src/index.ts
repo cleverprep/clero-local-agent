@@ -2037,11 +2037,14 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     const reasoningEffort =
       claudeReasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort;
     const cliArgs = this.claudeArgs(permissionMode, model, reasoningEffort, sessionPlan, images.length > 0);
+    const env = harnessEnvironment();
+    // In print mode, let background workers finish even when the parent is idle overnight.
+    env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS ??= "0";
     // A bare name is found on the harness search path, which the process also gets.
-    const child = spawn(harnessSpawnCommand(this.command),cliArgs, {
+    const child = spawn(harnessSpawnCommand(this.command), cliArgs, {
       cwd,
       stdio: "pipe",
-      env: harnessEnvironment()
+      env
     });
 
     const task: StoredCodingTask = {
