@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { setImmediate as nextTick } from "node:timers/promises";
 import { existsSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -20,7 +21,7 @@ async function until(check: () => Promise<unknown>) {
 }
 
 for (const provider of ["claude-code", "codex"] as const) {
-  test(provider + " accepts a second message inside the original process", async () => {
+  test(provider + " accepts a second message inside the original process", async (t) => {
     const cwd = await mkdtemp(path.join(os.tmpdir(), "clero-live-test-"));
     const command = path.join(cwd, "harness.mjs");
     const recorder = path.join(cwd, "requests");
@@ -40,8 +41,14 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (msg.method === "thread/start") out({ id: msg.id, result: { thread: { id: "thread-1" } } });
   if (msg.method === "turn/start") out({ id: msg.id, result: { turn: started } });
   if (msg.method === "turn/steer") {
+    const text = msg.params.input.at(-1).text;
+    if (text === "No acknowledgement") continue;
+    if (text === "Reject this steer") {
+      out({ id: msg.id, error: { code: -32602, message: "Test rejection" } });
+      continue;
+    }
     out({ id: msg.id, result: { turnId: started.id } });
-    out({ method: "item/completed", params: { threadId: "thread-1", item: { type: "agentMessage", text: msg.params.input.at(-1).text } } });
+    out({ method: "item/completed", params: { threadId: "thread-1", item: { type: "agentMessage", text, attachment: { type: "image", url: "data:image/png;base64,SECRET_IMAGE_BYTES" } } } });
     out({ method: "turn/completed", params: { threadId: "thread-1", turn: { ...started, status: "completed" } } });
   }
 }`);
@@ -56,18 +63,40 @@ for await (const line of createInterface({ input: process.stdin })) {
     });
     router.configure(provider, [provider]);
     try {
-      const task = await router.startTask({ prompt: "First", cwd, session_key: sessionKey }, { requestId: "start" });
+      const task = await router.startTask({ prompt: "First", cwd, session_key: sessionKey, ephemeral: provider === "codex" }, { requestId: "start" });
       const id = String(task.task_id);
       const requests = async () => (await readFile(recorder, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
-      await until(async () => (await requests()).some(row => row.msg.method === "turn/start" || row.msg.type === "user"));
-      const result = await router.sendMessage(id, { session_key: sessionKey, message: "Use the new detail" });
+      const followUp = { session_key: sessionKey, message: "Use the new detail", input_id: "follow-up" };
+      if (provider === "codex") {
+        // Send immediately while the fake app-server is still initializing.
+        await assert.rejects(router.sendMessage(id, { ...followUp, message: "Reject this steer" }), /Test rejection/);
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        try {
+          const unconfirmed = { ...followUp, input_id: "uncertain", message: "No acknowledgement" };
+          const pending = router.sendMessage(id, unconfirmed);
+          await nextTick(); // Let the adapter write the steer and arm its acknowledgement timer.
+          const timedOut = assert.rejects(pending, /did not confirm turn\/steer/);
+          t.mock.timers.tick(30000);
+          await timedOut;
+          await assert.rejects(router.sendMessage(id, unconfirmed), /did not confirm turn\/steer/);
+        } finally {
+          t.mock.timers.reset();
+        }
+      }
+      const result = await router.sendMessage(id, followUp);
       assert.equal(result.delivery, "stream");
       await until(async () => (await router.getStatus(id)).status === "completed");
       assert.equal((await router.getStatus(id)).final_message, "Use the new detail");
       const records = await requests();
       assert.equal(new Set(records.map(row => row.pid)).size, 1);
       if (provider === "codex") {
-        const steer = records.find(row => row.msg.method === "turn/steer").msg;
+        assert.equal(records.find(row => row.msg.method === "thread/start").msg.params.ephemeral, true);
+        const steers = records.filter(row => row.msg.method === "turn/steer").map(row => row.msg);
+        assert.deepEqual(steers.map(msg => msg.params.input.at(-1).text), ["Reject this steer", "No acknowledgement", followUp.message]);
+        const stdout = String((await router.getOutput(id, { include_raw: true })).stdout);
+        assert.match(stdout, /item.completed/);
+        assert.doesNotMatch(stdout, /SECRET_IMAGE_BYTES/);
+        const steer = steers.at(-1);
         assert.equal(steer.params.expectedTurnId, "turn-1");
         assert.equal(steer.params.threadId, "thread-1");
         assert.equal(records.filter(row => row.msg.method === "turn/start").length, 1);
@@ -99,7 +128,7 @@ for (const provider of ["antigravity", "cursor"] as CodingAgentProvider[]) {
     try {
       await router.startTask({ session_key: sessionKey, prompt: "Keep working" }, { requestId: "start" });
       const args = { task_id: "active", message: "A new detail", session_key: sessionKey, input_id: "a58c454c-6e58-4156-bb88-04b8e5f9a98e" };
-      const send = new CodingAgentTools(router).definitions().find(tool => tool.name === "coding_agent.send_message")!;
+      const send = new CodingAgentTools(router).sidebarInputDefinition();
       await assert.rejects(async () => send.handler(args, { requestId: "bad", agentId: "another" }));
       await assert.rejects(router.sendMessage("active", { ...args, session_key: "other" }));
       assert.deepEqual(await send.handler(args, { requestId: "from-sidebar" }), { delivery: "inbox" });
@@ -113,6 +142,10 @@ for (const provider of ["antigravity", "cursor"] as CodingAgentProvider[]) {
       if (process.env.CLERO_TEST_REQUIRE_HOOK_LOOPBACK) assert.ok(hookUrl);
       if (hookUrl) {
         const headers = { "x-clero-conversation": "original" };
+        assert.deepEqual(await (await fetch(hookUrl, { headers })).json(), []);
+        const next = { ...args, input_id: "hook-message", message: "Only through the hook" };
+        await router.sendMessage("active", next);
+        assert.deepEqual(JSON.parse(await readFile(filename, "utf8")), { text: args.message });
         const relativePath = "packages/coding-agents/src/sidebar-input-plugin/hooks/read-input.mjs";
         const script = existsSync(relativePath) ? relativePath : path.join("local-agent", relativePath);
         const hook = spawn(process.execPath, [script], { env: { ...process.env, CLERO_SIDEBAR_INPUT_URL: hookUrl } });
@@ -124,8 +157,8 @@ for (const provider of ["antigravity", "cursor"] as CodingAgentProvider[]) {
           : { conversation_id: "original", hook_event_name: "postToolUse" }));
         assert.equal(await exited, 0);
         assert.deepEqual(JSON.parse(Buffer.concat(output).toString()), provider === "antigravity"
-          ? { injectSteps: [{ userMessage: "A new detail" }] }
-          : { additional_context: "Messages from the user in the Clero sidebar:\nA new detail" });
+          ? { injectSteps: [{ userMessage: next.message }] }
+          : { additional_context: "Messages from the user in the Clero sidebar:\nOnly through the hook" });
         assert.deepEqual(await (await fetch(hookUrl, { headers })).json(), []);
         assert.equal((await fetch(hookUrl, { headers: { "x-clero-conversation": "other" } })).status, 404);
       }

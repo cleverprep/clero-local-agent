@@ -4,8 +4,21 @@ import { createServer, type Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
 
-/** One private input channel per process. Hooks take pending messages before the
- * next model step. Older CLIs can read the same messages with their file tool. */
+export const RUN_INBOX_PREFIX = "clero-run-inbox-";
+
+/** An inbox without a verifiable, exited owner may still be accepting writes. */
+export function inboxOwnerHasExited(entry: string): boolean {
+  const owner = /^([1-9]\d*)-[a-zA-Z0-9]{6}$/.exec(entry.slice(RUN_INBOX_PREFIX.length));
+  if (!owner) return false;
+  try {
+    process.kill(Number(owner[1]), 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+/** Until a hook connects, follow-ups are file-only. Thereafter each new message goes to the hook. */
 export class RunInbox {
   private readonly token = randomUUID();
   private readonly pending: string[] = [];
@@ -23,7 +36,7 @@ export class RunInbox {
   }
 
   static async create() {
-    const directory = await mkdtemp(path.join(os.tmpdir(), "clero-run-inbox-"));
+    const directory = await mkdtemp(path.join(os.tmpdir(), RUN_INBOX_PREFIX + process.pid + "-"));
     try {
       const inbox = new RunInbox(directory, await open(path.join(directory, "messages.jsonl"), "ax", 0o600));
       await inbox.listen();
@@ -63,14 +76,17 @@ export class RunInbox {
     return initial + "\n\nThe Clero sidebar can send user messages during this run. "
       + "Between work steps and before your final response, read new entries from "
       + JSON.stringify(path.join(this.directory, "messages.jsonl"))
-      + " with your file tool. Each line is a user message in arrival order. Skip entries you already received from a sidebar hook. Keep working when there is no new input.";
+      + " with your file tool. Process each new line once, in arrival order. After a sidebar hook connects, it supplies subsequent messages directly. Keep working when there is no new input.";
   }
 
   async send(text: string) {
     if (this.closed) throw new Error("This run has finished.");
+    if (this.conversation) {
+      this.pending.push(text);
+      return;
+    }
     await this.file.appendFile(JSON.stringify({ text }) + "\n");
     if (this.closed) throw new Error("The run ended during delivery.");
-    if (this.hookUrl) this.pending.push(text);
   }
 
   async close() {

@@ -2,6 +2,9 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { isJsonObject, type JsonObject, type JsonValue } from "@clero-local-agent/protocol";
 import { createInterface } from "node:readline";
 
+/** A written steer may have reached Codex. Retrying its input ID must not send it again. */
+export class UnconfirmedSteerError extends Error {}
+
 /** One stdio app-server process per sidebar run. The same thread and turn ids
  * are used for every steer, including when the thread itself was resumed. */
 export class CodexLiveTurn {
@@ -10,6 +13,7 @@ export class CodexLiveTurn {
   private threadId = "";
   private turnId = "";
   private ended = false;
+  private startup?: Promise<void>;
   failed = false;
 
   private readonly child: ChildProcessWithoutNullStreams;
@@ -24,7 +28,11 @@ export class CodexLiveTurn {
     child.stdin.on("error", error => this.finish(error));
   }
 
-  async start(params: JsonObject, previousThread: string | undefined, input: JsonValue[], effort?: string) {
+  start(params: JsonObject, previousThread: string | undefined, input: JsonValue[], effort?: string) {
+    this.startup = this.initialize(params, previousThread, input, effort);
+  }
+
+  private async initialize(params: JsonObject, previousThread: string | undefined, input: JsonValue[], effort?: string) {
     try {
       await this.request("initialize", { clientInfo: { name: "clero", title: "Clero", version: "1" }, capabilities: null });
       this.write({ method: "initialized" });
@@ -43,9 +51,10 @@ export class CodexLiveTurn {
   }
 
   async send(input: JsonValue[]) {
-    if (this.ended || !this.turnId) throw new Error("Codex is starting or has already finished this turn.");
+    await this.startup;
+    if (this.ended || !this.turnId) throw new Error("This Codex turn is no longer accepting input.");
     const result = await this.request("turn/steer", { threadId: this.threadId, expectedTurnId: this.turnId, input });
-    if (result.turnId !== this.turnId) throw new Error("Codex did not confirm this message for the current turn.");
+    if (result.turnId !== this.turnId) throw new UnconfirmedSteerError("Codex did not confirm this message for the current turn.");
   }
 
   private request(method: string, params: JsonObject): Promise<JsonObject> {
@@ -54,7 +63,8 @@ export class CodexLiveTurn {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error("Codex did not confirm " + method + " in time."));
+        const message = "Codex did not confirm " + method + " in time.";
+        reject(method === "turn/steer" ? new UnconfirmedSteerError(message) : new Error(message));
       }, 30000);
       this.pending.set(id, {
         resolve: result => { clearTimeout(timer); resolve(result); },

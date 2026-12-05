@@ -28,6 +28,7 @@ import {
   CODING_AGENT_PROVIDERS,
   CodingAgentTools,
   sweepStaleTurnImageDirectories,
+  UnconfirmedSteerError,
   codingAgentCommand,
   codingTaskEventItemType,
   detectCodingAgents,
@@ -419,7 +420,7 @@ export class CodingAgentRouter implements CodingAgentAdapter {
     const previous = input.deliveries.get(id);
     if (previous) return previous;
     const delivery = deliver().catch(error => {
-      input.deliveries.delete(id);
+      if (!(error instanceof UnconfirmedSteerError)) input.deliveries.delete(id);
       throw error;
     });
     input.deliveries.set(id, delivery);
@@ -1684,12 +1685,14 @@ export class LocalRuntimeDaemon {
 
   /**
    * The coding tools plus the server-only ones beside them:
-   * coding_agent.open_in_app, coding_agent.start_in_app and
-   * coding_agent.app_session.
+   * coding_agent.send_message, coding_agent.open_in_app,
+   * coding_agent.start_in_app and coding_agent.app_session.
    */
   private withServerCodingTools(definitions: ToolDefinition[]): ToolDefinition[] {
+    if (!this.codingAgentTools || !definitions.length) return definitions;
+    const tools = [...definitions, this.codingAgentTools.sidebarInputDefinition()];
     return withStartInAppTools(
-      withOpenInAppTool(definitions, { audit: this.auditLogger, claudeCommand: () => this.options.capabilities?.codex?.claudeCommand }),
+      withOpenInAppTool(tools, { audit: this.auditLogger, claudeCommand: () => this.options.capabilities?.codex?.claudeCommand }),
       { audit: this.auditLogger, allowedFolder: cwd => this.codingTurnFolder(cwd) }
     );
   }

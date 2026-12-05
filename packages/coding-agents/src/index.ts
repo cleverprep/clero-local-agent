@@ -397,21 +397,24 @@ export class CodingAgentTools {
         handler: (args) => this.adapter.getOutput(requiredString(args, "task_id"), args)
       },
       {
-        name: "coding_agent.send_message",
-        description: "Deliver user input to an existing sidebar run on this computer.",
-        handler: (args, context) => {
-          if (isAgentRunCall(context) || !this.adapter.sendMessage) {
-            throw new ToolExecutionError("approval_denied", "Only the sidebar can message a running harness.");
-          }
-          return this.adapter.sendMessage(requiredString(args, "task_id"), args);
-        }
-      },
-      {
         name: "coding_agent.cancel",
         description: "Cancel a local coding-agent task.",
         handler: (args) => this.adapter.cancel(requiredString(args, "task_id"))
       }
     ];
+  }
+
+  sidebarInputDefinition(): ToolDefinition {
+    return {
+      name: "coding_agent.send_message",
+      description: "Deliver user input to an existing sidebar run on this computer.",
+      handler: (args, context) => {
+        if (isAgentRunCall(context) || !this.adapter.sendMessage) {
+          throw new ToolExecutionError("approval_denied", "Only the sidebar can message a running harness.");
+        }
+        return this.adapter.sendMessage(requiredString(args, "task_id"), args);
+      }
+    };
   }
 }
 
@@ -570,12 +573,15 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     await ensureExistingDirectory(cwd);
     const gitBranch = await gitBranchFromDirectory(cwd);
     const sandbox = effectiveSandbox(args, this.options.defaultSandbox);
-    const approval = await this.ensureSandboxApproval(sandbox, cwd, promptWithImagesNote(prompt, images));
+    const reasoningEffort = reasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort;
     const sessionPlan = codingSessionPlan(args, context, cwd, this.sessions);
+    if (args.live_input === true && sessionPlan.resumed && args.ephemeral === true) {
+      throw new ToolExecutionError("invalid_arguments", "Codex cannot resume a sidebar session in ephemeral mode. Start a new ephemeral session.");
+    }
+    const approval = await this.ensureSandboxApproval(sandbox, cwd, promptWithImagesNote(prompt, images));
     const taskId = `codex_${randomUUID()}`;
     const imageFiles = await this.turnImages.write(taskId, images);
-    // Whatever refuses the turn from here on (image paths, CLI arguments such as
-    // an effort Codex does not take, spawn) removes the image files first.
+    // Release staged images if argument construction or spawn fails.
     let cliArgs: string[];
     let child: ChildProcessWithoutNullStreams;
     try {
@@ -584,6 +590,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
         cwd,
         sandbox,
         sessionPlan,
+        reasoningEffort,
         gitBranch === undefined,
         codexImageArgs(imageFiles?.paths ?? [])
       );
@@ -607,7 +614,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       git_branch: gitBranch,
       sandbox,
       model: optionalString(args, "model") ?? this.options.defaultModel,
-      reasoning_effort: reasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort,
+      reasoning_effort: reasoningEffort,
       approval_required: approval.required,
       approved: approval.approved,
       approval_reason: approval.reason,
@@ -651,8 +658,10 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     });
 
     if (args.live_input === true) {
-      task.liveCodex = new CodexLiveTurn(child, event => {
-        this.handleCodexEvent(task, redactHarnessEventImages(event));
+      task.liveCodex = new CodexLiveTurn(child, rawEvent => {
+        const event = redactHarnessEventImages(rawEvent);
+        task.stdout = appendBounded(task.stdout, JSON.stringify(event) + "\n", this.maxOutputBytes);
+        this.handleCodexEvent(task, event);
         if (event.type === "turn.failed" && isJsonObject(event.error)) {
           const message = String(event.error.message);
           task.stderr = appendBounded(task.stderr, message, this.maxOutputBytes);
@@ -702,10 +711,10 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     if (task.liveCodex) {
       const input: JsonValue[] = (imageFiles?.paths ?? []).map(imagePath => ({ type: "localImage", path: imagePath }));
       input.push({ type: "text", text: prompt, text_elements: [] });
-      void task.liveCodex.start({
+      task.liveCodex.start({
         cwd, sandbox, approvalPolicy: "never",
         ...(task.model ? { model: task.model } : {}),
-        ...(args.ephemeral === true && !sessionPlan.resumed ? { ephemeral: true } : {})
+        ...(args.ephemeral === true ? { ephemeral: true } : {})
       }, sessionPlan.providerSessionId, input, task.reasoning_effort);
     } else {
       child.stdin.end(prompt);
@@ -760,6 +769,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     cwd: string,
     sandbox: CodexSandbox,
     sessionPlan: CodingSessionPlan,
+    reasoningEffort: CodexReasoningEffort | undefined,
     workspaceNeedsGitCheckBypass: boolean,
     imageArgs: string[] = []
   ): string[] {
@@ -769,7 +779,6 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       if (model) {
         cliArgs.push("--model", model);
       }
-      const reasoningEffort = reasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort;
       if (reasoningEffort) {
         cliArgs.push("--config", `model_reasoning_effort=${JSON.stringify(reasoningEffort)}`);
       }
@@ -788,7 +797,6 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     if (model) {
       cliArgs.push("--model", model);
     }
-    const reasoningEffort = reasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort;
     if (reasoningEffort) {
       cliArgs.push("--config", `model_reasoning_effort=${JSON.stringify(reasoningEffort)}`);
     }
@@ -3512,6 +3520,7 @@ function appendBounded(current: string, addition: string, maxBytes: number): str
 export * from "./detection.ts";
 export * from "./harness-path.ts";
 export * from "./turn-images.ts";
+export { UnconfirmedSteerError } from "./codex-live-turn.ts";
 export * from "./open-in-app.ts";
 export * from "./start-in-app.ts";
 
