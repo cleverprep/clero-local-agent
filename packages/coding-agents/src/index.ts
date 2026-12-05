@@ -440,7 +440,11 @@ export type AntigravityCliAdapterOptions = {
   command?: string;
   /** Passed as `agy --model`; unset keeps the CLI's own model. */
   defaultModel?: string;
-  /** Passed as `agy --effort`; unset keeps the model's own level. */
+  /**
+   * Passed as `agy --effort` with the configured model only: never with a model a task names
+   * (unless the task names an effort too) or a model whose id carries its level
+   * (`gemini-4-neon-high`, see `antigravityEffortFor`); unset keeps the model's own level.
+   */
   defaultReasoningEffort?: AntigravityReasoningEffort;
   defaultSandbox?: CodexSandbox;
   allowWorkspaceWrite?: boolean;
@@ -1044,9 +1048,14 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
     const taskId = `antigravity_${randomUUID()}`;
     const antigravityLogFile = antigravityCliLogFile();
     const antigravityLogStartByte = await fileSize(antigravityLogFile);
-    const model = optionalString(args, "model") ?? this.options.defaultModel;
-    const reasoningEffort =
-      antigravityReasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort;
+    const runModel = optionalString(args, "model");
+    const model = runModel ?? this.options.defaultModel;
+    const reasoningEffort = antigravityEffortFor(
+      model,
+      // The configured effort goes with the configured model: a task that names its own model
+      // gets an effort only when it names one too.
+      antigravityReasoningEffortArg(args, "reasoning_effort") ?? (runModel ? undefined : this.options.defaultReasoningEffort)
+    );
     const cliArgs = this.antigravityArgs(sandbox, sessionPlan, model, reasoningEffort);
     const child = this.spawnAntigravityProcess(cliArgs, cwd);
 
@@ -2546,6 +2555,19 @@ function claudeReasoningEffortArg(args: JsonObject, key: string): ClaudeCodeReas
     return value as ClaudeCodeReasoningEffort;
   }
   throw new Error(`${key} must be one of ${CLAUDE_REASONING_EFFORT_VALUES.join(", ")}`);
+}
+
+// `agy models` lists a model per level (`gemini-4-neon-high`, `claude-opus-5-5-low`), and `agy`
+// refuses `--effort` for such a model ("--effort is not supported for model ..."); only a custom
+// model without the level in its id takes one.
+const ANTIGRAVITY_LEVEL_IN_MODEL_ID = /-(?:low|medium|high|xhigh|max)$/i;
+
+/** The `--effort` to pass with `model`: none for a model whose id carries its level. */
+export function antigravityEffortFor(
+  model: string | undefined,
+  effort: AntigravityReasoningEffort | undefined
+): AntigravityReasoningEffort | undefined {
+  return model && ANTIGRAVITY_LEVEL_IN_MODEL_ID.test(model) ? undefined : effort;
 }
 
 function antigravityReasoningEffortArg(args: JsonObject, key: string): AntigravityReasoningEffort | undefined {
