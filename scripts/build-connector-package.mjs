@@ -38,6 +38,8 @@ await esbuild.build({
   external: ["playwright"]
 });
 
+await cp(join(repoRoot, "packages/coding-agents/src/sidebar-input-plugin"), join(daemonDir, "sidebar-input-plugin"), { recursive: true });
+
 const filesystemServerPackageDir = resolvePackageDir(
   "@modelcontextprotocol/server-filesystem",
   rootRequire

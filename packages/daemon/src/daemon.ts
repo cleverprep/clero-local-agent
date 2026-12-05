@@ -1,4 +1,7 @@
 import os from "node:os";
+import { RunInbox } from "../../coding-agents/src/live-input.ts";
+import { refuseTurnImages } from "../../coding-agents/src/turn-images.ts";
+import { isAgentRunCall } from "../../coding-agents/src/open-in-app.ts";
 import {
   createDefaultApprovalProvider,
   DEFAULT_APPROVAL_TIMEOUT_MS,
@@ -275,6 +278,7 @@ export class CodingAgentRouter implements CodingAgentAdapter {
   private readonly active = new Map<CodingAgentProvider, CodingHarnessAdapter>();
   private readonly sessions = new Map<CodingAgentProvider, Map<string, CodingSessionState>>();
   private readonly tasks = new Map<string, CodingHarnessAdapter>();
+  private readonly liveInputs = new Map<string, { sessionKey: string; provider: CodingAgentProvider; inbox?: RunInbox; deliveries: Map<string, Promise<JsonObject>> }>();
   private readonly finishedBeforeStart = new Set<string>();
   private readonly undisposed = new Set<CodingHarnessAdapter>();
   private disposed = false;
@@ -312,9 +316,26 @@ export class CodingAgentRouter implements CodingAgentAdapter {
     const harness = this.harness(target.provider);
     harness.pendingStarts += 1;
     let result: JsonObject;
+    const sessionKey = typeof args.session_key === "string" ? args.session_key : "";
+    const sidebar = !isAgentRunCall(context) && /^project-group-chat-task:[0-9]+(:g[0-9]+)?$/.test(sessionKey);
+    let inbox: RunInbox | undefined;
     try {
-      result = await harness.adapter.startTask(args, context);
+      if (sidebar && (target.provider === "cursor" || target.provider === "antigravity")) inbox = await RunInbox.create();
+      const startArgs = { ...args };
+      // Only the server-owned sidebar may open a live channel.
+      delete startArgs.live_input;
+      delete startArgs.live_hook_url;
+      if (sidebar) {
+        startArgs.live_input = true;
+        if (inbox) {
+          if (typeof args.prompt !== "string" || !args.prompt.trim()) throw new ToolExecutionError("invalid_arguments", "Write a task prompt.");
+          startArgs.prompt = inbox.prompt(args.prompt);
+          startArgs.live_hook_url = inbox.hookUrl;
+        }
+      }
+      result = await harness.adapter.startTask(startArgs, context);
     } catch (error: unknown) {
+      await inbox?.close();
       harness.pendingStarts -= 1;
       this.startsSettled();
       this.disposeIfIdle(harness);
@@ -323,6 +344,7 @@ export class CodingAgentRouter implements CodingAgentAdapter {
     harness.pendingStarts -= 1;
     const taskId = typeof result.task_id === "string" ? result.task_id : "";
     if (this.disposed) {
+      await inbox?.close();
       if (taskId) {
         await harness.adapter.cancel(taskId);
       }
@@ -333,9 +355,14 @@ export class CodingAgentRouter implements CodingAgentAdapter {
       const finishedEarly = this.finishedBeforeStart.delete(taskId);
       if (result.status === "running" && !finishedEarly) {
         harness.running.add(taskId);
+        if (sidebar) {
+          this.liveInputs.set(taskId, { sessionKey, provider: target.provider, inbox, deliveries: new Map() });
+          inbox = undefined; // Owned by taskFinished from here.
+        }
       }
       this.trackTask(taskId, harness);
     }
+    await inbox?.close();
     this.startsSettled();
     this.disposeIfIdle(harness);
     return target.warning ? { ...result, session_warning: target.warning } : result;
@@ -343,6 +370,9 @@ export class CodingAgentRouter implements CodingAgentAdapter {
 
   /** Called when a task reaches a terminal state, so a retired adapter can be released. */
   taskFinished(taskId: string): void {
+    const input = this.liveInputs.get(taskId);
+    this.liveInputs.delete(taskId);
+    void input?.inbox?.close().catch(() => undefined);
     if (this.disposed) {
       return;
     }
@@ -364,6 +394,38 @@ export class CodingAgentRouter implements CodingAgentAdapter {
     return this.taskAdapter(taskId).getOutput(taskId, args);
   }
 
+  async sendMessage(taskId: string, args: JsonObject): Promise<JsonObject> {
+    const input = this.liveInputs.get(taskId);
+    if (!input || input.sessionKey !== args.session_key) {
+      throw new ToolExecutionError("invalid_arguments", "This run is no longer accepting sidebar messages.");
+    }
+    if (typeof args.message !== "string" || args.message.length > 20000) {
+      throw new ToolExecutionError("invalid_arguments", "Invalid sidebar message.");
+    }
+    if (input.provider === "cursor" || input.provider === "antigravity") refuseTurnImages(args, input.provider, input.provider);
+    if (!args.message.trim() && !(Array.isArray(args.images) && args.images.length)) throw new ToolExecutionError("invalid_arguments", "Write a message.");
+    const message = args.message;
+    const deliver = async (): Promise<JsonObject> => {
+      if (input.inbox) {
+        await input.inbox.send(message);
+        return { delivery: "inbox" };
+      }
+      const adapter = this.taskAdapter(taskId);
+      if (!adapter.sendMessage) throw new ToolExecutionError("tool_failed", "This harness cannot receive live input.");
+      return adapter.sendMessage(taskId, args);
+    };
+    const id = typeof args.input_id === "string" ? args.input_id : "";
+    if (!id) return deliver();
+    const previous = input.deliveries.get(id);
+    if (previous) return previous;
+    const delivery = deliver().catch(error => {
+      input.deliveries.delete(id);
+      throw error;
+    });
+    input.deliveries.set(id, delivery);
+    return delivery;
+  }
+
   async cancel(taskId: string): Promise<JsonObject> {
     return this.taskAdapter(taskId).cancel(taskId);
   }
@@ -371,6 +433,9 @@ export class CodingAgentRouter implements CodingAgentAdapter {
   // Intentionally not called from LocalRuntimeDaemon.stop() in this repo (stop never cancelled coding tasks; the desktop app kills the daemon process).
   async dispose(): Promise<void> {
     this.disposed = true;
+    const inputs = [...this.liveInputs.values()];
+    this.liveInputs.clear();
+    await Promise.all(inputs.map(input => input.inbox?.close()));
     const tasks = [...this.tasks.entries()];
     this.tasks.clear();
     await Promise.all(tasks.map(([taskId, harness]) => harness.adapter.cancel(taskId)));

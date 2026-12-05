@@ -317,7 +317,7 @@ export async function sweepStaleTurnImageDirectories(options: {
   const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
   let removed = 0;
   for (const entry of entries) {
-    if (!entry.startsWith(TURN_IMAGE_DIRECTORY_PREFIX)) continue;
+    if (!entry.startsWith(TURN_IMAGE_DIRECTORY_PREFIX) && !entry.startsWith("clero-run-inbox-")) continue;
     const directory = path.join(baseDirectory, entry);
     try {
       const info = await lstat(directory);
