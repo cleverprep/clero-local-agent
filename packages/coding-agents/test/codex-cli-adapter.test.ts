@@ -743,7 +743,38 @@ test("passes the configured antigravity model and reasoning effort to the cli", 
     "low",
     "--sandbox"
   ]);
+  // The configured effort goes with the configured model, never with a model a task names
+  // (`agy` refused `--model "Neon" --effort "high"`).
+  assert.deepEqual(await startedArgs({ model: "Neon" }), ["--model", "Neon", "--sandbox"]);
+  // A model whose id carries its level (`agy models`: `gemini-4-neon-high`) never takes `--effort`.
+  assert.deepEqual(await startedArgs({ model: "gemini-4-neon-high", reasoning_effort: "low" }), [
+    "--model",
+    "gemini-4-neon-high",
+    "--sandbox"
+  ]);
   await assert.rejects(startedArgs({ reasoning_effort: "extreme" }), /reasoning_effort must be one of/);
+});
+
+test("drops the configured antigravity effort for a configured model that carries its level", async (t) => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "clero-antigravity-test-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const adapter = new AntigravityCliAdapter({
+    workspacePolicy: new WorkspacePolicy({ allowedDirectories: [workspace] }),
+    command: await createFakeAntigravity(workspace, 0),
+    defaultModel: "claude-opus-5-5-high",
+    defaultReasoningEffort: "max"
+  });
+  const start = await adapter.startTask(
+    { prompt: "inspect repo", cwd: workspace },
+    { requestId: "req_1", leaseId: "lease_1", agentId: "agent_1", taskId: "task_1" }
+  );
+  const taskId = stringField(start, "task_id");
+  assert.equal("reasoning_effort" in start, false);
+  await waitForTerminalStatus(adapter, taskId);
+  const output = await adapter.getOutput(taskId, { include_events: true, include_raw: true });
+  const started = eventArray(output.events).find((event) => event.type === "process.started");
+  assert.ok(started);
+  assert.deepEqual(stringArrayField(objectField(started, "data"), "args"), ["--model", "claude-opus-5-5-high", "--sandbox"]);
 });
 
 test("runs cursor agent as an async stream-json task", async (t) => {
