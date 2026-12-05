@@ -53,6 +53,7 @@ export type ToolName =
   | "coding_agent.start_task"
   | "coding_agent.get_status"
   | "coding_agent.get_output"
+  | "coding_agent.send_message"
   | "coding_agent.cancel"
   | "git.status"
   | "git.diff"
@@ -740,6 +741,14 @@ export function inputSchemaForTool(tool: string): JsonSchema {
         },
         ["prompt"]
       );
+    case "coding_agent.send_message":
+      return objectSchema({
+        task_id: stringSchema("The active sidebar run on this computer."),
+        session_key: stringSchema("The sidebar conversation that owns this run."),
+        message: stringSchema("User message for the running harness."),
+        input_id: stringSchema("Stable id for a retried sidebar message."),
+        images: codingTurnImagesSchema()
+      }, ["task_id", "session_key", "message"]);
     case "coding_agent.get_status":
     case "coding_agent.cancel":
       return objectSchema(
@@ -902,6 +911,7 @@ export function defaultCapabilities(): Capability[] {
     capability("coding_agent.start_task", "Start a local Codex, Claude Code, Antigravity, or Cursor task in a discovered project. Prefer project over absolute cwd. Pass provider to pick one of the enabled coding harnesses, or omit it for the default. Set continue_session=true to resume prior context for the same agent/project when available; without provider it continues on the harness that owns that session. Returns immediately with task_id; poll coding_agent.get_status/get_output. Pass images to attach pictures to the turn (Codex and Claude Code only)."),
     capability("coding_agent.get_status", "Get local coding-agent task status by task_id."),
     capability("coding_agent.get_output", "Read the latest concise progress update or final result plus recent coding activity for a local coding-agent task."),
+    capability("coding_agent.send_message", "Pass a sidebar message to the running coding harness."),
     capability("coding_agent.cancel", "Cancel a running local coding-agent task."),
     capability("git.status", "Read git status for a discovered project. Prefer project over absolute cwd."),
     capability("git.diff", "Read git diff for a discovered project. Prefer project over absolute cwd."),

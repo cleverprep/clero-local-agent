@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [{ "command": "node \"${CURSOR_PLUGIN_ROOT}/hooks/read-input.mjs\"" }],
+    "postToolUse": [{ "command": "node \"${CURSOR_PLUGIN_ROOT}/hooks/read-input.mjs\"" }]
+  }
+}

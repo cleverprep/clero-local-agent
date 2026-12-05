@@ -122,6 +122,7 @@ test("the daemon registers coding_agent.open_in_app with the coding tools, as a 
   const { daemon, runtime } = makeDaemon();
   try {
     assert.equal(runtime.registry.has("coding_agent.open_in_app"), true);
+    assert.equal(runtime.registry.has("coding_agent.send_message"), true);
     const capability = runtime.registry.capabilities().find((item: any) => item.name === "coding_agent.open_in_app");
     assert.equal(capability.access, "passive", "no lease and no approval prompt");
     assert.deepEqual(capability.groups, ["codex"]);
@@ -140,10 +141,13 @@ test("the daemon registers coding_agent.open_in_app with the coding tools, as a 
   const disabled = makeDaemon({ capabilities: { browser: { enabled: false }, codex: { enabled: false } } });
   try {
     assert.equal(disabled.runtime.registry.has("coding_agent.open_in_app"), false);
+    assert.equal(disabled.runtime.registry.has("coding_agent.send_message"), false);
     disabled.runtime.applyCodingAgentConfiguration({ enabled: true, provider: "codex", providers: ["codex"] });
     assert.equal(disabled.runtime.registry.has("coding_agent.open_in_app"), true);
+    assert.equal(disabled.runtime.registry.has("coding_agent.send_message"), true);
     disabled.runtime.applyCodingAgentConfiguration({ enabled: false, provider: "codex", providers: ["codex"] });
     assert.equal(disabled.runtime.registry.has("coding_agent.open_in_app"), false);
+    assert.equal(disabled.runtime.registry.has("coding_agent.send_message"), false);
   } finally {
     await shutDown(disabled.daemon);
   }
