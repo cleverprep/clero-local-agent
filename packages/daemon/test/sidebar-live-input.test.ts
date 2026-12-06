@@ -121,6 +121,14 @@ if (process.argv.includes("--help")) process.exit(0);
 const provider = ${JSON.stringify(provider)};
 const out = value => console.log(JSON.stringify(value));
 const warning = "Permission denied on first attempt. Trying another directory.";
+const finish = text => {
+  if (text === "fail") {
+    out({ type: "result", subtype: "error_during_execution", is_error: true, errors: ["Network unavailable"] });
+    process.exitCode = 1;
+  } else {
+    out({ type: "result", subtype: "success", result: text });
+  }
+};
 console.error("Operation not permitted");
 if (provider === "cursor" || provider === "antigravity") {
   let prompt = process.argv.at(-1);
@@ -134,14 +142,15 @@ if (provider === "cursor" || provider === "antigravity") {
     const line = readFileSync(file, "utf8").trim();
     if (!line) return;
     clearInterval(timer);
-    out({ type: "result", result: JSON.parse(line).text });
+    finish(JSON.parse(line).text);
   }, 10);
 } else {
   for await (const line of createInterface({ input: process.stdin })) {
     const msg = JSON.parse(line);
     if (msg.type === "user") {
       const text = msg.message.content.at(-1).text;
-      out(text === "start" ? { type: "assistant", text: warning } : { type: "result", subtype: "success", result: text });
+      if (text === "start") out({ type: "assistant", text: warning });
+      else finish(text);
     }
     if (msg.method === "initialize") out({ id: msg.id, result: {} });
     if (msg.method === "thread/start") out({ id: msg.id, result: { thread: { id: "one" } } });
@@ -149,6 +158,11 @@ if (provider === "cursor" || provider === "antigravity") {
       const start = msg.method === "turn/start";
       out({ id: msg.id, result: start ? { turn: { id: "t" } } : { turnId: "t" } });
       const text = start ? warning : msg.params.input.at(-1).text;
+      if (text === "fail") {
+        const turn = { id: "t", status: "failed", error: { message: "Network unavailable" } };
+        out({ method: "turn/completed", params: { threadId: "one", turn } });
+        continue;
+      }
       out({ method: "item/completed", params: { threadId: "one", item: { type: "agentMessage", text } } });
       if (!start) out({ method: "turn/completed", params: { threadId: "one", turn: { id: "t", status: "completed" } } });
     }
@@ -179,6 +193,18 @@ if (provider === "cursor" || provider === "antigravity") {
     assert.equal(status.status, "completed");
     assert.equal(status.final_message, "Use the workspace");
     assert.equal(status.blocked_reason, undefined);
+
+    sawWarning = false;
+    const next = await router.startTask({ prompt: "start", cwd, session_key: sessionKey }, { requestId: "next" });
+    const nextId = String(next.task_id);
+    await until(async () => sawWarning);
+    await router.sendMessage(nextId, { session_key: sessionKey, message: "fail" });
+    await until(async () => (await router.getStatus(nextId)).status !== "running");
+    const failed = await router.getStatus(nextId);
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.blocked_reason, undefined);
+    assert.equal(failed.final_message, "Network unavailable");
+    assert.equal((await router.getOutput(nextId)).message, "Network unavailable");
   });
 }
 
@@ -207,8 +233,16 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   if (text === "finish") agents();
   if (text === "error") agents("a");
+  if (text === "denied") {
+    out({ type: "result", subtype: "success", is_error: true, result: "Permission denied for this operation" });
+    continue;
+  }
   if (text === "blocked") {
     process.stderr.write("Permission denied by sandbox policy", () => process.exit(1));
+    break;
+  }
+  if (text === "network") {
+    process.stderr.write("Permission denied on first attempt\\nConnection reset by peer\\n", () => process.exit(1));
     break;
   }
   if (text === "tests") out({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_type: "local_bash" }] });
@@ -233,10 +267,24 @@ for await (const line of createInterface({ input: process.stdin })) {
 
   const failed = await launch("error");
   await until(async () => (await adapter.getStatus(failed)).status !== "running");
+  assert.equal((await adapter.getStatus(failed)).status, "failed");
+  assert.equal((await adapter.getStatus(failed)).exit_code, 0);
+  const denied = await launch("denied");
+  await until(async () => (await adapter.getStatus(denied)).status !== "running");
+  const denial = await adapter.getStatus(denied);
+  assert.equal(denial.exit_code, 0);
+  assert.equal(denial.status, "blocked");
+  assert.match(String(denial.blocked_reason), /Permission denied/);
   const blocked = await launch("blocked");
   await until(async () => (await adapter.getStatus(blocked)).status !== "running");
   assert.equal((await adapter.getStatus(blocked)).status, "blocked");
   assert.match(String((await adapter.getStatus(blocked)).blocked_reason), /Permission denied/);
+  const network = await launch("network");
+  await until(async () => (await adapter.getStatus(network)).status !== "running");
+  const disconnected = await adapter.getStatus(network);
+  assert.equal(disconnected.status, "failed");
+  assert.equal(disconnected.final_message, "Connection reset by peer");
+  assert.equal(disconnected.blocked_reason, undefined);
   const longRunning = await launch("tests");
   await until(async () => (await adapter.getStatus(longRunning)).final_message === "1 tests");
   assert.equal((await adapter.cancel(longRunning)).status, "cancelled");
@@ -253,6 +301,10 @@ for await (const line of createInterface({ input: process.stdin })) {
   const { uuid, message } = JSON.parse(line);
   const text = message.content.at(-1).text;
   out({ type: "command_lifecycle", command_uuid: uuid, state: "queued" });
+  if (text === "discard") {
+    out({ type: "result", subtype: "error_during_execution", errors: ["Connection lost"] });
+    continue; // Discard the queued command and wait for EOF.
+  }
   if (text === "second") out({ type: "result", subtype: "success", result: "first" });
   out({ type: "command_lifecycle", command_uuid: uuid, state: "started" });
   if (text === "second") out({ type: "assistant", text: "working on second" });
@@ -268,6 +320,16 @@ for await (const line of createInterface({ input: process.stdin })) {
   await adapter.sendMessage(id, { message: "third" });
   await until(async () => (await adapter.getStatus(id)).status === "completed");
   assert.equal((await adapter.getStatus(id)).final_message, "all done");
+
+  const next = await adapter.startTask({ cwd, live_input: true, prompt: "first" }, { requestId: "next" });
+  const nextId = String(next.task_id);
+  t.after(async () => { await adapter.cancel(nextId); });
+  await adapter.sendMessage(nextId, { message: "discard" });
+  await until(async () => (await adapter.getStatus(nextId)).status !== "running");
+  const failed = await adapter.getStatus(nextId);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.exit_code, 0);
+  assert.equal(failed.final_message, "Connection lost");
 });
 
 test("Claude sidebar keeps scheduled turns live until the wakeup fires or is stopped", async (t) => {
