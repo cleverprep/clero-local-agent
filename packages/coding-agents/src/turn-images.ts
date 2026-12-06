@@ -359,13 +359,13 @@ export function codexImageArgs(paths: readonly string[]): string[] {
  * blocks, then the prompt text. The images travel inside the message, so
  * Claude sees them whatever its permission mode or tools.
  */
-export function claudeStreamJsonUserMessage(prompt: string, images: readonly TurnImage[]): string {
+export function claudeStreamJsonUserMessage(prompt: string, images: readonly TurnImage[], uuid?: string): string {
   const content: JsonValue[] = images.map(image => ({
     type: "image",
     source: { type: "base64", media_type: image.mimeType, data: image.data.toString("base64") }
   }));
   content.push({ type: "text", text: prompt });
-  return `${JSON.stringify({ type: "user", message: { role: "user", content } })}\n`;
+  return `${JSON.stringify({ type: "user", uuid, message: { role: "user", content } })}\n`;
 }
 
 /**

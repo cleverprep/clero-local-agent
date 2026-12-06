@@ -6,7 +6,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { ClaudeCodeAdapter, CodexCliAdapter, CodingAgentTools, type CodingAgentProvider } from "@clero-local-agent/coding-agents";
+import { AntigravityCliAdapter, ClaudeCodeAdapter, CodexCliAdapter, CodingAgentTools, CursorCliAdapter, type CodingAgentProvider } from "@clero-local-agent/coding-agents";
 import { WorkspacePolicy } from "@clero-local-agent/workspace";
 import { CodingAgentRouter } from "../src/daemon.ts";
 
@@ -108,6 +108,167 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
   });
 }
+
+for (const provider of ["claude-code", "codex", "cursor", "antigravity"] as const) {
+  test(provider + " keeps the sidebar open after a recoverable permission error", async (t) => {
+    const cwd = await mkdtemp(path.join(os.tmpdir(), "clero-live-recovery-"));
+    const command = path.join(cwd, "harness.mjs");
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    await writeFile(command, `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+import { readFileSync } from "node:fs";
+if (process.argv.includes("--help")) process.exit(0);
+const provider = ${JSON.stringify(provider)};
+const out = value => console.log(JSON.stringify(value));
+const warning = "Permission denied on first attempt. Trying another directory.";
+console.error("Operation not permitted");
+if (provider === "cursor" || provider === "antigravity") {
+  let prompt = process.argv.at(-1);
+  if (provider === "antigravity") {
+    prompt = "";
+    for await (const chunk of process.stdin) prompt += chunk;
+  }
+  const file = JSON.parse(prompt.match(/"[^"]*messages.jsonl"/)[0]);
+  out({ type: "assistant", text: warning });
+  const timer = setInterval(() => {
+    const line = readFileSync(file, "utf8").trim();
+    if (!line) return;
+    clearInterval(timer);
+    out({ type: "result", result: JSON.parse(line).text });
+  }, 10);
+} else {
+  for await (const line of createInterface({ input: process.stdin })) {
+    const msg = JSON.parse(line);
+    if (msg.type === "user") {
+      const text = msg.message.content.at(-1).text;
+      out(text === "start" ? { type: "assistant", text: warning } : { type: "result", subtype: "success", result: text });
+    }
+    if (msg.method === "initialize") out({ id: msg.id, result: {} });
+    if (msg.method === "thread/start") out({ id: msg.id, result: { thread: { id: "one" } } });
+    if (msg.method === "turn/start" || msg.method === "turn/steer") {
+      const start = msg.method === "turn/start";
+      out({ id: msg.id, result: start ? { turn: { id: "t" } } : { turnId: "t" } });
+      const text = start ? warning : msg.params.input.at(-1).text;
+      out({ method: "item/completed", params: { threadId: "one", item: { type: "agentMessage", text } } });
+      if (!start) out({ method: "turn/completed", params: { threadId: "one", turn: { id: "t", status: "completed" } } });
+    }
+  }
+}
+`, { mode: 0o700 });
+    const Adapter = { "claude-code": ClaudeCodeAdapter, codex: CodexCliAdapter, cursor: CursorCliAdapter, antigravity: AntigravityCliAdapter }[provider];
+    let sawWarning = false;
+    const router: CodingAgentRouter = new CodingAgentRouter({
+      resolveProjectDirectory: () => cwd, signature: () => command,
+      create: () => new Adapter({
+        command, workspacePolicy: new WorkspacePolicy({ allowedDirectories: [cwd] }),
+        onTaskEvent: (_, event) => {
+          if (event.type === "assistant" || event.type === "item.completed") sawWarning = true;
+        },
+        onTaskTerminal: task => router.taskFinished(task.task_id)
+      })
+    });
+    t.after(() => router.dispose());
+    router.configure(provider, [provider]);
+    const task = await router.startTask({ prompt: "start", cwd, session_key: sessionKey }, { requestId: "start" });
+    const id = String(task.task_id);
+    await until(async () => sawWarning || (await router.getStatus(id)).status !== "running");
+    assert.equal((await router.getStatus(id)).status, "running");
+    await router.sendMessage(id, { session_key: sessionKey, message: "Use the workspace" });
+    await until(async () => (await router.getStatus(id)).status !== "running");
+    const status = await router.getStatus(id);
+    assert.equal(status.status, "completed");
+    assert.equal(status.final_message, "Use the workspace");
+    assert.equal(status.blocked_reason, undefined);
+  });
+}
+
+test("Claude sidebar accepts input across background commands, agents and resumptions", async (t) => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "clero-claude-agents-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const command = path.join(cwd, "claude.mjs");
+  await writeFile(command, `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const out = event => console.log(JSON.stringify(event));
+const agents = (...ids) => out({
+  type: "system", subtype: "background_tasks_changed",
+  tasks: ids.map(task_id => ({ task_id, task_type: "local_agent" }))
+});
+let turn = 0;
+for await (const line of createInterface({ input: process.stdin })) {
+  const text = JSON.parse(line).message.content.at(-1).text;
+  if (text === "launch") agents("a", "b");
+  if (text === "any updates?") {
+    agents("b");
+    out({ type: "system", subtype: "background_tasks_changed", parent_tool_use_id: "child", tasks: [] });
+  }
+  if (text === "resume") {
+    agents();
+    agents("a");
+  }
+  if (text === "finish") agents();
+  if (text === "error") agents("a");
+  if (text === "blocked") {
+    process.stderr.write("Permission denied by sandbox policy", () => process.exit(1));
+    break;
+  }
+  if (text === "tests") out({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_type: "local_bash" }] });
+  out({ type: "result", subtype: "success", is_error: text === "error", result: ++turn + " " + text });
+}
+`, { mode: 0o700 });
+  const adapter = new ClaudeCodeAdapter({ command, workspacePolicy: new WorkspacePolicy({ allowedDirectories: [cwd] }) });
+  async function launch(prompt: string) {
+    const task = await adapter.startTask({ cwd, live_input: true, prompt }, { requestId: "start" });
+    const id = String(task.task_id);
+    t.after(async () => { await adapter.cancel(id); });
+    return id;
+  }
+
+  const id = await launch("launch");
+  for (const [reply, message] of [["1 launch", "any updates?"], ["2 any updates?", "resume"], ["3 resume", "tests"], ["4 tests", "finish"]]) {
+    await until(async () => (await adapter.getStatus(id)).final_message === reply);
+    assert.equal((await adapter.sendMessage(id, { message })).delivery, "stream");
+  }
+  await until(async () => (await adapter.getStatus(id)).status === "completed");
+  assert.equal((await adapter.getStatus(id)).final_message, "5 finish");
+
+  const failed = await launch("error");
+  await until(async () => (await adapter.getStatus(failed)).status !== "running");
+  const blocked = await launch("blocked");
+  await until(async () => (await adapter.getStatus(blocked)).status !== "running");
+  assert.equal((await adapter.getStatus(blocked)).status, "blocked");
+  assert.match(String((await adapter.getStatus(blocked)).blocked_reason), /Permission denied/);
+  const longRunning = await launch("tests");
+  await until(async () => (await adapter.getStatus(longRunning)).final_message === "1 tests");
+  assert.equal((await adapter.cancel(longRunning)).status, "cancelled");
+});
+
+test("Claude keeps input open when a follow-up is queued across a result", async (t) => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "clero-claude-queue-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const command = path.join(cwd, "claude.mjs");
+  await writeFile(command, `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const out = event => console.log(JSON.stringify(event));
+for await (const line of createInterface({ input: process.stdin })) {
+  const { uuid, message } = JSON.parse(line);
+  const text = message.content.at(-1).text;
+  out({ type: "command_lifecycle", command_uuid: uuid, state: "queued" });
+  if (text === "second") out({ type: "result", subtype: "success", result: "first" });
+  out({ type: "command_lifecycle", command_uuid: uuid, state: "started" });
+  if (text === "second") out({ type: "assistant", text: "working on second" });
+  if (text === "third") out({ type: "result", subtype: "success", result: "all done" });
+}
+`, { mode: 0o700 });
+  const adapter = new ClaudeCodeAdapter({ command, workspacePolicy: new WorkspacePolicy({ allowedDirectories: [cwd] }) });
+  const task = await adapter.startTask({ cwd, live_input: true, prompt: "first" }, { requestId: "start" });
+  const id = String(task.task_id);
+  t.after(async () => { await adapter.cancel(id); });
+  await adapter.sendMessage(id, { message: "second" });
+  await until(async () => (await adapter.getStatus(id)).final_message === "working on second");
+  await adapter.sendMessage(id, { message: "third" });
+  await until(async () => (await adapter.getStatus(id)).status === "completed");
+  assert.equal((await adapter.getStatus(id)).final_message, "all done");
+});
 
 test("Claude sidebar keeps scheduled turns live until the wakeup fires or is stopped", async (t) => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "clero-claude-wakeup-"));
