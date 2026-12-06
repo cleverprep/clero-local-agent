@@ -1,0 +1,5 @@
+{
+  "name": "clero-sidebar-input",
+  "version": "1.0.0",
+  "description": "Pass messages from the Clero task sidebar to its running harness."
+}

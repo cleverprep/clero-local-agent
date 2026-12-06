@@ -1,6 +1,7 @@
 import { lstat, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { RUN_INBOX_PREFIX, inboxOwnerHasExited } from "./live-input.ts";
 import { ToolExecutionError } from "@clero-local-agent/mcp-runtime";
 import {
   CODING_TURN_IMAGE_MAX_BASE64_LENGTH,
@@ -294,11 +295,8 @@ export class TurnImageStore {
 }
 
 /**
- * Removes per-turn image directories a crash or a killed daemon left behind:
- * entries of `baseDirectory` named with TURN_IMAGE_DIRECTORY_PREFIX that are
- * real directories (not links), owned by this user on POSIX, and older than
- * `maxAgeMs` (younger ones may belong to a turn another Connector on this
- * computer is running). Returns how many were removed; never throws.
+ * Remove old per-turn image directories and inboxes whose owning process has exited.
+ * Only real directories owned by this user (on POSIX) qualify. Return the removal count.
  */
 export async function sweepStaleTurnImageDirectories(options: {
   baseDirectory?: string;
@@ -317,13 +315,15 @@ export async function sweepStaleTurnImageDirectories(options: {
   const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
   let removed = 0;
   for (const entry of entries) {
-    if (!entry.startsWith(TURN_IMAGE_DIRECTORY_PREFIX)) continue;
+    const inbox = entry.startsWith(RUN_INBOX_PREFIX);
+    if (!entry.startsWith(TURN_IMAGE_DIRECTORY_PREFIX) && !inbox) continue;
     const directory = path.join(baseDirectory, entry);
     try {
       const info = await lstat(directory);
       if (!info.isDirectory() || info.isSymbolicLink()) continue;
       if (uid !== undefined && info.uid !== uid) continue;
       if (now - info.mtimeMs < maxAgeMs) continue;
+      if (inbox && !inboxOwnerHasExited(entry)) continue;
       await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
       removed += 1;
     } catch {
@@ -406,7 +406,7 @@ function redactImageValue(value: JsonValue, depth: number): { value: JsonValue; 
       changed = true;
       continue;
     }
-    if (key === "image_url" && typeof item === "string" && /^data:/i.test(item)) {
+    if ((key === "image_url" || (key === "url" && value.type === "image")) && typeof item === "string" && /^data:/i.test(item)) {
       out[key] = "[image bytes omitted]";
       changed = true;
       continue;

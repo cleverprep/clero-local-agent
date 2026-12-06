@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -312,6 +313,20 @@ test("the start-up sweep removes only this user's image directories older than a
   assert.equal(await sweepStaleTurnImageDirectories({ baseDirectory: path.join(base, "missing") }), 0);
 });
 
+test("the sweep preserves active and ownerless inboxes and removes an exited owner's inbox", async (t) => {
+  const base = await mkdtemp(path.join(os.tmpdir(), "clero-inbox-sweep-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const exited = spawnSync(process.execPath, ["-e", ""]);
+  assert.equal(exited.status, 0);
+  const active = await mkdtemp(path.join(base, `clero-run-inbox-${process.pid}-`));
+  const orphan = await mkdtemp(path.join(base, `clero-run-inbox-${exited.pid}-`));
+  const legacy = await mkdtemp(path.join(base, "clero-run-inbox-"));
+  assert.equal(await sweepStaleTurnImageDirectories({ baseDirectory: base, now: Date.now() + 2 * 86400000 }), 1);
+  assert.ok(existsSync(active));
+  assert.ok(existsSync(legacy));
+  assert.equal(existsSync(orphan), false);
+});
+
 // ---------------------------------------------------------------- Claude message, redaction, schema
 
 test("Claude receives the images as base64 blocks before the prompt in one stream-json user message", () => {
@@ -558,7 +573,7 @@ test("Codex refuses invalid images before running anything", { skip: !POSIX }, a
   assert.deepEqual(await readdir(runs), []);
 });
 
-test("Codex removes the image files when its CLI arguments refuse the turn", { skip: !POSIX }, async (t) => {
+test("Codex rejects invalid effort and ephemeral live resumes before staging images or spawning", { skip: !POSIX }, async (t) => {
   const workspace = await realpath(await mkdtemp(path.join(os.tmpdir(), "clero-images-test-")));
   t.after(() => rm(workspace, { recursive: true, force: true }));
   const { command, runs } = await fakeHarness(workspace, "codex", []);
@@ -574,10 +589,14 @@ test("Codex removes the image files when its CLI arguments refuse the turn", { s
   });
   assert.equal(os.tmpdir(), temp);
   // The shared schema allows "max"; Codex does not take it.
-  await assert.rejects(
-    adapter.startTask({ prompt: "x", cwd: workspace, reasoning_effort: "max", images: [image("a.png", "image/png", PNG)] }, { requestId: "r", taskId: "t" }),
-    /reasoning_effort must be one of/
-  );
+  const args = { prompt: "x", cwd: workspace, images: [image("a.png", "image/png", PNG)] };
+  const context = { requestId: "r", taskId: "t" };
+  for (const live_input of [false, true]) {
+    await assert.rejects(adapter.startTask({ ...args, reasoning_effort: "max", live_input }, context), /reasoning_effort must be one of/);
+  }
+  await assert.rejects(adapter.startTask({
+    ...args, live_input: true, continue_session: true, provider_session_id: "previous", ephemeral: true
+  }, context), /cannot resume a sidebar session in ephemeral mode/);
   assert.deepEqual(await readdir(temp), []);
   assert.deepEqual(await readdir(runs), []);
 });

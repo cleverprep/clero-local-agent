@@ -1,13 +1,16 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants as fsConstants, statSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { existsSync, accessSync, constants as fsConstants, statSync } from "node:fs";
+import { mkdir, writeFile, readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { ApprovalProvider } from "@clero-local-agent/approvals";
 import { ToolExecutionError, type ToolDefinition, type ToolExecutionContext } from "@clero-local-agent/mcp-runtime";
 import { isJsonObject, type JsonObject, type JsonValue } from "@clero-local-agent/protocol";
 import type { WorkspacePolicy } from "@clero-local-agent/workspace";
+import { CodexLiveTurn } from "./codex-live-turn.ts";
+import { isAgentRunCall } from "./open-in-app.ts";
 import { harnessEnvironment, harnessLookupEnvironment, isAppBundleHarnessDirectory } from "./harness-path.ts";
 import {
   TurnImageStore,
@@ -21,6 +24,9 @@ import {
   type TurnImage,
   type TurnImageSummary
 } from "./turn-images.ts";
+
+const sidebarPlugin = fileURLToPath(new URL("./sidebar-input-plugin/", import.meta.url));
+const sidebarHook = path.join(sidebarPlugin, "hooks", "read-input.mjs");
 
 export type CodingTaskStatus = "running" | "completed" | "failed" | "blocked" | "cancelled";
 export type CodingAgentProvider = "codex" | "claude-code" | "antigravity" | "cursor";
@@ -362,6 +368,7 @@ export interface CodingAgentAdapter {
   getStatus(taskId: string): Promise<JsonObject>;
   getOutput(taskId: string, args?: JsonObject): Promise<JsonObject>;
   cancel(taskId: string): Promise<JsonObject>;
+  sendMessage?(taskId: string, args: JsonObject): Promise<JsonObject>;
   dispose?(): Promise<void>;
 }
 
@@ -395,6 +402,19 @@ export class CodingAgentTools {
         handler: (args) => this.adapter.cancel(requiredString(args, "task_id"))
       }
     ];
+  }
+
+  sidebarInputDefinition(): ToolDefinition {
+    return {
+      name: "coding_agent.send_message",
+      description: "Deliver user input to an existing sidebar run on this computer.",
+      handler: (args, context) => {
+        if (isAgentRunCall(context) || !this.adapter.sendMessage) {
+          throw new ToolExecutionError("approval_denied", "Only the sidebar can message a running harness.");
+        }
+        return this.adapter.sendMessage(requiredString(args, "task_id"), args);
+      }
+    };
   }
 }
 
@@ -476,6 +496,7 @@ export type CursorCliAdapterOptions = {
 };
 
 type StoredCodingTask = CodingTask & {
+  liveCodex?: CodexLiveTurn;
   process: ChildProcessWithoutNullStreams | null;
   events: CodingTaskEvent[];
   nextEventIndex: number;
@@ -552,20 +573,24 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     await ensureExistingDirectory(cwd);
     const gitBranch = await gitBranchFromDirectory(cwd);
     const sandbox = effectiveSandbox(args, this.options.defaultSandbox);
-    const approval = await this.ensureSandboxApproval(sandbox, cwd, promptWithImagesNote(prompt, images));
+    const reasoningEffort = reasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort;
     const sessionPlan = codingSessionPlan(args, context, cwd, this.sessions);
+    if (args.live_input === true && sessionPlan.resumed && args.ephemeral === true) {
+      throw new ToolExecutionError("invalid_arguments", "Codex cannot resume a sidebar session in ephemeral mode. Start a new ephemeral session.");
+    }
+    const approval = await this.ensureSandboxApproval(sandbox, cwd, promptWithImagesNote(prompt, images));
     const taskId = `codex_${randomUUID()}`;
     const imageFiles = await this.turnImages.write(taskId, images);
-    // Whatever refuses the turn from here on (image paths, CLI arguments such as
-    // an effort Codex does not take, spawn) removes the image files first.
+    // Release staged images if argument construction or spawn fails.
     let cliArgs: string[];
     let child: ChildProcessWithoutNullStreams;
     try {
-      cliArgs = this.codexExecArgs(
+      cliArgs = args.live_input === true ? ["app-server"] : this.codexExecArgs(
         args,
         cwd,
         sandbox,
         sessionPlan,
+        reasoningEffort,
         gitBranch === undefined,
         codexImageArgs(imageFiles?.paths ?? [])
       );
@@ -589,7 +614,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       git_branch: gitBranch,
       sandbox,
       model: optionalString(args, "model") ?? this.options.defaultModel,
-      reasoning_effort: reasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort,
+      reasoning_effort: reasoningEffort,
       approval_required: approval.required,
       approved: approval.approved,
       approval_reason: approval.reason,
@@ -632,9 +657,20 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       ...(task.images ? { images: task.images as unknown as JsonValue } : {})
     });
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      this.handleStdoutChunk(task, chunk.toString("utf8"));
-    });
+    if (args.live_input === true) {
+      task.liveCodex = new CodexLiveTurn(child, rawEvent => {
+        const event = redactHarnessEventImages(rawEvent);
+        task.stdout = appendBounded(task.stdout, JSON.stringify(event) + "\n", this.maxOutputBytes);
+        this.handleCodexEvent(task, event);
+        if (event.type === "turn.failed" && isJsonObject(event.error)) {
+          const message = String(event.error.message);
+          task.stderr = appendBounded(task.stderr, message, this.maxOutputBytes);
+          task.output = appendBounded(task.output, message, this.maxOutputBytes);
+        }
+      });
+    } else {
+      child.stdout.on("data", (chunk: Buffer) => this.handleStdoutChunk(task, chunk.toString("utf8")));
+    }
     child.stderr.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8");
       task.stderr = appendBounded(task.stderr, text, this.maxOutputBytes);
@@ -657,9 +693,9 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       this.flushStdoutBuffer(task);
       task.exit_code = code;
       if (task.status !== "cancelled") {
-        task.status = this.statusFromExit(task, code);
+        task.status = this.statusFromExit(task, task.liveCodex?.failed ? 1 : code);
       }
-      if (task.status === "failed" && code !== 0 && task.resumed_session && task.stderr.includes("already has an active writer")) {
+      if (task.status === "failed" && task.resumed_session && task.stderr.includes("already has an active writer")) {
         task.failure_code = "session_in_use";
       }
       task.finished_at = new Date().toISOString();
@@ -672,8 +708,29 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     });
 
     child.stdin.on("error", () => undefined);
-    child.stdin.end(prompt);
+    if (task.liveCodex) {
+      const input: JsonValue[] = (imageFiles?.paths ?? []).map(imagePath => ({ type: "localImage", path: imagePath }));
+      input.push({ type: "text", text: prompt, text_elements: [] });
+      task.liveCodex.start({
+        cwd, sandbox, approvalPolicy: "never",
+        ...(task.model ? { model: task.model } : {}),
+        ...(args.ephemeral === true ? { ephemeral: true } : {})
+      }, sessionPlan.providerSessionId, input, task.reasoning_effort);
+    } else {
+      child.stdin.end(prompt);
+    }
     return this.publicTask(task);
+  }
+
+  async sendMessage(taskId: string, args: JsonObject): Promise<JsonObject> {
+    const task = this.requireTask(taskId);
+    if (!task.liveCodex || task.status !== "running") throw new Error("This Codex run cannot take live input.");
+    const input: JsonValue[] = parseTurnImages(args).map(image => ({
+      type: "image", url: "data:" + image.mimeType + ";base64," + image.data.toString("base64")
+    }));
+    input.push({ type: "text", text: String(args.message ?? ""), text_elements: [] });
+    await task.liveCodex.send(input);
+    return { delivery: "stream" };
   }
 
   async dispose(): Promise<void> {
@@ -712,6 +769,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     cwd: string,
     sandbox: CodexSandbox,
     sessionPlan: CodingSessionPlan,
+    reasoningEffort: CodexReasoningEffort | undefined,
     workspaceNeedsGitCheckBypass: boolean,
     imageArgs: string[] = []
   ): string[] {
@@ -721,7 +779,6 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       if (model) {
         cliArgs.push("--model", model);
       }
-      const reasoningEffort = reasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort;
       if (reasoningEffort) {
         cliArgs.push("--config", `model_reasoning_effort=${JSON.stringify(reasoningEffort)}`);
       }
@@ -740,7 +797,6 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     if (model) {
       cliArgs.push("--model", model);
     }
-    const reasoningEffort = reasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort;
     if (reasoningEffort) {
       cliArgs.push("--config", `model_reasoning_effort=${JSON.stringify(reasoningEffort)}`);
     }
@@ -1057,7 +1113,9 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
       antigravityReasoningEffortArg(args, "reasoning_effort") ?? (runModel ? undefined : this.options.defaultReasoningEffort)
     );
     const cliArgs = this.antigravityArgs(sandbox, sessionPlan, model, reasoningEffort);
-    const child = this.spawnAntigravityProcess(cliArgs, cwd);
+    const sidebarUrl = optionalString(args, "live_hook_url");
+    if (sidebarUrl) await ensureAntigravitySidebarHook().catch(() => undefined);
+    const child = this.spawnAntigravityProcess(cliArgs, cwd, sidebarUrl);
 
     const task: StoredCodingTask = {
       task_id: taskId,
@@ -1228,12 +1286,13 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
     return cliArgs;
   }
 
-  private spawnAntigravityProcess(cliArgs: string[], cwd: string): ChildProcessWithoutNullStreams {
+  private spawnAntigravityProcess(cliArgs: string[], cwd: string, sidebarUrl?: string): ChildProcessWithoutNullStreams {
     return spawn(harnessSpawnCommand(this.command),cliArgs, {
       cwd,
       stdio: "pipe",
       env: {
         ...harnessEnvironment(),
+        CLERO_SIDEBAR_INPUT_URL: sidebarUrl ?? "",
         CI: process.env.CI ?? "1",
         TERM: process.env.TERM ?? "dumb",
         NO_COLOR: process.env.NO_COLOR ?? "1"
@@ -1540,7 +1599,11 @@ export class CursorCliAdapter implements CodingAgentAdapter {
     const taskId = `cursor_${randomUUID()}`;
     const model = optionalString(args, "model") ?? this.options.defaultModel;
     const cliArgs = this.cursorArgs(prompt, cwd, sandbox, model, sessionPlan);
-    const child = this.spawnCursorProcess(cliArgs, cwd);
+    const sidebarUrl = optionalString(args, "live_hook_url");
+    if (sidebarUrl && existsSync(sidebarHook) && await this.supportsSidebarPlugin()) {
+      cliArgs.unshift("--plugin-dir", sidebarPlugin);
+    }
+    const child = this.spawnCursorProcess(cliArgs, cwd, sidebarUrl);
 
     const task: StoredCodingTask = {
       task_id: taskId,
@@ -1682,12 +1745,23 @@ export class CursorCliAdapter implements CodingAgentAdapter {
     return cliArgs;
   }
 
-  private spawnCursorProcess(cliArgs: string[], cwd: string): ChildProcessWithoutNullStreams {
+  private pluginSupport?: Promise<boolean>;
+  private supportsSidebarPlugin(): Promise<boolean> {
+    this.pluginSupport ??= new Promise(resolve => {
+      execFile(harnessSpawnCommand(this.command), ["--help"], { timeout: 3000, windowsHide: true, env: harnessEnvironment() },
+        (error, stdout) => resolve(!error && /(?:^|\s)--plugin-dir(?:\s|=|$)/m.test(stdout)));
+    });
+    return this.pluginSupport;
+  }
+
+  private spawnCursorProcess(cliArgs: string[], cwd: string, sidebarUrl?: string): ChildProcessWithoutNullStreams {
     return spawn(harnessSpawnCommand(this.command),cliArgs, {
       cwd,
       stdio: "pipe",
       env: {
         ...harnessEnvironment(),
+        CLERO_SIDEBAR_INPUT_URL: sidebarUrl ?? "",
+        ...(sidebarUrl ? { PATH: path.dirname(process.execPath) + path.delimiter + (harnessEnvironment().PATH ?? "") } : {}),
         CI: process.env.CI ?? "1",
         TERM: process.env.TERM ?? "dumb",
         NO_COLOR: process.env.NO_COLOR ?? "1"
@@ -2036,7 +2110,8 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     const model = optionalString(args, "model") ?? this.options.defaultModel;
     const reasoningEffort =
       claudeReasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort;
-    const cliArgs = this.claudeArgs(permissionMode, model, reasoningEffort, sessionPlan, images.length > 0);
+    const liveInput = args.live_input === true;
+    const cliArgs = this.claudeArgs(permissionMode, model, reasoningEffort, sessionPlan, liveInput || images.length > 0);
     const env = harnessEnvironment();
     // In print mode, let background workers finish even when the parent is idle overnight.
     env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS ??= "0";
@@ -2134,8 +2209,23 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     });
 
     child.stdin.on("error", () => undefined);
-    child.stdin.end(images.length > 0 ? claudeStreamJsonUserMessage(prompt, images) : prompt);
+    if (liveInput) {
+      child.stdin.write(claudeStreamJsonUserMessage(prompt, images));
+    } else {
+      child.stdin.end(images.length > 0 ? claudeStreamJsonUserMessage(prompt, images) : prompt);
+    }
     return this.publicTask(task);
+  }
+
+  async sendMessage(taskId: string, args: JsonObject): Promise<JsonObject> {
+    const task = this.requireTask(taskId);
+    const input = task.process?.stdin;
+    if (task.status !== "running" || !input?.writable || input.writableEnded) {
+      throw new ToolExecutionError("tool_failed", "Claude Code has finished taking input for this run.");
+    }
+    const message = claudeStreamJsonUserMessage(String(args.message ?? ""), parseTurnImages(args));
+    await new Promise<void>((resolve, reject) => input.write(message, error => error ? reject(error) : resolve()));
+    return { delivery: "stream" };
   }
 
   async getStatus(taskId: string): Promise<JsonObject> {
@@ -2314,6 +2404,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       ...(actions.length > 0 ? { actions } : {})
     });
 
+    if (type === "result" && !event.parent_tool_use_id && task.process && !task.process.stdin.writableEnded) task.process.stdin.end();
     const text = claudeTextFromEvent(event);
     if (text) {
       task.final_message = text;
@@ -3432,5 +3523,17 @@ function appendBounded(current: string, addition: string, maxBytes: number): str
 export * from "./detection.ts";
 export * from "./harness-path.ts";
 export * from "./turn-images.ts";
+export { UnconfirmedSteerError } from "./codex-live-turn.ts";
 export * from "./open-in-app.ts";
 export * from "./start-in-app.ts";
+
+
+async function ensureAntigravitySidebarHook(): Promise<void> {
+  if (!existsSync(sidebarHook)) return;
+  const directory = path.join(os.homedir(), ".gemini", "config", "plugins", "clero-sidebar-input");
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const quote = (value: string) => "'" + value.replace(/'/g, `'"'"'`) + "'";
+  const hook = { type: "command", command: quote(process.execPath) + " " + quote(sidebarHook), timeout: 3 };
+  await writeFile(path.join(directory, "plugin.json"), JSON.stringify({ name: "clero-sidebar-input" }));
+  await writeFile(path.join(directory, "hooks.json"), JSON.stringify({ "clero-sidebar-input": { PreInvocation: [hook] } }));
+}
