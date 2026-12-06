@@ -644,6 +644,40 @@ test("approval previews keep the prompt visible however long the image names are
   assert.equal(requests[shortRequests]!.prompt_preview, `[1 image attached: shot.png]\n${prompt}`);
 });
 
+test("Claude waits indefinitely for background workers by default and honors a configured ceiling", { skip: !POSIX }, async (t) => {
+  const workspace = await realpath(await mkdtemp(path.join(os.tmpdir(), "clero-claude-wait-")));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const command = path.join(workspace, "claude");
+  await writeFile(command, `#!/bin/sh
+printf '{"type":"result","result":"%s"}\\n' "$CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
+if [ "$CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS" = "0" ]; then exec sleep 60; fi
+`, { mode: 0o755 });
+  const adapter = new ClaudeCodeAdapter({ workspacePolicy: new WorkspacePolicy({ allowedDirectories: [workspace] }), command });
+  const key = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
+  const original = process.env[key];
+  t.after(() => {
+    if (original === undefined) delete process.env[key];
+    else process.env[key] = original;
+  });
+  delete process.env[key];
+  const args = { prompt: "delegate", cwd: workspace };
+  const task = await adapter.startTask(args, { requestId: "default" });
+  const taskId = String(task.task_id);
+  t.after(async () => { await adapter.cancel(taskId); });
+  let status = await adapter.getStatus(taskId);
+  for (let attempt = 0; attempt < 200 && status.final_message == null; attempt++) {
+    await delay(25);
+    status = await adapter.getStatus(taskId);
+  }
+  assert.equal(status.final_message, "0");
+  assert.equal(status.status, "running");
+  assert.equal((await adapter.cancel(taskId)).status, "cancelled");
+
+  process.env[key] = "7200000";
+  const custom = await adapter.startTask(args, { requestId: "custom" });
+  assert.equal((await waitForEnd(adapter, String(custom.task_id))).final_message, "7200000");
+});
+
 test("Claude Code gets the images in a stream-json stdin message on a first turn and on resume", { skip: !POSIX }, async (t) => {
   const workspace = await realpath(await mkdtemp(path.join(os.tmpdir(), "clero-images-test-")));
   t.after(() => rm(workspace, { recursive: true, force: true }));
