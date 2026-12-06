@@ -497,6 +497,7 @@ export type CursorCliAdapterOptions = {
 
 type StoredCodingTask = CodingTask & {
   liveCodex?: CodexLiveTurn;
+  claudeWakeupAt?: number;
   process: ChildProcessWithoutNullStreams | null;
   events: CodingTaskEvent[];
   nextEventIndex: number;
@@ -2404,7 +2405,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       ...(actions.length > 0 ? { actions } : {})
     });
 
-    if (type === "result" && !event.parent_tool_use_id && task.process && !task.process.stdin.writableEnded) task.process.stdin.end();
+    if (!event.parent_tool_use_id) this.updateLiveInput(task, event, actions);
     const text = claudeTextFromEvent(event);
     if (text) {
       task.final_message = text;
@@ -2424,6 +2425,29 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     if (blockedReason) {
       this.markTaskBlocked(task, blockedReason);
     }
+  }
+
+  private updateLiveInput(task: StoredCodingTask, event: JsonObject, actions: CodingTaskAction[]): void {
+    const input = task.process?.stdin;
+    if (!input?.writable || input.writableEnded) return;
+
+    // Claude emits a result for each turn. Closing stdin also cancels its native
+    // wakeup, even when the scheduling tool just reported success.
+    const result = event.tool_use_result;
+    if (isJsonObject(result) && actions.some(action => action.name === "ScheduleWakeup" && action.success)) {
+      if (result.stopped === true) {
+        delete task.claudeWakeupAt;
+      } else if (typeof result.scheduledFor === "number" && result.scheduledFor > 0) {
+        task.claudeWakeupAt = result.scheduledFor;
+      }
+    }
+    if (event.type === "command_lifecycle" && event.state === "started" &&
+        event.wakeup_source === "loop_wakeup" && event.scheduled_for === task.claudeWakeupAt) {
+      delete task.claudeWakeupAt;
+    }
+    if (event.type !== "result") return;
+    if (task.claudeWakeupAt && event.subtype === "success" && !event.is_error) return;
+    input.end();
   }
 
   private statusFromExit(task: StoredCodingTask, code: number | null): CodingTaskStatus {

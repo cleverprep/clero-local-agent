@@ -109,6 +109,66 @@ for await (const line of createInterface({ input: process.stdin })) {
   });
 }
 
+test("Claude sidebar keeps scheduled turns live until the wakeup fires or is stopped", async (t) => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "clero-claude-wakeup-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const command = path.join(cwd, "claude.mjs");
+  await writeFile(command, `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const out = event => console.log(JSON.stringify(event));
+const wakeup = (id, result, parent = null, failed = false) => {
+  const tool = { type: "tool_use", id, name: "ScheduleWakeup", input: {} };
+  const response = { type: "tool_result", tool_use_id: id, is_error: failed };
+  out({ type: "assistant", parent_tool_use_id: parent, message: { content: [tool] } });
+  out({ type: "user", parent_tool_use_id: parent, message: { content: [response] }, tool_use_result: result });
+};
+const start = scheduled_for => out({ type: "command_lifecycle", state: "started", wakeup_source: "loop_wakeup", scheduled_for });
+const first = Date.now() + 60000;
+for await (const line of createInterface({ input: process.stdin })) {
+  const text = JSON.parse(line).message.content.at(-1).text;
+  if (text === "schedule") wakeup("one", { scheduledFor: first });
+  if (text === "again") {
+    start(first);
+    wakeup("two", { scheduledFor: first + 60000 });
+  }
+  if (text === "finish") start(first + 60000);
+  if (text === "stop") wakeup("stop", { stopped: true, scheduledFor: 0 });
+  if (text === "child") wakeup("nested", { scheduledFor: first }, "worker");
+  if (text === "failed") wakeup("failed", { scheduledFor: first }, null, true);
+  out({ type: "result", subtype: "success", result: text });
+}
+`, { mode: 0o700 });
+  const adapter = new ClaudeCodeAdapter({ command, workspacePolicy: new WorkspacePolicy({ allowedDirectories: [cwd] }) });
+  async function launch(prompt: string) {
+    const task = await adapter.startTask({ cwd, live_input: true, prompt }, { requestId: "start" });
+    const id = String(task.task_id);
+    t.after(async () => { await adapter.cancel(id); });
+    return id;
+  }
+
+  const id = await launch("schedule");
+  for (const [reply, message] of [["schedule", "check progress"], ["check progress", "again"], ["again", "finish"]]) {
+    await until(async () => (await adapter.getStatus(id)).final_message === reply);
+    assert.equal((await adapter.getStatus(id)).status, "running");
+    await adapter.sendMessage(id, { message });
+  }
+  await until(async () => (await adapter.getStatus(id)).status === "completed");
+  assert.equal((await adapter.getStatus(id)).final_message, "finish");
+
+  const stopped = await launch("schedule");
+  await until(async () => (await adapter.getStatus(stopped)).final_message === "schedule");
+  await adapter.sendMessage(stopped, { message: "stop" });
+  await until(async () => (await adapter.getStatus(stopped)).status === "completed");
+
+  const cancelled = await launch("schedule");
+  await until(async () => (await adapter.getStatus(cancelled)).final_message === "schedule");
+  assert.equal((await adapter.cancel(cancelled)).status, "cancelled");
+  for (const prompt of ["child", "failed"]) {
+    const other = await launch(prompt);
+    await until(async () => (await adapter.getStatus(other)).status === "completed");
+  }
+});
+
 for (const provider of ["antigravity", "cursor"] as CodingAgentProvider[]) {
   test(provider + " exposes input to the active run and isolates other sessions", async () => {
     let prompt = "";
