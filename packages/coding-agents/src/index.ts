@@ -496,8 +496,15 @@ export type CursorCliAdapterOptions = {
 };
 
 type StoredCodingTask = CodingTask & {
+  liveInput: boolean;
+  terminalError?: string;
   liveCodex?: CodexLiveTurn;
-  claudeWakeupAt?: number;
+  claudeInput?: {
+    pending: Set<string>;
+    tracksCommands: boolean;
+    hasBackgroundTasks: boolean;
+    wakeupAt?: number;
+  };
   process: ChildProcessWithoutNullStreams | null;
   events: CodingTaskEvent[];
   nextEventIndex: number;
@@ -607,6 +614,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     }
 
     const task: StoredCodingTask = {
+      liveInput: args.live_input === true,
       task_id: taskId,
       request_id: context.requestId,
       provider: "codex",
@@ -694,7 +702,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       this.flushStdoutBuffer(task);
       task.exit_code = code;
       if (task.status !== "cancelled") {
-        task.status = this.statusFromExit(task, task.liveCodex?.failed ? 1 : code);
+        task.status = statusFromExit(task, task.liveCodex?.failed ? 1 : code, "Codex");
       }
       if (task.status === "failed" && task.resumed_session && task.stderr.includes("already has an active writer")) {
         task.failure_code = "session_in_use";
@@ -934,6 +942,10 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       this.handleCompletedItem(task, event.item);
     }
 
+    if (task.liveInput) {
+      task.terminalError ??= terminalErrorFromEvent(event);
+      return;
+    }
     const blockedReason = blockedReasonFromEvent(event);
     if (blockedReason) {
       this.markTaskBlocked(task, blockedReason);
@@ -954,20 +966,8 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     }
   }
 
-  private statusFromExit(task: StoredCodingTask, code: number | null): CodingTaskStatus {
-    if (task.blocked_reason || looksApprovalOrSandboxBlocked(task.output) || looksApprovalOrSandboxBlocked(task.stderr)) {
-      task.blocked_reason ??= "Codex task stopped because approval, sandbox, or permission policy blocked progress.";
-      return "blocked";
-    }
-
-    if (code === 0) {
-      return "completed";
-    }
-
-    return "failed";
-  }
-
   private markBlockedFromText(task: StoredCodingTask, text: string): void {
+    if (task.liveInput) return;
     const blockedReason = blockedReasonFromText(text);
     if (blockedReason) {
       this.markTaskBlocked(task, blockedReason);
@@ -1119,6 +1119,7 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
     const child = this.spawnAntigravityProcess(cliArgs, cwd, sidebarUrl);
 
     const task: StoredCodingTask = {
+      liveInput: args.live_input === true,
       task_id: taskId,
       request_id: context.requestId,
       provider: "antigravity",
@@ -1201,7 +1202,7 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
     this.flushStdoutBuffer(task);
     task.exit_code = code;
     if (task.status !== "cancelled") {
-      task.status = this.statusFromExit(task, code);
+      task.status = statusFromExit(task, code, "Antigravity");
     }
     task.finished_at = new Date().toISOString();
     task.process = null;
@@ -1434,26 +1435,18 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
       rememberCodingSession(this.sessions, task, conversationId);
     }
 
+    if (task.liveInput) {
+      task.terminalError ??= terminalErrorFromEvent(event);
+      return;
+    }
     const blockedReason = blockedReasonFromEvent(event);
     if (blockedReason) {
       this.markTaskBlocked(task, blockedReason);
     }
   }
 
-  private statusFromExit(task: StoredCodingTask, code: number | null): CodingTaskStatus {
-    if (task.blocked_reason || looksApprovalOrSandboxBlocked(task.output) || looksApprovalOrSandboxBlocked(task.stderr)) {
-      task.blocked_reason ??= "Antigravity task stopped because approval, sandbox, or permission policy blocked progress.";
-      return "blocked";
-    }
-
-    if (code === 0) {
-      return "completed";
-    }
-
-    return "failed";
-  }
-
   private markBlockedFromText(task: StoredCodingTask, text: string): void {
+    if (task.liveInput) return;
     const blockedReason = blockedReasonFromText(text);
     if (blockedReason) {
       this.markTaskBlocked(task, blockedReason);
@@ -1607,6 +1600,7 @@ export class CursorCliAdapter implements CodingAgentAdapter {
     const child = this.spawnCursorProcess(cliArgs, cwd, sidebarUrl);
 
     const task: StoredCodingTask = {
+      liveInput: args.live_input === true,
       task_id: taskId,
       request_id: context.requestId,
       provider: "cursor",
@@ -1681,7 +1675,7 @@ export class CursorCliAdapter implements CodingAgentAdapter {
       this.flushStdoutBuffer(task);
       task.exit_code = code;
       if (task.status !== "cancelled") {
-        task.status = this.statusFromExit(task, code);
+        task.status = statusFromExit(task, code, "Cursor");
       }
       task.finished_at = new Date().toISOString();
       task.process = null;
@@ -1932,6 +1926,10 @@ export class CursorCliAdapter implements CodingAgentAdapter {
       rememberCodingSession(this.sessions, task, chatId);
     }
 
+    if (task.liveInput) {
+      task.terminalError ??= terminalErrorFromEvent(event);
+      return;
+    }
     const blockedReason = blockedReasonFromEvent(event);
     if (blockedReason) {
       this.markTaskBlocked(task, blockedReason);
@@ -1960,20 +1958,8 @@ export class CursorCliAdapter implements CodingAgentAdapter {
     task.cursorLastAssistantHadModelCallId = hasModelCallId;
   }
 
-  private statusFromExit(task: StoredCodingTask, code: number | null): CodingTaskStatus {
-    if (task.blocked_reason || looksApprovalOrSandboxBlocked(task.output) || looksApprovalOrSandboxBlocked(task.stderr)) {
-      task.blocked_reason ??= "Cursor task stopped because approval, sandbox, or permission policy blocked progress.";
-      return "blocked";
-    }
-
-    if (code === 0) {
-      return "completed";
-    }
-
-    return "failed";
-  }
-
   private markBlockedFromText(task: StoredCodingTask, text: string): void {
+    if (task.liveInput) return;
     const blockedReason = blockedReasonFromText(text);
     if (blockedReason) {
       this.markTaskBlocked(task, blockedReason);
@@ -2124,6 +2110,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     });
 
     const task: StoredCodingTask = {
+      liveInput: args.live_input === true,
       task_id: taskId,
       request_id: context.requestId,
       provider: "claude-code",
@@ -2198,7 +2185,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       this.flushStdoutBuffer(task);
       task.exit_code = code;
       if (task.status !== "cancelled") {
-        task.status = this.statusFromExit(task, code);
+        task.status = statusFromExit(task, code, "Claude Code");
       }
       task.finished_at = new Date().toISOString();
       task.process = null;
@@ -2211,7 +2198,9 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
 
     child.stdin.on("error", () => undefined);
     if (liveInput) {
-      child.stdin.write(claudeStreamJsonUserMessage(prompt, images));
+      const uuid = randomUUID();
+      task.claudeInput = { pending: new Set([uuid]), tracksCommands: false, hasBackgroundTasks: false };
+      child.stdin.write(claudeStreamJsonUserMessage(prompt, images, uuid));
     } else {
       child.stdin.end(images.length > 0 ? claudeStreamJsonUserMessage(prompt, images) : prompt);
     }
@@ -2221,11 +2210,19 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
   async sendMessage(taskId: string, args: JsonObject): Promise<JsonObject> {
     const task = this.requireTask(taskId);
     const input = task.process?.stdin;
-    if (task.status !== "running" || !input?.writable || input.writableEnded) {
+    const live = task.claudeInput;
+    if (!live || task.status !== "running" || !input?.writable || input.writableEnded) {
       throw new ToolExecutionError("tool_failed", "Claude Code has finished taking input for this run.");
     }
-    const message = claudeStreamJsonUserMessage(String(args.message ?? ""), parseTurnImages(args));
-    await new Promise<void>((resolve, reject) => input.write(message, error => error ? reject(error) : resolve()));
+    const uuid = randomUUID();
+    const message = claudeStreamJsonUserMessage(String(args.message ?? ""), parseTurnImages(args), uuid);
+    live.pending.add(uuid);
+    try {
+      await new Promise<void>((resolve, reject) => input.write(message, error => error ? reject(error) : resolve()));
+    } catch (error) {
+      live.pending.delete(uuid);
+      throw error;
+    }
     return { delivery: "stream" };
   }
 
@@ -2421,6 +2418,10 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       rememberCodingSession(this.sessions, task, sessionId);
     }
 
+    if (task.liveInput) {
+      task.terminalError ??= terminalErrorFromEvent(event);
+      return;
+    }
     const blockedReason = blockedReasonFromEvent(event);
     if (blockedReason) {
       this.markTaskBlocked(task, blockedReason);
@@ -2429,41 +2430,47 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
 
   private updateLiveInput(task: StoredCodingTask, event: JsonObject, actions: CodingTaskAction[]): void {
     const input = task.process?.stdin;
-    if (!input?.writable || input.writableEnded) return;
+    const live = task.claudeInput;
+    if (!live || !input?.writable || input.writableEnded) return;
 
-    // Claude emits a result for each turn. Closing stdin also cancels its native
-    // wakeup, even when the scheduling tool just reported success.
+    // A result for the previous prompt can arrive before Claude starts the next
+    // one. Only rely on command IDs when the CLI actually acknowledges them.
+    if (event.type === "command_lifecycle" && typeof event.command_uuid === "string" &&
+        (event.state === "started" || event.state === "completed") && live.pending.delete(event.command_uuid)) {
+      live.tracksCommands = true;
+    }
+
+    // Claude reports a result after each turn, including while waiting for a
+    // command or worker. Its snapshot covers every kind of background task.
+    // An empty snapshot still precedes the parent's response to the completion.
+    if (event.type === "system" && event.subtype === "background_tasks_changed" && Array.isArray(event.tasks)) {
+      live.hasBackgroundTasks = event.tasks.length > 0;
+    }
+
+    // Closing stdin also cancels Claude's native wakeup.
     const result = event.tool_use_result;
     if (isJsonObject(result) && actions.some(action => action.name === "ScheduleWakeup" && action.success)) {
       if (result.stopped === true) {
-        delete task.claudeWakeupAt;
+        delete live.wakeupAt;
       } else if (typeof result.scheduledFor === "number" && result.scheduledFor > 0) {
-        task.claudeWakeupAt = result.scheduledFor;
+        live.wakeupAt = result.scheduledFor;
       }
     }
     if (event.type === "command_lifecycle" && event.state === "started" &&
-        event.wakeup_source === "loop_wakeup" && event.scheduled_for === task.claudeWakeupAt) {
-      delete task.claudeWakeupAt;
+        event.wakeup_source === "loop_wakeup" && event.scheduled_for === live.wakeupAt) {
+      delete live.wakeupAt;
     }
     if (event.type !== "result") return;
-    if (task.claudeWakeupAt && event.subtype === "success" && !event.is_error) return;
+    // After a failed turn Claude may discard queued commands and wait for EOF.
+    const success = event.subtype === "success" && !isErrorResult(event);
+    if (success && live.tracksCommands && live.pending.size > 0) return;
+    live.pending.clear();
+    if (success && (live.wakeupAt || live.hasBackgroundTasks)) return;
     input.end();
   }
 
-  private statusFromExit(task: StoredCodingTask, code: number | null): CodingTaskStatus {
-    if (task.blocked_reason || looksApprovalOrSandboxBlocked(task.output) || looksApprovalOrSandboxBlocked(task.stderr)) {
-      task.blocked_reason ??= "Claude Code task stopped because approval, sandbox, or permission policy blocked progress.";
-      return "blocked";
-    }
-
-    if (code === 0) {
-      return "completed";
-    }
-
-    return "failed";
-  }
-
   private markBlockedFromText(task: StoredCodingTask, text: string): void {
+    if (task.liveInput) return;
     const blockedReason = blockedReasonFromText(text);
     if (blockedReason) {
       this.markTaskBlocked(task, blockedReason);
@@ -2912,7 +2919,10 @@ function publicCodingTaskEventText(event: CodingTaskEvent): string | undefined {
   return undefined;
 }
 
-function agentVisibleOutput(task: CodingTask): string {
+function agentVisibleOutput(task: StoredCodingTask): string {
+  if (task.liveInput && (task.status === "failed" || task.status === "blocked")) {
+    return task.blocked_reason || task.final_message || task.agent_output;
+  }
   return task.agent_output || task.final_message || task.blocked_reason || "";
 }
 
@@ -3445,6 +3455,50 @@ function trimmedActionDetail(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
   if (!trimmed) return undefined;
   return trimmed.length > 2_000 ? `${trimmed.slice(0, 1_999).trimEnd()}…` : trimmed;
+}
+
+function isErrorResult(event: JsonObject): boolean {
+  return event.is_error === true || event.success === false || isFailedStatus(event.status) ||
+    isFailedStatus(event.subtype) || stringValue(event.subtype)?.startsWith("error_") === true;
+}
+
+function failureMessage(event: JsonObject): string | undefined {
+  const error = event.error ?? (Array.isArray(event.errors) ? event.errors.at(-1) : undefined);
+  return (isJsonObject(error) ? stringValue(error.message) : stringValue(error))?.trim() ||
+    stringValue(event.result)?.trim() || stringValue(event.message)?.trim() || stringValue(event.text)?.trim();
+}
+
+function terminalErrorFromEvent(event: JsonObject): string | undefined {
+  if (event.parent_tool_use_id) return;
+  if (event.type !== "turn.failed" && !(event.type === "result" && isErrorResult(event))) return;
+  return failureMessage(event) || "The harness reported a failed turn.";
+}
+
+function lastProcessDiagnostic(task: StoredCodingTask): string | undefined {
+  const last = task.events.at(-1);
+  if (last?.type === "error" && last.data) return failureMessage(last.data);
+  if (last?.source === "stderr") return task.stderr.trimEnd().split(/\r?\n/).at(-1)?.trim();
+  if (last?.source === "stdout") return last.text?.trim();
+  return undefined;
+}
+
+// A live harness can recover from a denied tool call. Classify only the final
+// failure, never the transcript of earlier attempts or accumulated stderr.
+function statusFromExit(task: StoredCodingTask, code: number | null, label: string): CodingTaskStatus {
+  if (task.liveInput) {
+    if (!task.terminalError && code === 0) return "completed";
+    const diagnostic = task.terminalError ?? lastProcessDiagnostic(task);
+    if (diagnostic) {
+      task.final_message = diagnostic;
+      task.blocked_reason = blockedReasonFromText(diagnostic);
+    }
+    return task.blocked_reason ? "blocked" : "failed";
+  }
+  if (task.blocked_reason || looksApprovalOrSandboxBlocked(task.output) || looksApprovalOrSandboxBlocked(task.stderr)) {
+    task.blocked_reason ??= `${label} task stopped because approval, sandbox, or permission policy blocked progress.`;
+    return "blocked";
+  }
+  return code === 0 ? "completed" : "failed";
 }
 
 function blockedReasonFromEvent(event: JsonObject): string | undefined {
