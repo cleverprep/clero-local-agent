@@ -1,6 +1,6 @@
 {
   "name": "@clero-local-agent/desktop",
-  "version": "0.1.51",
+  "version": "0.1.61",
   "private": true,
   "type": "module",
   "scripts": {
