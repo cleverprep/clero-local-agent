@@ -1,3 +1,5 @@
+import { readAccountQuota } from "../../coding-agents/src/account-quota.ts";
+import { harnessQuotaExecutable } from "../../coding-agents/src/detection.ts";
 import os from "node:os";
 import { RunInbox } from "../../coding-agents/src/live-input.ts";
 import { refuseTurnImages } from "../../coding-agents/src/turn-images.ts";
@@ -607,6 +609,10 @@ export class LocalRuntimeDaemon {
   private readonly registry = new ToolRegistry();
   private readonly websocket: RuntimeWebSocketClient;
   private readonly options: LocalRuntimeDaemonOptions;
+  private readonly quotaReads = new Map<CodingAgentProvider, {
+    owner: number; command: string; expires: number; result: ReturnType<typeof readAccountQuota>;
+  }>();
+  private quotaController = new AbortController();
   private messageQueue: Promise<void> = Promise.resolve();
   private browserAdapter: BrowserAdapter | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -653,6 +659,7 @@ export class LocalRuntimeDaemon {
       this.enqueueMessage(message);
     });
     this.websocket.on("close", () => {
+      this.clearQuotaReads();
       this.lastRuntimeMessageAtMs = 0;
       this.leaseManager.clearActiveLease();
       this.rejectPendingApprovalRequests("WebSocket closed before approval response");
@@ -666,6 +673,7 @@ export class LocalRuntimeDaemon {
   }
 
   async stop(): Promise<void> {
+    this.clearQuotaReads();
     await this.websocket.stop();
     this.stopHeartbeat();
     this.stopConnectionRefresh();
@@ -694,7 +702,7 @@ export class LocalRuntimeDaemon {
     // Browser viewer control (take control, heartbeat) must not wait behind a running browser action.
     if (isApprovalResponseMessage(message) || isCompletionAckMessage(message)
         || (isControlRequestMessage(message) && message.action.startsWith("desktop_browser."))
-        || (isControlRequestMessage(message) && message.action === "detect_coding_agents")
+        || (isControlRequestMessage(message) && (message.action === "detect_coding_agents" || message.action === "read_harness_quota"))
         // Opening a session in its desktop app runs one bounded process, and
         // finding the session an app began is a bounded read of file names and
         // times; neither touches daemon state, so neither must wait for, or
@@ -1365,6 +1373,9 @@ export class LocalRuntimeDaemon {
       case "list_capabilities":
         return okControlResult(message.request_id, this.registry.capabilities() as unknown as JsonObject[]);
 
+      case "read_harness_quota":
+        return okControlResult(message.request_id, { quota: await this.accountQuota(args) });
+
       case "detect_coding_agents":
         // Fixed probes only; no CLI output or error text goes into the answer or the audit record.
         try {
@@ -1451,6 +1462,35 @@ export class LocalRuntimeDaemon {
       default:
         return errorControlResult(message.request_id, "unknown_message", `Unknown control action: ${message.action}`);
     }
+  }
+
+  private clearQuotaReads(): void {
+    this.quotaController.abort();
+    this.quotaController = new AbortController();
+    this.quotaReads.clear();
+  }
+
+  private async accountQuota(args: JsonObject) {
+    const { provider, owner_id: owner } = args;
+    if (typeof owner !== "number" || !Number.isSafeInteger(owner) || owner <= 0 ||
+        (provider !== "codex" && provider !== "claude-code" && provider !== "antigravity") ||
+        !this.codingAgentEnabled() || !this.runnableCodingProviders().providers.includes(provider)) return [];
+    const command = harnessQuotaExecutable(harnessDetectionInput(undefined, this.options.capabilities?.codex), provider);
+    if (!command) return [];
+    let read = this.quotaReads.get(provider);
+    if (!read || read.owner !== owner || read.command !== command || read.expires <= Date.now()) {
+      const result = readAccountQuota(provider, command, this.quotaController.signal).catch(() => []);
+      read = { owner, command, expires: Date.now() + 30_000, result };
+      this.quotaReads.set(provider, read);
+    }
+    const quota = await read.result;
+    if (this.quotaReads.get(provider) !== read) return [];
+    const now = Date.now();
+    const current = quota.filter(window => !window.resets_at || window.resets_at * 1000 > now);
+    for (const window of current) {
+      if (window.resets_at) read.expires = Math.min(read.expires, window.resets_at * 1000);
+    }
+    return current;
   }
 
   private registerTools(): void {
@@ -1602,6 +1642,7 @@ export class LocalRuntimeDaemon {
       allowDangerFullAccess: config.allow_danger_full_access === true
     };
     this.options.capabilities ??= {};
+    this.clearQuotaReads();
     this.options.capabilities.codex = nextConfig;
     // Harnesses whose settings changed or that were disabled get retired;
     // their running tasks finish on the old adapter.

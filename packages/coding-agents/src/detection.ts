@@ -375,6 +375,11 @@ function deferred(): Deferred {
   return { promise, resolve, reject };
 }
 
+export function harnessQuotaExecutable(input: HarnessDetectionInput, provider: CodingAgentProvider): string | null {
+  const plans = harnessPlans(input, process.env, harnessSearchDirectories(process.env));
+  return plans.find(plan => plan.provider === provider && plan.probe)?.path ?? null;
+}
+
 function harnessPlans(input: HarnessDetectionInput, env: NodeJS.ProcessEnv, searchDirectories: string[]): HarnessPlan[] {
   const windows = process.platform === "win32";
   const { providers } = normalizeCodingAgentProviders(input.provider, input.providers);
@@ -612,7 +617,7 @@ function detectionLimits(overrides: Partial<HarnessDetectionLimits> | undefined)
 }
 
 /** The daemon's environment without its own credentials, plus settings that keep CLIs quiet. */
-function probeEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function probeEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const probeEnv: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(env)) {
     const upper = name.toUpperCase();
@@ -776,7 +781,7 @@ function runProbe(file: string, args: readonly string[], options: ProbeRunOption
   });
 }
 
-function signalProcessTree(child: ChildProcess, signal: "SIGTERM" | "SIGKILL"): void {
+export function signalProcessTree(child: ChildProcess, signal: "SIGTERM" | "SIGKILL"): void {
   const pid = child.pid;
   if (!pid) return;
   if (process.platform === "win32") {
