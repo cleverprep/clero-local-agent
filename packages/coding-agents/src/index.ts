@@ -1,3 +1,4 @@
+import { codingMessagePreview } from "./message-preview.ts";
 import { fileURLToPath } from "node:url";
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -2162,9 +2163,8 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       ...(task.images ? { images: task.images as unknown as JsonValue } : {})
     });
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      this.handleStdoutChunk(task, chunk.toString("utf8"));
-    });
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (text: string) => this.handleStdoutChunk(task, text));
     child.stderr.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8");
       task.stderr = appendBounded(task.stderr, text, this.maxOutputBytes);
@@ -2394,16 +2394,24 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
   private handleClaudeEvent(task: StoredCodingTask, event: JsonObject): void {
     const type = stringValue(event.type) ?? "claude.event";
     const actions = normalizeCodingTaskActions("claude-code", event, task.actionState);
+    const at = new Date().toISOString();
+    if (event.parent_tool_use_id) {
+      // Retain the worker's redacted payload for diagnostics, then skip parent state updates.
+      this.appendEvent(task, { at, source: "claude", type, data: event, ...(actions.length ? { actions } : {}) });
+      return;
+    }
+    this.updateLiveInput(task, event, actions);
+    const text = type === "assistant" || type === "result" ? claudeTextFromEvent(event) : undefined;
+    const preview = text && codingMessagePreview(text.trim());
+    if (type === "assistant" && preview && actions.length) {
+      this.appendEvent(task, { at, source: "claude", type, text: preview });
+    }
     this.appendEvent(task, {
-      at: new Date().toISOString(),
-      source: "claude",
-      type,
-      data: event,
-      ...(actions.length > 0 ? { actions } : {})
+      at, source: "claude", type, data: event,
+      ...(preview && !actions.length ? { text: preview } : {}),
+      ...(actions.length ? { actions } : {})
     });
 
-    if (!event.parent_tool_use_id) this.updateLiveInput(task, event, actions);
-    const text = claudeTextFromEvent(event);
     if (text) {
       task.final_message = text;
       task.output = appendBounded(task.output, `${text}\n`, this.maxOutputBytes);
@@ -2522,7 +2530,9 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     task.events.push(indexedEvent);
     task.events_count = task.nextEventIndex;
     task.last_event_type = indexedEvent.type;
-    this.options.onTaskEvent?.(task, indexedEvent);
+    if (isParentTimelineEvent(indexedEvent)) {
+      this.options.onTaskEvent?.(task, indexedEvent);
+    }
 
     while (task.events.length > this.maxEvents) {
       task.events.shift();
@@ -2855,7 +2865,8 @@ function codingTaskOutputResult(task: StoredCodingTask, options: CodingOutputOpt
     message: output,
     final_message: task.final_message,
     next_event_index: task.nextEventIndex,
-    events: task.events.slice(-100).map(publicCodingTaskEvent)
+    events: (task.provider === "claude-code" ? task.events.filter(isParentTimelineEvent) : task.events)
+      .slice(-100).map(publicCodingTaskEvent)
   };
 
   if (options.includeRaw) {
@@ -2867,6 +2878,17 @@ function codingTaskOutputResult(task: StoredCodingTask, options: CodingOutputOpt
   return result;
 }
 
+function isParentTimelineEvent(event: CodingTaskEvent): boolean {
+  return event.source !== "claude" || !event.data?.parent_tool_use_id || Boolean(event.actions?.length);
+}
+
+/** A Claude reply is prose. Use the same prefix preview in push and poll responses. */
+export function claudeReplyPreview(event: CodingTaskEvent): string | undefined {
+  if (event.source !== "claude" || event.actions?.length ||
+      (event.type !== "assistant" && event.type !== "result")) return undefined;
+  return event.text ?? "";
+}
+
 function publicCodingTaskEvent(event: CodingTaskEvent): JsonObject {
   const result: JsonObject = {
     index: event.index,
@@ -2874,9 +2896,10 @@ function publicCodingTaskEvent(event: CodingTaskEvent): JsonObject {
     source: event.source,
     type: event.type
   };
-  const text = publicCodingTaskEventText(event);
+  const preview = claudeReplyPreview(event);
+  const text = preview ?? publicCodingTaskEventText(event);
   if (text) {
-    result.text = appendBounded("", text, 4_000);
+    result.text = preview ?? appendBounded("", text, 4_000);
   }
   if (event.actions?.length) {
     result.actions = event.actions as unknown as JsonValue;
@@ -2933,7 +2956,9 @@ function appendAgentOutput(task: StoredCodingTask, text: string, maxBytes: numbe
   }
 
   task.agent_output = appendBounded(task.agent_output, `${trimmed}\n`, maxBytes);
-  task.progress_update = appendBounded("", trimmed, Math.min(maxBytes, 4_000));
+  task.progress_update = task.provider === "claude-code"
+    ? codingMessagePreview(trimmed, maxBytes)
+    : appendBounded("", trimmed, Math.min(maxBytes, 4_000));
 }
 
 function stringValue(value: JsonValue | undefined): string | undefined {
@@ -3475,7 +3500,7 @@ function terminalErrorFromEvent(event: JsonObject): string | undefined {
 }
 
 function lastProcessDiagnostic(task: StoredCodingTask): string | undefined {
-  const last = task.events.at(-1);
+  const last = task.events.findLast(isParentTimelineEvent);
   if (last?.type === "error" && last.data) return failureMessage(last.data);
   if (last?.source === "stderr") return task.stderr.trimEnd().split(/\r?\n/).at(-1)?.trim();
   if (last?.source === "stdout") return last.text?.trim();

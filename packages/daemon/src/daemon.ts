@@ -33,6 +33,7 @@ import {
   UnconfirmedSteerError,
   codingAgentCommand,
   codingTaskEventItemType,
+  claudeReplyPreview,
   detectCodingAgents,
   findStoredCodingSession,
   isCodingAgentProvider,
@@ -2063,6 +2064,9 @@ function tailText(value: string, maxChars = 8_000): string {
 }
 
 function codingTaskEventText(event: CodingTaskEvent): string | undefined {
+  const preview = claudeReplyPreview(event);
+  if (preview !== undefined) return preview;
+
   const action = event.actions?.[0];
   if (action) {
     return tailText(action.detail || action.error || action.name, 4_000);
