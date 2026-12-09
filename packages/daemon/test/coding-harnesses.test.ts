@@ -350,6 +350,64 @@ test("only recent finished coding tasks stay routable; running ones always do", 
   await assert.rejects(router.getStatus(finished[0]!), /Unknown coding task/);
 });
 
+test("Claude preserves reply beginnings in live events, polling and completion", async (t) => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "clero-claude-reply-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const command = path.join(cwd, "claude.mjs");
+  // The historical 4,000-character tail began with a space in the middle of the report.
+  const report = "План готов.".padEnd(2075, "я") + " образцу".padEnd(4000, "я");
+  const longReply = "📁".repeat(5001);
+  const preview = "📁".repeat(4999) + "…";
+  const assistant = (text: string) => ({ type: "assistant", message: { content: [{ type: "text", text }] } });
+  const events = [
+    { type: "system", subtype: "init", session_id: "parent" },
+    assistant(report),
+    { ...assistant("delegated analysis"), parent_tool_use_id: "worker" },
+    { type: "assistant", message: { content: [
+      { type: "text", text: "Проверяю." }, { type: "tool_use", id: "read", name: "Read", input: { file_path: "notes" } }
+    ] } },
+    assistant(longReply),
+    { type: "result", result: longReply },
+    { type: "result", parent_tool_use_id: "worker", session_id: "child", result: "delegated result" }
+  ];
+  await writeFile(command, `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on("end", () => {
+  for (const event of ${JSON.stringify(events)}) console.log(JSON.stringify(event));
+});`, { mode: 0o700 });
+  const runtime = new LocalRuntimeDaemon({
+    wsUrl: "wss://example.invalid", token: "synthetic", allowedDirectories: [cwd], interactiveApprovals: false,
+    logger: { debug() {}, info() {}, warn() {}, error() {} }, auditLogger: { record() {} },
+    capabilities: { browser: { enabled: false }, codex: { enabled: true, provider: "claude-code", claudeCommand: command } }
+  }) as any;
+  const sent: any[] = [];
+  runtime.websocket.send = (message: any) => sent.push(message);
+  const router: CodingAgentRouter = runtime.codingAgentAdapter;
+  t.after(async () => {
+    for (const pending of runtime.pendingLocalTaskCompletions.values()) runtime.clearLocalTaskCompletionTimers(pending);
+    await router.dispose();
+  });
+  const task = await router.startTask({ provider: "claude-code", cwd, prompt: "Report" }, codingContext);
+  const id = String(task.task_id);
+  for (let i = 0; i < 200 && !sent.some(m => m.type === "local_task_completed"); i++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  const completion = sent.find(m => m.type === "local_task_completed");
+  assert.ok(completion, "expected a completed Claude process");
+  assert.equal(completion.result.final_message, longReply);
+  assert.equal(completion.result.progress_update, preview);
+  assert.equal(completion.result.provider_session_id, "parent");
+
+  const polled = await router.getOutput(id);
+  const live = sent.filter(m => m.type === "local_task_event").map(m => m.event);
+  for (const batch of [live, polled.events as JsonObject[]]) {
+    const prose = batch.filter(e => e.source === "claude" && !e.actions && ["assistant", "result"].includes(e.type));
+    assert.deepEqual(prose.map(e => e.text), [report, "Проверяю.", preview, preview]);
+    assert.ok(batch.some(e => e.actions?.[0]?.id === "read"), "keep the action accompanying the prose");
+  }
+  assert.doesNotMatch(String(polled.output), /delegated/);
+});
+
 test("daemon routes real harness tasks, continues sessions on their harness, and reports providers", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "clero-harness-routing-"));
   const fakeCli = path.join(directory, "fake-coding-cli.mjs");

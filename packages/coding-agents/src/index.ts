@@ -1,3 +1,4 @@
+import { codingMessagePreview } from "./message-preview.ts";
 import { fileURLToPath } from "node:url";
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -2162,9 +2163,8 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       ...(task.images ? { images: task.images as unknown as JsonValue } : {})
     });
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      this.handleStdoutChunk(task, chunk.toString("utf8"));
-    });
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (text: string) => this.handleStdoutChunk(task, text));
     child.stderr.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8");
       task.stderr = appendBounded(task.stderr, text, this.maxOutputBytes);
@@ -2394,16 +2394,23 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
   private handleClaudeEvent(task: StoredCodingTask, event: JsonObject): void {
     const type = stringValue(event.type) ?? "claude.event";
     const actions = normalizeCodingTaskActions("claude-code", event, task.actionState);
+    const at = new Date().toISOString();
+    if (event.parent_tool_use_id) {
+      // A delegated session can report its own answer and session ID after the parent.
+      if (actions.length) this.appendEvent(task, { at, source: "claude", type, actions });
+      return;
+    }
+    this.updateLiveInput(task, event, actions);
+    const text = type === "assistant" || type === "result" ? claudeTextFromEvent(event) : undefined;
+    if (type === "assistant" && text && actions.length) {
+      this.appendEvent(task, { at, source: "claude", type, text });
+    }
     this.appendEvent(task, {
-      at: new Date().toISOString(),
-      source: "claude",
-      type,
-      data: event,
-      ...(actions.length > 0 ? { actions } : {})
+      at, source: "claude", type, data: event,
+      ...(text && !actions.length ? { text } : {}),
+      ...(actions.length ? { actions } : {})
     });
 
-    if (!event.parent_tool_use_id) this.updateLiveInput(task, event, actions);
-    const text = claudeTextFromEvent(event);
     if (text) {
       task.final_message = text;
       task.output = appendBounded(task.output, `${text}\n`, this.maxOutputBytes);
@@ -2867,6 +2874,13 @@ function codingTaskOutputResult(task: StoredCodingTask, options: CodingOutputOpt
   return result;
 }
 
+/** A Claude reply is prose. Use the same prefix preview in push and poll responses. */
+export function claudeReplyPreview(event: CodingTaskEvent): string | undefined {
+  if (event.source !== "claude" || event.actions?.length ||
+      (event.type !== "assistant" && event.type !== "result")) return undefined;
+  return codingMessagePreview(event.text?.trim() ?? "");
+}
+
 function publicCodingTaskEvent(event: CodingTaskEvent): JsonObject {
   const result: JsonObject = {
     index: event.index,
@@ -2874,9 +2888,10 @@ function publicCodingTaskEvent(event: CodingTaskEvent): JsonObject {
     source: event.source,
     type: event.type
   };
-  const text = publicCodingTaskEventText(event);
+  const preview = claudeReplyPreview(event);
+  const text = preview ?? publicCodingTaskEventText(event);
   if (text) {
-    result.text = appendBounded("", text, 4_000);
+    result.text = preview ?? appendBounded("", text, 4_000);
   }
   if (event.actions?.length) {
     result.actions = event.actions as unknown as JsonValue;
@@ -2933,7 +2948,9 @@ function appendAgentOutput(task: StoredCodingTask, text: string, maxBytes: numbe
   }
 
   task.agent_output = appendBounded(task.agent_output, `${trimmed}\n`, maxBytes);
-  task.progress_update = appendBounded("", trimmed, Math.min(maxBytes, 4_000));
+  task.progress_update = task.provider === "claude-code"
+    ? codingMessagePreview(trimmed, maxBytes)
+    : appendBounded("", trimmed, Math.min(maxBytes, 4_000));
 }
 
 function stringValue(value: JsonValue | undefined): string | undefined {
