@@ -51,7 +51,27 @@ function antigravityQuota(report: JsonObject): RunQuotaWindow[] {
 /** Only account windows. Ignore balances, spend, and other billing metadata. */
 function claudeQuota(response: JsonObject): RunQuotaWindow[] {
   if (response.rate_limits_available !== true || !isJsonObject(response.rate_limits)) return [];
-  return Object.entries(response.rate_limits).flatMap(([key, w]) =>
+  const limits = response.rate_limits;
+  // Claude's /usage meters can be present even when the legacy windows are null.
+  if (Array.isArray(limits.limits)) {
+    const windows: RunQuotaWindow[] = [];
+    for (const meter of limits.limits) {
+      if (!isJsonObject(meter) || !percent(meter.percent)) continue;
+      let name: string;
+      if (meter.kind === "session") name = "Session";
+      else if (meter.kind === "weekly_all") name = "Weekly";
+      else if (meter.kind === "weekly_scoped" && isJsonObject(meter.scope)) {
+        const scope = [meter.scope.model, meter.scope.surface].filter(isJsonObject)
+          .map(part => label(part.display_name)).filter(Boolean);
+        if (!scope.length) continue;
+        name = `Weekly · ${scope.join(" · ")}`;
+      } else continue;
+      windows.push({ label: name.slice(0, 100), remaining_percent: 100 - meter.percent, ...resetTime(meter.resets_at) });
+      if (windows.length === 24) break;
+    }
+    if (windows.length) return windows;
+  }
+  return Object.entries(limits).flatMap(([key, w]) =>
     /^(five_hour|seven_day)(_[a-z0-9_]+)?$/.test(key) && isJsonObject(w) && percent(w.utilization) ? [{
       label: key.replaceAll("_", " ").slice(0, 100), remaining_percent: 100 - w.utilization, ...resetTime(w.resets_at),
     }] : []).slice(0, 24);

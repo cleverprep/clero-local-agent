@@ -13,6 +13,12 @@ test("owner control reads coalesce and return only quota windows without startin
   t.after(() => rm(dir, { recursive: true, force: true }));
   const log = path.join(dir, "requests");
   const limits = path.join(dir, "limits.json");
+  const claudeLimits = path.join(dir, "claude-limits.json");
+  await writeFile(claudeLimits, JSON.stringify({
+    five_hour: { utilization: 12, resets_at: "2031-01-01T00:00:00.123Z" },
+    limits: [],
+    extra_usage: { utilization: 79, balance: "private" },
+  }));
   const defaultLimits = {
     primary: { usedPercent: 100, windowDurationMins: 300 },
     secondary: { usedPercent: 10, resetsAt: 1 },
@@ -42,9 +48,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (msg.method === "account/rateLimits/read") out({ id: msg.id, result: JSON.parse(readFileSync(${JSON.stringify(limits)}, "utf8")) });
   if (msg.request?.subtype === "get_usage" && msg.request.skip_behaviors) {
     out({ type:"control_response", response:{ request_id:msg.request_id, subtype:"success", response:{
-      rate_limits_available:true, rate_limits:{
-        five_hour:{utilization:12,resets_at:"2031-01-01T00:00:00.123Z"}, extra_usage:{utilization:79, balance:"private"}
-      }
+      rate_limits_available:true, rate_limits:JSON.parse(readFileSync(${JSON.stringify(claudeLimits)}, "utf8"))
     } } });
   }
 }`, { mode: 0o700 });
@@ -70,6 +74,22 @@ for await (const line of createInterface({ input: process.stdin })) {
   assert.deepEqual(await request("claude-code"), { quota: [{ label: "five hour", remaining_percent: 88, resets_at: 1924992000 }] });
   assert.deepEqual(await request("antigravity"), { quota: [{ label: "Gemini · 5h", remaining_percent: 25 }] });
   assert.deepEqual((await readFile(log, "utf8")).trim().split("\n"), ["initialize", "initialized", "account/rateLimits/read", "get_usage"]);
+  // Modern /usage can report plan meters without the legacy five_hour / seven_day fields.
+  await writeFile(claudeLimits, JSON.stringify({
+    five_hour: null, seven_day: null, extra_usage: { utilization: 79, used_credits: 4200 },
+    limits: [
+      { kind: "session", group: "session", percent: 100, resets_at: "2031-01-01T00:00:00Z" },
+      { kind: "weekly_all", group: "weekly", percent: 70 },
+      { kind: "weekly_scoped", group: "weekly", percent: 0, scope: { model: { display_name: "Fable" } } },
+      { kind: "extra_usage", group: "billing", percent: 70 },
+      { kind: "weekly_scoped", group: "weekly", percent: null },
+    ],
+  }));
+  assert.deepEqual(await request("claude-code", 6), { quota: [
+    { label: "Session", remaining_percent: 0, resets_at: 1924992000 },
+    { label: "Weekly", remaining_percent: 30 },
+    { label: "Weekly · Fable", remaining_percent: 100 },
+  ] });
   await writeFile(limits, JSON.stringify({
     rateLimits: defaultLimits,
     rateLimitsByLimitId: {
