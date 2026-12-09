@@ -6,16 +6,30 @@ import test from "node:test";
 import { readAccountQuota } from "../../coding-agents/src/account-quota.ts";
 import { LocalRuntimeDaemon } from "../src/daemon.ts";
 
-test("owner control reads coalesce and return only quota windows without starting a turn", async t => {
+const posixFixture = { skip: process.platform === "win32" && "Uses executable POSIX shebang fixtures" };
+
+test("owner control reads coalesce and return only quota windows without starting a turn", posixFixture, async t => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "clero-account-test-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const log = path.join(dir, "requests");
+  const limits = path.join(dir, "limits.json");
+  const defaultLimits = {
+    primary: { usedPercent: 100, windowDurationMins: 300 },
+    secondary: { usedPercent: 10, resetsAt: 1 },
+    credits: { balance: "private" }
+  };
+  await writeFile(limits, JSON.stringify({ rateLimits: defaultLimits }));
   const cli = path.join(dir, "codex");
   await writeFile(cli, `#!/usr/bin/env node
 import { createInterface } from "node:readline";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 const out = value => console.log(JSON.stringify(value));
 const record = value => appendFileSync(${JSON.stringify(log)}, value + "\\n");
+if (process.argv[2] === "--help" || process.argv[2] === "usage") {
+  // Keep both pipes open after the CLI exits, as a background helper can.
+  spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], { stdio: ["ignore", "inherit", "inherit"] }).unref();
+}
 if (process.argv[2] === "--help") { console.error("  usage   Show account quota usage"); process.exit(0); }
 if (process.argv[2] === "usage") {
   out({ command: { name: "usage", data: { groups: [{ name: "Gemini", buckets: [{window:"5h",remaining_fraction:0.25}] }] } } });
@@ -25,9 +39,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const msg = JSON.parse(line);
   record(msg.method ?? msg.request?.subtype ?? "unexpected");
   if (msg.method === "initialize") out({ id: msg.id, result: {} });
-  if (msg.method === "account/rateLimits/read") out({ id: msg.id, result: { rateLimits: {
-    primary: { usedPercent: 100, windowDurationMins: 300 }, credits: { balance: "private" }
-  } } });
+  if (msg.method === "account/rateLimits/read") out({ id: msg.id, result: JSON.parse(readFileSync(${JSON.stringify(limits)}, "utf8")) });
   if (msg.request?.subtype === "get_usage" && msg.request.skip_behaviors) {
     out({ type:"control_response", response:{ request_id:msg.request_id, subtype:"success", response:{
       rate_limits_available:true, rate_limits:{
@@ -54,12 +66,24 @@ for await (const line of createInterface({ input: process.stdin })) {
   assert.deepEqual(await request("cursor"), { quota: [] });
   const pair = await Promise.all([request("codex"), request("codex")]);
   for (const answer of pair) assert.deepEqual(answer, { quota: [{ label: "Primary", remaining_percent: 0, window_minutes: 300 }] });
+  assert.deepEqual(await request("codex"), pair[0]);
   assert.deepEqual(await request("claude-code"), { quota: [{ label: "five hour", remaining_percent: 88, resets_at: 1924992000 }] });
   assert.deepEqual(await request("antigravity"), { quota: [{ label: "Gemini · 5h", remaining_percent: 25 }] });
   assert.deepEqual((await readFile(log, "utf8")).trim().split("\n"), ["initialize", "initialized", "account/rateLimits/read", "get_usage"]);
+  await writeFile(limits, JSON.stringify({
+    rateLimits: defaultLimits,
+    rateLimitsByLimitId: {
+      codex: { ...defaultLimits, limitName: "Codex" },
+      review: { secondary: { usedPercent: 24 } }
+    }
+  }));
+  assert.deepEqual(await request("codex", 6), { quota: [
+    { label: "Codex · Primary", remaining_percent: 0, window_minutes: 300 },
+    { label: "review · Secondary", remaining_percent: 76 }
+  ] });
 });
 
-test("an older Antigravity CLI never receives usage as a prompt", async t => {
+test("an older Antigravity CLI never receives usage as a prompt", posixFixture, async t => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "clero-no-usage-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const cli = path.join(dir, "agy.mjs");

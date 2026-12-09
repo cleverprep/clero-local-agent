@@ -1485,10 +1485,12 @@ export class LocalRuntimeDaemon {
     }
     const quota = await read.result;
     if (this.quotaReads.get(provider) !== read) return [];
-    for (const window of quota) {
+    const now = Date.now();
+    const current = quota.filter(window => !window.resets_at || window.resets_at * 1000 > now);
+    for (const window of current) {
       if (window.resets_at) read.expires = Math.min(read.expires, window.resets_at * 1000);
     }
-    return quota.filter(window => !window.resets_at || window.resets_at * 1000 > Date.now());
+    return current;
   }
 
   private registerTools(): void {

@@ -16,12 +16,12 @@ function resetTime(value: unknown) {
   return count(seconds) && seconds > 0 && seconds <= 253402300799 ? { resets_at: seconds } : {};
 }
 
-function codexQuota(snapshot: unknown): RunQuotaWindow[] {
+function codexQuotaWindows(snapshot: unknown, bucketId = ""): RunQuotaWindow[] {
   if (!isJsonObject(snapshot)) return [];
   return (["primary", "secondary"] as const).flatMap(key => {
     const w = snapshot[key];
     if (!isJsonObject(w) || !percent(w.usedPercent)) return [];
-    const bucket = label(snapshot.limitName) || label(snapshot.limitId);
+    const bucket = label(snapshot.limitName) || label(snapshot.limitId) || label(bucketId);
     return [{
       label: `${bucket ? `${bucket} · ` : ""}${key === "primary" ? "Primary" : "Secondary"}`,
       remaining_percent: 100 - w.usedPercent,
@@ -79,7 +79,12 @@ export async function readAccountQuota(provider: string, command: string, signal
       method: "initialize", id: 1, params: { clientInfo: { name: "clero", title: "Clero", version: "1" }, capabilities: null }
     });
     const result = parse(output).result;
-    return isJsonObject(result) ? codexQuota(result.rateLimits) : [];
+    if (!isJsonObject(result)) return [];
+    if (isJsonObject(result.rateLimitsByLimitId)) {
+      const windows = Object.entries(result.rateLimitsByLimitId).flatMap(([id, snapshot]) => codexQuotaWindows(snapshot, id));
+      if (windows.length) return windows;
+    }
+    return codexQuotaWindows(result.rateLimits);
   }
   return [];
 }
@@ -108,6 +113,7 @@ function probe(command: string, signal: AbortSignal, args: string[], first?: Jso
     let received = 0;
     let done = false;
     let initialized = false;
+    let drainTimer: NodeJS.Timeout | undefined;
     const timeout = setTimeout(() => finish(""), help ? 2500 : 10000);
     const abort = () => finish("");
     signal.addEventListener("abort", abort, { once: true });
@@ -115,6 +121,7 @@ function probe(command: string, signal: AbortSignal, args: string[], first?: Jso
       if (done) return;
       done = true;
       clearTimeout(timeout);
+      clearTimeout(drainTimer);
       signal.removeEventListener("abort", abort);
       child.stdin.end();
       // A helper can still hold a pipe after the harness exits. Its POSIX group belongs to this probe.
@@ -149,7 +156,14 @@ function probe(command: string, signal: AbortSignal, args: string[], first?: Jso
     }
     child.once("error", () => finish(""));
     child.stdin.on("error", () => finish(""));
-    child.once("close", code => finish(!first && code === 0 ? buffer : ""));
+    const finishOnExit = (code: number | null) => finish(!first && code === 0 ? buffer : "");
+    child.once("exit", code => {
+      if (done || first) return;
+      // Let queued output drain even if a helper keeps the CLI's pipes open.
+      clearTimeout(timeout);
+      drainTimer = setTimeout(() => finishOnExit(code), 500);
+    });
+    child.once("close", finishOnExit);
     child.stdout.setEncoding("utf8").on("data", receive);
     if (help) child.stderr.setEncoding("utf8").on("data", receive);
     else child.stderr.resume();
