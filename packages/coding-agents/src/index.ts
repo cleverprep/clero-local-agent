@@ -2396,18 +2396,19 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     const actions = normalizeCodingTaskActions("claude-code", event, task.actionState);
     const at = new Date().toISOString();
     if (event.parent_tool_use_id) {
-      // A delegated session can report its own answer and session ID after the parent.
-      if (actions.length) this.appendEvent(task, { at, source: "claude", type, actions });
+      // Retain the worker's redacted payload for diagnostics, then skip parent state updates.
+      this.appendEvent(task, { at, source: "claude", type, data: event, ...(actions.length ? { actions } : {}) });
       return;
     }
     this.updateLiveInput(task, event, actions);
     const text = type === "assistant" || type === "result" ? claudeTextFromEvent(event) : undefined;
-    if (type === "assistant" && text && actions.length) {
-      this.appendEvent(task, { at, source: "claude", type, text });
+    const preview = text && codingMessagePreview(text.trim());
+    if (type === "assistant" && preview && actions.length) {
+      this.appendEvent(task, { at, source: "claude", type, text: preview });
     }
     this.appendEvent(task, {
       at, source: "claude", type, data: event,
-      ...(text && !actions.length ? { text } : {}),
+      ...(preview && !actions.length ? { text: preview } : {}),
       ...(actions.length ? { actions } : {})
     });
 
@@ -2529,7 +2530,9 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     task.events.push(indexedEvent);
     task.events_count = task.nextEventIndex;
     task.last_event_type = indexedEvent.type;
-    this.options.onTaskEvent?.(task, indexedEvent);
+    if (isParentTimelineEvent(indexedEvent)) {
+      this.options.onTaskEvent?.(task, indexedEvent);
+    }
 
     while (task.events.length > this.maxEvents) {
       task.events.shift();
@@ -2862,7 +2865,8 @@ function codingTaskOutputResult(task: StoredCodingTask, options: CodingOutputOpt
     message: output,
     final_message: task.final_message,
     next_event_index: task.nextEventIndex,
-    events: task.events.slice(-100).map(publicCodingTaskEvent)
+    events: (task.provider === "claude-code" ? task.events.filter(isParentTimelineEvent) : task.events)
+      .slice(-100).map(publicCodingTaskEvent)
   };
 
   if (options.includeRaw) {
@@ -2874,11 +2878,15 @@ function codingTaskOutputResult(task: StoredCodingTask, options: CodingOutputOpt
   return result;
 }
 
+function isParentTimelineEvent(event: CodingTaskEvent): boolean {
+  return event.source !== "claude" || !event.data?.parent_tool_use_id || Boolean(event.actions?.length);
+}
+
 /** A Claude reply is prose. Use the same prefix preview in push and poll responses. */
 export function claudeReplyPreview(event: CodingTaskEvent): string | undefined {
   if (event.source !== "claude" || event.actions?.length ||
       (event.type !== "assistant" && event.type !== "result")) return undefined;
-  return codingMessagePreview(event.text?.trim() ?? "");
+  return event.text ?? "";
 }
 
 function publicCodingTaskEvent(event: CodingTaskEvent): JsonObject {
@@ -3492,7 +3500,7 @@ function terminalErrorFromEvent(event: JsonObject): string | undefined {
 }
 
 function lastProcessDiagnostic(task: StoredCodingTask): string | undefined {
-  const last = task.events.at(-1);
+  const last = task.events.findLast(isParentTimelineEvent);
   if (last?.type === "error" && last.data) return failureMessage(last.data);
   if (last?.source === "stderr") return task.stderr.trimEnd().split(/\r?\n/).at(-1)?.trim();
   if (last?.source === "stdout") return last.text?.trim();

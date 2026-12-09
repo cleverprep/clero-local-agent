@@ -359,12 +359,17 @@ test("Claude preserves reply beginnings in live events, polling and completion",
   const longReply = "📁".repeat(5001);
   const preview = "📁".repeat(4999) + "…";
   const assistant = (text: string) => ({ type: "assistant", message: { content: [{ type: "text", text }] } });
+  const workerAction = { type: "assistant", parent_tool_use_id: "worker", message: { content: [
+    { type: "text", text: "delegated action" },
+    { type: "tool_use", id: "worker-read", name: "Read", input: { file_path: "worker-notes" } }
+  ] } };
   const events = [
     { type: "system", subtype: "init", session_id: "parent" },
     assistant(report),
     { ...assistant("delegated analysis"), parent_tool_use_id: "worker" },
+    workerAction,
     { type: "assistant", message: { content: [
-      { type: "text", text: "Проверяю." }, { type: "tool_use", id: "read", name: "Read", input: { file_path: "notes" } }
+      { type: "text", text: longReply }, { type: "tool_use", id: "read", name: "Read", input: { file_path: "notes" } }
     ] } },
     assistant(longReply),
     { type: "result", result: longReply },
@@ -402,10 +407,21 @@ process.stdin.on("end", () => {
   const live = sent.filter(m => m.type === "local_task_event").map(m => m.event);
   for (const batch of [live, polled.events as JsonObject[]]) {
     const prose = batch.filter(e => e.source === "claude" && !e.actions && ["assistant", "result"].includes(e.type));
-    assert.deepEqual(prose.map(e => e.text), [report, "Проверяю.", preview, preview]);
+    assert.deepEqual(prose.map(e => e.text), [report, preview, preview, preview]);
     assert.ok(batch.some(e => e.actions?.[0]?.id === "read"), "keep the action accompanying the prose");
+    assert.ok(batch.some(e => e.actions?.[0]?.id === "worker-read"), "publish the delegated action");
+    assert.doesNotMatch(JSON.stringify(batch), /delegated/);
   }
   assert.doesNotMatch(String(polled.output), /delegated/);
+
+  const diagnostics = (await router.getOutput(id, { include_events: true })).events as JsonObject[];
+  const workers = diagnostics.map(e => e.data as JsonObject | undefined).filter(data => data?.parent_tool_use_id);
+  assert.deepEqual(workers, events.filter(e => "parent_tool_use_id" in e));
+
+  const firstReply = diagnostics.find(e => e.text === report)!;
+  const page = (await router.getOutput(id, { since_event_index: firstReply.index, max_events: 8 })).events as JsonObject[];
+  assert.deepEqual(page.filter(e => e.text).map(e => e.text), [report, preview, preview, preview]);
+  assert.deepEqual(page.find(e => e.type === "result")?.data, { type: "result", result: longReply });
 });
 
 test("daemon routes real harness tasks, continues sessions on their harness, and reports providers", async () => {
