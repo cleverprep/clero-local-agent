@@ -1,3 +1,4 @@
+import { HarnessLogins } from "../../coding-agents/src/harness-login.ts";
 import { readAccountQuota } from "../../coding-agents/src/account-quota.ts";
 import { harnessQuotaExecutable } from "../../coding-agents/src/detection.ts";
 import os from "node:os";
@@ -610,6 +611,7 @@ export class LocalRuntimeDaemon {
   private readonly registry = new ToolRegistry();
   private readonly websocket: RuntimeWebSocketClient;
   private readonly options: LocalRuntimeDaemonOptions;
+  private readonly harnessLogins = new HarnessLogins();
   private readonly quotaReads = new Map<CodingAgentProvider, {
     owner: number; command: string; expires: number; result: ReturnType<typeof readAccountQuota>;
   }>();
@@ -703,7 +705,7 @@ export class LocalRuntimeDaemon {
     // Browser viewer control (take control, heartbeat) must not wait behind a running browser action.
     if (isApprovalResponseMessage(message) || isCompletionAckMessage(message)
         || (isControlRequestMessage(message) && message.action.startsWith("desktop_browser."))
-        || (isControlRequestMessage(message) && (message.action === "detect_coding_agents" || message.action === "read_harness_quota"))
+        || (isControlRequestMessage(message) && (message.action === "detect_coding_agents" || message.action === "read_harness_quota" || message.action === "harness_login"))
         // Opening a session in its desktop app runs one bounded process, and
         // finding the session an app began is a bounded read of file names and
         // times; neither touches daemon state, so neither must wait for, or
@@ -1374,6 +1376,18 @@ export class LocalRuntimeDaemon {
       case "list_capabilities":
         return okControlResult(message.request_id, this.registry.capabilities() as unknown as JsonObject[]);
 
+      case "harness_login": {
+        const { provider, owner_id: owner } = args;
+        if (typeof owner !== "number" || !Number.isSafeInteger(owner) || owner <= 0 ||
+            typeof provider !== "string" || !isCodingAgentProvider(provider) || !this.codingAgentEnabled() ||
+            !this.runnableCodingProviders().providers.includes(provider)) return okControlResult(message.request_id, { state: "unavailable" });
+        const command = args.operation === "start"
+          ? harnessQuotaExecutable(harnessDetectionInput(undefined, this.options.capabilities?.codex), provider) : null;
+        const result = this.harnessLogins.request(provider, owner, args, command);
+        if (result.state === "complete") this.quotaReads.delete(provider);
+        return okControlResult(message.request_id, result);
+      }
+
       case "read_harness_quota":
         return okControlResult(message.request_id, { quota: await this.accountQuota(args) });
 
@@ -1466,6 +1480,7 @@ export class LocalRuntimeDaemon {
   }
 
   private clearQuotaReads(): void {
+    this.harnessLogins.clear();
     this.quotaController.abort();
     this.quotaController = new AbortController();
     this.quotaReads.clear();
