@@ -176,6 +176,7 @@ export type ControlAction =
   | "get_daemon_status"
   | "list_capabilities"
   | "detect_coding_agents"
+  | "harness_login"
   | "read_harness_quota"
   | "get_coding_agent_config"
   | "set_coding_agent_config"
