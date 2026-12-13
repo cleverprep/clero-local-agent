@@ -226,6 +226,7 @@ export type HeartbeatMessage = {
 };
 
 export type LocalTaskCompletedMessage = {
+  turn_changes?: JsonObject;
   type: "local_task_completed";
   request_id?: string;
   tool: ToolName;
@@ -720,6 +721,7 @@ export function inputSchemaForTool(tool: string): JsonSchema {
           ),
           project: stringSchema("Preferred project key/name from workspace.list_projects. Use this instead of inventing absolute paths."),
           cwd: stringSchema("Optional allowed working directory for the task. Prefer project unless the user provided an exact path."),
+          expected_branch: stringSchema("Refuse to launch unless this exact local branch is checked out in the task directory. Never switch branches."),
           continue_session: booleanSchema("Continue the previous local coding-agent session for this agent/project when available. Defaults to false."),
           session_key: stringSchema("Optional stable session key. Use the same key with continue_session=true to resume a specific coding-agent session."),
           provider_session_id: stringSchema("Optional provider conversation id previously returned by this coding agent. When continue_session=true, use it to resume after the connector or desktop app restarts."),

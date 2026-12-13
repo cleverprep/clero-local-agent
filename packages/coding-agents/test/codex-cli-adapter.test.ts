@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +20,29 @@ import {
   type CodingSessionState,
   type CodingTaskEvent
 } from "../src/index.ts";
+
+test("each harness refuses to launch on a different branch without switching it", async (t) => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "clero-branch-test-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: workspace });
+  const options = {
+    workspacePolicy: new WorkspacePolicy({ allowedDirectories: [workspace] }),
+    command: await createFakeCodex(workspace, 0)
+  };
+  const context = { requestId: "branch", leaseId: "lease", agentId: "agent" };
+  for (const Adapter of [CodexCliAdapter, ClaudeCodeAdapter, AntigravityCliAdapter, CursorCliAdapter]) {
+    const adapter = new Adapter(options);
+    await assert.rejects(
+      adapter.startTask({ prompt: "inspect repo", expected_branch: "feature" }, context),
+      /not on the expected branch/
+    );
+  }
+  assert.equal(execFileSync("git", ["symbolic-ref", "HEAD"], { cwd: workspace, encoding: "utf8" }).trim(), "refs/heads/main");
+  const adapter = new CodexCliAdapter(options);
+  const start = await adapter.startTask({ prompt: "inspect repo", expected_branch: "main" }, context);
+  const status = await waitForTerminalStatus(adapter, stringField(start, "task_id"));
+  assert.equal(status.status, "completed");
+});
 
 test("runs codex exec as an async JSONL task", async (t) => {
   const workspace = await mkdtemp(path.join(os.tmpdir(), "clero-codex-test-"));

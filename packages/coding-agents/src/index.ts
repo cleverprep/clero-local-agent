@@ -1,3 +1,4 @@
+import { TurnChanges, type ChangeReport } from "./turn-changes.ts";
 import { codingMessagePreview } from "./message-preview.ts";
 import { fileURLToPath } from "node:url";
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -99,6 +100,7 @@ export type CodingTaskEvent = {
 };
 
 export type CodingTask = {
+  turnChanges?: ChangeReport;
   task_id: string;
   request_id: string;
   provider: CodingAgentProvider;
@@ -497,6 +499,7 @@ export type CursorCliAdapterOptions = {
 };
 
 type StoredCodingTask = CodingTask & {
+  tracker?: TurnChanges;
   liveInput: boolean;
   terminalError?: string;
   liveCodex?: CodexLiveTurn;
@@ -580,7 +583,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     const images = parseTurnImages(args);
     const cwd = this.options.workspacePolicy.resolveProjectDirectory(optionalString(args, "project") ?? optionalString(args, "cwd"));
     await ensureExistingDirectory(cwd);
-    const gitBranch = await gitBranchFromDirectory(cwd);
+    let gitBranch = await gitBranchFromDirectory(cwd);
     const sandbox = effectiveSandbox(args, this.options.defaultSandbox);
     const reasoningEffort = reasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort;
     const sessionPlan = codingSessionPlan(args, context, cwd, this.sessions);
@@ -589,6 +592,9 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     }
     const approval = await this.ensureSandboxApproval(sandbox, cwd, promptWithImagesNote(prompt, images));
     const taskId = `codex_${randomUUID()}`;
+    const tracker = this.options.onTaskTerminal
+      ? await TurnChanges.prepare(cwd, this.options.workspacePolicy.listAllowedDirectories())
+      : undefined;
     const imageFiles = await this.turnImages.write(taskId, images);
     // Release staged images if argument construction or spawn fails.
     let cliArgs: string[];
@@ -604,6 +610,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
         codexImageArgs(imageFiles?.paths ?? [])
       );
       // A bare name is found on the harness search path, which the process also gets.
+      gitBranch = await checkedLaunchBranch(cwd, args, gitBranch);
       child = spawn(harnessSpawnCommand(this.command),cliArgs, {
         cwd,
         stdio: "pipe",
@@ -657,6 +664,8 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       ...(images.length > 0 ? { images: summarizeTurnImages(images) } : {})
     };
 
+    task.tracker = tracker;
+    tracker?.start();
     this.tasks.set(taskId, task);
     this.startLeaseHeartbeat(task);
     this.appendProcessEvent(task, "process.started", {
@@ -1017,6 +1026,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       ...event,
       index: task.nextEventIndex++
     };
+    task.tracker?.observe(indexedEvent);
     task.events.push(indexedEvent);
     task.events_count = task.nextEventIndex;
     task.last_event_type = indexedEvent.type;
@@ -1055,7 +1065,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     task.terminalCallbackCalled = true;
     this.stopLeaseHeartbeat(task);
     void this.turnImages.release(task.task_id);
-    this.options.onTaskTerminal?.(task);
+    notifyWithChanges(task, this.options.onTaskTerminal);
   }
 
   private startLeaseHeartbeat(task: StoredCodingTask): void {
@@ -1104,6 +1114,9 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
     const approval = await this.ensureSandboxApproval(sandbox, cwd, prompt);
     const sessionPlan = codingSessionPlan(args, context, cwd, this.sessions);
     const taskId = `antigravity_${randomUUID()}`;
+    const tracker = this.options.onTaskTerminal
+      ? await TurnChanges.prepare(cwd, this.options.workspacePolicy.listAllowedDirectories())
+      : undefined;
     const antigravityLogFile = antigravityCliLogFile();
     const antigravityLogStartByte = await fileSize(antigravityLogFile);
     const runModel = optionalString(args, "model");
@@ -1117,6 +1130,7 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
     const cliArgs = this.antigravityArgs(sandbox, sessionPlan, model, reasoningEffort);
     const sidebarUrl = optionalString(args, "live_hook_url");
     if (sidebarUrl) await ensureAntigravitySidebarHook().catch(() => undefined);
+    await checkedLaunchBranch(cwd, args);
     const child = this.spawnAntigravityProcess(cliArgs, cwd, sidebarUrl);
 
     const task: StoredCodingTask = {
@@ -1163,6 +1177,8 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
       actionState: new Map()
     };
 
+    task.tracker = tracker;
+    tracker?.start();
     this.tasks.set(taskId, task);
     this.startLeaseHeartbeat(task);
     this.appendProcessEvent(task, "process.started", {
@@ -1496,6 +1512,7 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
       ...event,
       index: task.nextEventIndex++
     };
+    task.tracker?.observe(indexedEvent);
     task.events.push(indexedEvent);
     task.events_count = task.nextEventIndex;
     task.last_event_type = indexedEvent.type;
@@ -1533,7 +1550,7 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
 
     task.terminalCallbackCalled = true;
     this.stopLeaseHeartbeat(task);
-    this.options.onTaskTerminal?.(task);
+    notifyWithChanges(task, this.options.onTaskTerminal);
   }
 
   private startLeaseHeartbeat(task: StoredCodingTask): void {
@@ -1592,12 +1609,16 @@ export class CursorCliAdapter implements CodingAgentAdapter {
       }
     }
     const taskId = `cursor_${randomUUID()}`;
+    const tracker = this.options.onTaskTerminal
+      ? await TurnChanges.prepare(cwd, this.options.workspacePolicy.listAllowedDirectories())
+      : undefined;
     const model = optionalString(args, "model") ?? this.options.defaultModel;
     const cliArgs = this.cursorArgs(prompt, cwd, sandbox, model, sessionPlan);
     const sidebarUrl = optionalString(args, "live_hook_url");
     if (sidebarUrl && existsSync(sidebarHook) && await this.supportsSidebarPlugin()) {
       cliArgs.unshift("--plugin-dir", sidebarPlugin);
     }
+    await checkedLaunchBranch(cwd, args);
     const child = this.spawnCursorProcess(cliArgs, cwd, sidebarUrl);
 
     const task: StoredCodingTask = {
@@ -1641,6 +1662,8 @@ export class CursorCliAdapter implements CodingAgentAdapter {
       actionState: new Map()
     };
 
+    task.tracker = tracker;
+    tracker?.start();
     this.tasks.set(taskId, task);
     if (task.provider_session_id) {
       rememberCodingSession(this.sessions, task, task.provider_session_id);
@@ -2009,6 +2032,7 @@ export class CursorCliAdapter implements CodingAgentAdapter {
       ...event,
       index: task.nextEventIndex++
     };
+    task.tracker?.observe(indexedEvent);
     task.events.push(indexedEvent);
     task.events_count = task.nextEventIndex;
     task.last_event_type = indexedEvent.type;
@@ -2046,7 +2070,7 @@ export class CursorCliAdapter implements CodingAgentAdapter {
 
     task.terminalCallbackCalled = true;
     this.stopLeaseHeartbeat(task);
-    this.options.onTaskTerminal?.(task);
+    notifyWithChanges(task, this.options.onTaskTerminal);
   }
 
   private startLeaseHeartbeat(task: StoredCodingTask): void {
@@ -2095,6 +2119,9 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     const approval = await this.ensurePermissionApproval(permissionMode, cwd, promptWithImagesNote(prompt, images));
     const sessionPlan = codingSessionPlan(args, context, cwd, this.sessions);
     const taskId = `claude_${randomUUID()}`;
+    const tracker = this.options.onTaskTerminal
+      ? await TurnChanges.prepare(cwd, this.options.workspacePolicy.listAllowedDirectories())
+      : undefined;
     const model = optionalString(args, "model") ?? this.options.defaultModel;
     const reasoningEffort =
       claudeReasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort;
@@ -2104,6 +2131,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     // In print mode, let background workers finish even when the parent is idle overnight.
     env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS ??= "0";
     // A bare name is found on the harness search path, which the process also gets.
+    await checkedLaunchBranch(cwd, args);
     const child = spawn(harnessSpawnCommand(this.command), cliArgs, {
       cwd,
       stdio: "pipe",
@@ -2153,6 +2181,8 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       ...(images.length > 0 ? { images: summarizeTurnImages(images) } : {})
     };
 
+    task.tracker = tracker;
+    tracker?.start();
     this.tasks.set(taskId, task);
     this.startLeaseHeartbeat(task);
     this.appendProcessEvent(task, "process.started", {
@@ -2527,6 +2557,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       ...event,
       index: task.nextEventIndex++
     };
+    task.tracker?.observe(indexedEvent);
     task.events.push(indexedEvent);
     task.events_count = task.nextEventIndex;
     task.last_event_type = indexedEvent.type;
@@ -2566,7 +2597,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
 
     task.terminalCallbackCalled = true;
     this.stopLeaseHeartbeat(task);
-    this.options.onTaskTerminal?.(task);
+    notifyWithChanges(task, this.options.onTaskTerminal);
   }
 
   private startLeaseHeartbeat(task: StoredCodingTask): void {
@@ -3021,6 +3052,22 @@ async function ensureExistingDirectory(directory: string): Promise<void> {
     }
     throw new ToolExecutionError("invalid_arguments", `cwd does not exist: ${directory}`);
   }
+}
+
+/** Last check after any async approval, session setup, or attachment writes.
+ * Git resolves linked worktrees and subdirectories without changing the checkout.
+ */
+async function checkedLaunchBranch(cwd: string, args: JsonObject, observed?: string): Promise<string | undefined> {
+  const expected = args.expected_branch;
+  if (expected === undefined) return observed;
+  const ref = await new Promise<string | null>(resolve => {
+    execFile("git", ["symbolic-ref", "--quiet", "HEAD"], { cwd, timeout: 5000, windowsHide: true },
+      (error, stdout) => resolve(error ? null : stdout.trimEnd()));
+  });
+  if (typeof expected !== "string" || !expected || ref !== `refs/heads/${expected}`) {
+    throw new ToolExecutionError("tool_failed", "The folder is not on the expected branch. No harness was launched.");
+  }
+  return expected;
 }
 
 async function gitBranchFromDirectory(directory: string): Promise<string | undefined> {
@@ -3639,4 +3686,14 @@ async function ensureAntigravitySidebarHook(): Promise<void> {
   const hook = { type: "command", command: quote(process.execPath) + " " + quote(sidebarHook), timeout: 3 };
   await writeFile(path.join(directory, "plugin.json"), JSON.stringify({ name: "clero-sidebar-input" }));
   await writeFile(path.join(directory, "hooks.json"), JSON.stringify({ "clero-sidebar-input": { PreInvocation: [hook] } }));
+}
+
+// Keep patches out of get_output, progress events and tool results.
+function notifyWithChanges(task: StoredCodingTask, callback?: (task: CodingTask) => void): void {
+  const tracker = task.tracker;
+  delete task.tracker;
+  if (!tracker) return callback?.(task);
+  void tracker.finish().catch(() => undefined).then(report => {
+    callback?.(report ? { ...task, turnChanges: report } : task);
+  });
 }
