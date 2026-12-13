@@ -137,3 +137,59 @@ test("an adjacent permitted checkout can contribute, with sensitive patch text w
   assert.equal(report?.repositories[0].name, "api");
   assert.deepEqual(report.repositories[0].files, [{ path: "other.ts", added: 1, removed: 1 }]);
 });
+
+test("JSON and YAML credential additions and removals keep counts only", async t => {
+  const cwd = repo(workspace(t), "api");
+  writeFileSync(join(cwd, "old.json"), '{"password": "example"}\n');
+  writeFileSync(join(cwd, "old.yaml"), "api_key: example\n");
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-qm", "configuration");
+  const turn = await TurnChanges.prepare(cwd, [cwd]);
+  turn.start();
+  for (const file of ["old.json", "old.yaml"]) {
+    unlinkSync(join(cwd, file));
+    edit(turn, file);
+  }
+  writeFileSync(join(cwd, "new.json"), '{"password": "example"}\n');
+  writeFileSync(join(cwd, "new.yaml"), "api_key: example\n");
+  edit(turn, "new.json");
+  edit(turn, "new.yaml");
+  const report = await turn.finish();
+  assert.deepEqual(report?.repositories[0].files, [
+    { path: "old.json", added: 0, removed: 1 },
+    { path: "old.yaml", added: 0, removed: 1 },
+    { path: "new.json", added: 1, removed: 0 },
+    { path: "new.yaml", added: 1, removed: 0 },
+  ]);
+});
+
+test("a branch switch omits that checkout and keeps independent repositories", async t => {
+  const dir = workspace(t);
+  const web = repo(dir, "web");
+  const api = repo(dir, "api");
+  git(web, "switch", "-qc", "feature");
+  writeFileSync(join(web, "existing.ts"), "unrelated branch content\n");
+  git(web, "add", ".");
+  git(web, "commit", "-qm", "pre-existing file");
+  git(web, "switch", "-q", "main");
+  const turn = await TurnChanges.prepare(dir, [dir]);
+  turn.start();
+  git(web, "switch", "-q", "feature");
+  writeFileSync(join(web, "existing.ts"), "unrelated branch content\nedit\n");
+  edit(turn, "web/existing.ts");
+  writeFileSync(join(api, "other.ts"), "intended edit\n");
+  edit(turn, "api/other.ts");
+  const report = await turn.finish();
+  assert.equal(report?.partial, true);
+  assert.deepEqual(report.repositories.map(r => r.name), ["api"]);
+});
+
+test("switching branches at the same commit still invalidates the baseline", async t => {
+  const cwd = repo(workspace(t), "app");
+  const turn = await TurnChanges.prepare(cwd, [cwd]);
+  turn.start();
+  git(cwd, "switch", "-qc", "other");
+  writeFileSync(join(cwd, "code.ts"), "edit\n");
+  edit(turn, "code.ts");
+  assert.equal(await turn.finish(), undefined);
+});

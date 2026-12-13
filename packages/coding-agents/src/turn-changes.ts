@@ -10,7 +10,7 @@ const maxFiles = 48;
 const maxBytes = 256 * 1024;
 const active = new Set<TurnChanges>();
 
-type Baseline = { root: string; head: string; branch: string; dirty: Set<string> };
+type Baseline = { root: string; head: string; branch: string; checkout: string; dirty: Set<string> };
 type FileChange = { path: string; added: number; removed: number; patch?: string };
 type Repository = { name: string; branch: string; files: FileChange[] };
 export type ChangeReport = { repositories: Repository[]; partial: boolean };
@@ -33,15 +33,31 @@ async function git(cwd: string, ...args: string[]) {
   return stdout;
 }
 
+// Compare the full ref, not its tip: a commit on the same branch is valid.
+// A detached checkout has no stable ref, so only the original commit qualifies.
+async function checkoutAt(root: string) {
+  const [head, ref] = (await git(root, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD")).trim().split("\n");
+  if (!head || !ref) throw new Error("Unknown checkout");
+  if (ref === "HEAD") return { head, checkout: head, branch: head.slice(0, 8) };
+  if (!ref.startsWith("refs/heads/")) throw new Error("Unknown branch");
+  return { head, checkout: ref, branch: ref.slice("refs/heads/".length) };
+}
+
+async function checkCheckout(repo: Baseline) {
+  if ((await checkoutAt(repo.root)).checkout !== repo.checkout) throw new Error("Checkout changed");
+}
+
 // Store paths, never copies of unrelated user edits. Include ignored paths so
 // staging an existing ignored file later cannot make it look like a new file.
 async function baseline(directory: string): Promise<Baseline> {
   const root = await realpath((await git(directory, "rev-parse", "--show-toplevel")).trimEnd());
+  const initial = await checkoutAt(root);
   const status = await git(root, "status", "--porcelain=v1", "-z", "--no-renames",
     "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=all");
   const dirty = new Set(status.split("\0").filter(Boolean).map(entry => entry.slice(3).replace(/\/$/, "")));
-  const [head, branch] = (await git(root, "rev-parse", "HEAD", "--abbrev-ref", "HEAD")).trim().split("\n");
-  return { root, head, dirty, branch: branch === "HEAD" ? head.slice(0, 8) : branch };
+  const repo = { root, dirty, ...initial };
+  await checkCheckout(repo);
+  return repo;
 }
 
 async function discover(cwd: string, allowed: string[]) {
@@ -175,7 +191,7 @@ export class TurnChanges {
   }
 
   async finish(): Promise<ChangeReport | undefined> {
-    const groups = new Map<string, Repository>();
+    const groups = new Map<Baseline, Repository>();
     let remaining = 48 * 1024;
     const deadline = Date.now() + 2500;
     try {
@@ -186,17 +202,27 @@ export class TurnChanges {
           continue;
         }
         try {
+          if (!groups.has(repo)) await checkCheckout(repo);
           const entry = await change(repo, file, stamp);
           if (!entry) continue;
           const bytes = Buffer.byteLength(entry.patch ?? "");
           if (bytes > Math.min(remaining, 16 * 1024)
-            || /-----BEGIN [^\n]*PRIVATE KEY-----|(?:password|api[_-]?key|secret|access[_-]?token)\s*[:=]\s*["'][^"']+/i.test(entry.patch ?? "")) delete entry.patch;
+            || /-----BEGIN [^\n]*PRIVATE KEY-----|(?:password|api[_-]?key|secret|access[_-]?token)["']?\s*[:=]/i.test(entry.patch ?? "")) delete entry.patch;
           else remaining -= bytes;
-          const group = groups.get(repo.root) ?? { name: path.basename(repo.root), branch: repo.branch, files: [] };
+          const group = groups.get(repo) ?? { name: path.basename(repo.root), branch: repo.branch, files: [] };
           group.files.push(entry);
-          groups.set(repo.root, group);
+          groups.set(repo, group);
         } catch { this.partial = true; }
       }
+      // Discard the entire repository if it changed while collecting hunks.
+      await Promise.all([...groups.keys()].map(async repo => {
+        try {
+          await checkCheckout(repo);
+        } catch {
+          groups.delete(repo);
+          this.partial = true;
+        }
+      }));
       if (groups.size) return { repositories: [...groups.values()], partial: this.partial };
     } finally {
       active.delete(this);

@@ -583,7 +583,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     const images = parseTurnImages(args);
     const cwd = this.options.workspacePolicy.resolveProjectDirectory(optionalString(args, "project") ?? optionalString(args, "cwd"));
     await ensureExistingDirectory(cwd);
-    const gitBranch = await gitBranchFromDirectory(cwd);
+    let gitBranch = await gitBranchFromDirectory(cwd);
     const sandbox = effectiveSandbox(args, this.options.defaultSandbox);
     const reasoningEffort = reasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort;
     const sessionPlan = codingSessionPlan(args, context, cwd, this.sessions);
@@ -610,6 +610,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
         codexImageArgs(imageFiles?.paths ?? [])
       );
       // A bare name is found on the harness search path, which the process also gets.
+      gitBranch = await checkedLaunchBranch(cwd, args, gitBranch);
       child = spawn(harnessSpawnCommand(this.command),cliArgs, {
         cwd,
         stdio: "pipe",
@@ -1129,6 +1130,7 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
     const cliArgs = this.antigravityArgs(sandbox, sessionPlan, model, reasoningEffort);
     const sidebarUrl = optionalString(args, "live_hook_url");
     if (sidebarUrl) await ensureAntigravitySidebarHook().catch(() => undefined);
+    await checkedLaunchBranch(cwd, args);
     const child = this.spawnAntigravityProcess(cliArgs, cwd, sidebarUrl);
 
     const task: StoredCodingTask = {
@@ -1616,6 +1618,7 @@ export class CursorCliAdapter implements CodingAgentAdapter {
     if (sidebarUrl && existsSync(sidebarHook) && await this.supportsSidebarPlugin()) {
       cliArgs.unshift("--plugin-dir", sidebarPlugin);
     }
+    await checkedLaunchBranch(cwd, args);
     const child = this.spawnCursorProcess(cliArgs, cwd, sidebarUrl);
 
     const task: StoredCodingTask = {
@@ -2128,6 +2131,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     // In print mode, let background workers finish even when the parent is idle overnight.
     env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS ??= "0";
     // A bare name is found on the harness search path, which the process also gets.
+    await checkedLaunchBranch(cwd, args);
     const child = spawn(harnessSpawnCommand(this.command), cliArgs, {
       cwd,
       stdio: "pipe",
@@ -3048,6 +3052,22 @@ async function ensureExistingDirectory(directory: string): Promise<void> {
     }
     throw new ToolExecutionError("invalid_arguments", `cwd does not exist: ${directory}`);
   }
+}
+
+/** Last check after any async approval, session setup, or attachment writes.
+ * Git resolves linked worktrees and subdirectories without changing the checkout.
+ */
+async function checkedLaunchBranch(cwd: string, args: JsonObject, observed?: string): Promise<string | undefined> {
+  const expected = args.expected_branch;
+  if (expected === undefined) return observed;
+  const ref = await new Promise<string | null>(resolve => {
+    execFile("git", ["symbolic-ref", "--quiet", "HEAD"], { cwd, timeout: 5000, windowsHide: true },
+      (error, stdout) => resolve(error ? null : stdout.trimEnd()));
+  });
+  if (typeof expected !== "string" || !expected || ref !== `refs/heads/${expected}`) {
+    throw new ToolExecutionError("tool_failed", "The folder is not on the expected branch. No harness was launched.");
+  }
+  return expected;
 }
 
 async function gitBranchFromDirectory(directory: string): Promise<string | undefined> {
