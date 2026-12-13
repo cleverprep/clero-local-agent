@@ -226,6 +226,7 @@ export type HeartbeatMessage = {
 };
 
 export type LocalTaskCompletedMessage = {
+  turn_changes?: JsonObject;
   type: "local_task_completed";
   request_id?: string;
   tool: ToolName;

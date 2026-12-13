@@ -1085,6 +1085,7 @@ export class LocalRuntimeDaemon {
       task_id: task.task_id,
       local_task_id: task.task_id,
       status: task.status,
+      ...(task.turnChanges ? { turn_changes: task.turnChanges } : {}),
       result: {
         provider: task.provider,
         request_id: task.request_id,

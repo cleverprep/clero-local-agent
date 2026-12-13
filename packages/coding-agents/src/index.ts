@@ -1,3 +1,4 @@
+import { TurnChanges, type ChangeReport } from "./turn-changes.ts";
 import { codingMessagePreview } from "./message-preview.ts";
 import { fileURLToPath } from "node:url";
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -99,6 +100,7 @@ export type CodingTaskEvent = {
 };
 
 export type CodingTask = {
+  turnChanges?: ChangeReport;
   task_id: string;
   request_id: string;
   provider: CodingAgentProvider;
@@ -497,6 +499,7 @@ export type CursorCliAdapterOptions = {
 };
 
 type StoredCodingTask = CodingTask & {
+  tracker?: TurnChanges;
   liveInput: boolean;
   terminalError?: string;
   liveCodex?: CodexLiveTurn;
@@ -589,6 +592,9 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     }
     const approval = await this.ensureSandboxApproval(sandbox, cwd, promptWithImagesNote(prompt, images));
     const taskId = `codex_${randomUUID()}`;
+    const tracker = this.options.onTaskTerminal
+      ? await TurnChanges.prepare(cwd, this.options.workspacePolicy.listAllowedDirectories())
+      : undefined;
     const imageFiles = await this.turnImages.write(taskId, images);
     // Release staged images if argument construction or spawn fails.
     let cliArgs: string[];
@@ -657,6 +663,8 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       ...(images.length > 0 ? { images: summarizeTurnImages(images) } : {})
     };
 
+    task.tracker = tracker;
+    tracker?.start();
     this.tasks.set(taskId, task);
     this.startLeaseHeartbeat(task);
     this.appendProcessEvent(task, "process.started", {
@@ -1017,6 +1025,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
       ...event,
       index: task.nextEventIndex++
     };
+    task.tracker?.observe(indexedEvent);
     task.events.push(indexedEvent);
     task.events_count = task.nextEventIndex;
     task.last_event_type = indexedEvent.type;
@@ -1055,7 +1064,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
     task.terminalCallbackCalled = true;
     this.stopLeaseHeartbeat(task);
     void this.turnImages.release(task.task_id);
-    this.options.onTaskTerminal?.(task);
+    notifyWithChanges(task, this.options.onTaskTerminal);
   }
 
   private startLeaseHeartbeat(task: StoredCodingTask): void {
@@ -1104,6 +1113,9 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
     const approval = await this.ensureSandboxApproval(sandbox, cwd, prompt);
     const sessionPlan = codingSessionPlan(args, context, cwd, this.sessions);
     const taskId = `antigravity_${randomUUID()}`;
+    const tracker = this.options.onTaskTerminal
+      ? await TurnChanges.prepare(cwd, this.options.workspacePolicy.listAllowedDirectories())
+      : undefined;
     const antigravityLogFile = antigravityCliLogFile();
     const antigravityLogStartByte = await fileSize(antigravityLogFile);
     const runModel = optionalString(args, "model");
@@ -1163,6 +1175,8 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
       actionState: new Map()
     };
 
+    task.tracker = tracker;
+    tracker?.start();
     this.tasks.set(taskId, task);
     this.startLeaseHeartbeat(task);
     this.appendProcessEvent(task, "process.started", {
@@ -1496,6 +1510,7 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
       ...event,
       index: task.nextEventIndex++
     };
+    task.tracker?.observe(indexedEvent);
     task.events.push(indexedEvent);
     task.events_count = task.nextEventIndex;
     task.last_event_type = indexedEvent.type;
@@ -1533,7 +1548,7 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
 
     task.terminalCallbackCalled = true;
     this.stopLeaseHeartbeat(task);
-    this.options.onTaskTerminal?.(task);
+    notifyWithChanges(task, this.options.onTaskTerminal);
   }
 
   private startLeaseHeartbeat(task: StoredCodingTask): void {
@@ -1592,6 +1607,9 @@ export class CursorCliAdapter implements CodingAgentAdapter {
       }
     }
     const taskId = `cursor_${randomUUID()}`;
+    const tracker = this.options.onTaskTerminal
+      ? await TurnChanges.prepare(cwd, this.options.workspacePolicy.listAllowedDirectories())
+      : undefined;
     const model = optionalString(args, "model") ?? this.options.defaultModel;
     const cliArgs = this.cursorArgs(prompt, cwd, sandbox, model, sessionPlan);
     const sidebarUrl = optionalString(args, "live_hook_url");
@@ -1641,6 +1659,8 @@ export class CursorCliAdapter implements CodingAgentAdapter {
       actionState: new Map()
     };
 
+    task.tracker = tracker;
+    tracker?.start();
     this.tasks.set(taskId, task);
     if (task.provider_session_id) {
       rememberCodingSession(this.sessions, task, task.provider_session_id);
@@ -2009,6 +2029,7 @@ export class CursorCliAdapter implements CodingAgentAdapter {
       ...event,
       index: task.nextEventIndex++
     };
+    task.tracker?.observe(indexedEvent);
     task.events.push(indexedEvent);
     task.events_count = task.nextEventIndex;
     task.last_event_type = indexedEvent.type;
@@ -2046,7 +2067,7 @@ export class CursorCliAdapter implements CodingAgentAdapter {
 
     task.terminalCallbackCalled = true;
     this.stopLeaseHeartbeat(task);
-    this.options.onTaskTerminal?.(task);
+    notifyWithChanges(task, this.options.onTaskTerminal);
   }
 
   private startLeaseHeartbeat(task: StoredCodingTask): void {
@@ -2095,6 +2116,9 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     const approval = await this.ensurePermissionApproval(permissionMode, cwd, promptWithImagesNote(prompt, images));
     const sessionPlan = codingSessionPlan(args, context, cwd, this.sessions);
     const taskId = `claude_${randomUUID()}`;
+    const tracker = this.options.onTaskTerminal
+      ? await TurnChanges.prepare(cwd, this.options.workspacePolicy.listAllowedDirectories())
+      : undefined;
     const model = optionalString(args, "model") ?? this.options.defaultModel;
     const reasoningEffort =
       claudeReasoningEffortArg(args, "reasoning_effort") ?? this.options.defaultReasoningEffort;
@@ -2153,6 +2177,8 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       ...(images.length > 0 ? { images: summarizeTurnImages(images) } : {})
     };
 
+    task.tracker = tracker;
+    tracker?.start();
     this.tasks.set(taskId, task);
     this.startLeaseHeartbeat(task);
     this.appendProcessEvent(task, "process.started", {
@@ -2527,6 +2553,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       ...event,
       index: task.nextEventIndex++
     };
+    task.tracker?.observe(indexedEvent);
     task.events.push(indexedEvent);
     task.events_count = task.nextEventIndex;
     task.last_event_type = indexedEvent.type;
@@ -2566,7 +2593,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
 
     task.terminalCallbackCalled = true;
     this.stopLeaseHeartbeat(task);
-    this.options.onTaskTerminal?.(task);
+    notifyWithChanges(task, this.options.onTaskTerminal);
   }
 
   private startLeaseHeartbeat(task: StoredCodingTask): void {
@@ -3639,4 +3666,14 @@ async function ensureAntigravitySidebarHook(): Promise<void> {
   const hook = { type: "command", command: quote(process.execPath) + " " + quote(sidebarHook), timeout: 3 };
   await writeFile(path.join(directory, "plugin.json"), JSON.stringify({ name: "clero-sidebar-input" }));
   await writeFile(path.join(directory, "hooks.json"), JSON.stringify({ "clero-sidebar-input": { PreInvocation: [hook] } }));
+}
+
+// Keep patches out of get_output, progress events and tool results.
+function notifyWithChanges(task: StoredCodingTask, callback?: (task: CodingTask) => void): void {
+  const tracker = task.tracker;
+  delete task.tracker;
+  if (!tracker) return callback?.(task);
+  void tracker.finish().catch(() => undefined).then(report => {
+    callback?.(report ? { ...task, turnChanges: report } : task);
+  });
 }
