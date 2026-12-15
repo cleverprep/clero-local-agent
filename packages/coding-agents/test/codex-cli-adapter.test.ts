@@ -807,14 +807,14 @@ test("an antigravity run that stops on a soft-denied call names the call on the 
   // Shaped like agy's headless notice; its exact wording is not verified against a real run.
   const refused = "Run required the run_command tool that headless mode cannot prompt for, so it was auto-denied.";
   const notice = `${refused} Add an allow-rule under permissions.allow in settings.json (e.g. command(git status -sb))`;
-  const run = async (name: string, stdout: string, stderr: string): Promise<JsonObject> => {
+  const run = async (name: string, stdout: string, stderr: string, exitCode = 0): Promise<JsonObject> => {
     const command = path.join(workspace, `${name}.js`);
     await writeFile(command, `#!/usr/bin/env node
 process.stdin.resume();
 process.stdin.on("end", () => {
   process.stderr.write(${JSON.stringify(stderr)});
   process.stdout.write(${JSON.stringify(stdout)});
-  process.exit(0);
+  process.exitCode = ${exitCode};
 });
 `);
     await chmod(command, 0o755);
@@ -831,6 +831,16 @@ process.stdin.on("end", () => {
   const recovered = await run("recovered", "Checked it another way.\n", `${notice}\n`);
   assert.equal(recovered.status, "completed");
   assert.equal("blocked_reason" in recovered, false);
+  await t.test("a JSON reply counts as recovery in text mode", async () => {
+    const json = await run("json", '{"ok":true}\n', `${notice}\n`);
+    assert.equal(json.status, "completed");
+    assert.equal("blocked_reason" in json, false);
+  });
+  await t.test("a later process failure takes precedence over the notice", async () => {
+    const failed = await run("failed", "", `${notice}\nError: connection timed out\n`, 1);
+    assert.equal(failed.status, "failed");
+    assert.equal("blocked_reason" in failed, false);
+  });
   const long = await run("long", "", `${refused.slice(0, -1)} ${"x".repeat(600)}\n`);
   const reason = stringField(long, "blocked_reason");
   assert.ok(!reason.includes("\n") && reason.endsWith("…") && reason.length < 460);

@@ -1219,9 +1219,11 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
     this.flushStdoutBuffer(task);
     task.exit_code = code;
     if (task.status !== "cancelled") {
-      // Without a reply after a soft-denied call the run stopped on it. A reply means it
-      // recovered, so the notice alone never blocks (and never kills the run mid-turn).
-      if (!task.liveInput && !task.final_message?.trim()) task.blocked_reason ??= antigravityRefusalFromStderr(task.stderr);
+      // Only infer a soft denial on a silent success. In text mode a JSON reply can
+      // leave final_message empty, so check stdout directly.
+      if (!task.liveInput && code === 0 && !task.stdout.trim()) {
+        task.blocked_reason ??= antigravityRefusalFromStderr(task.stderr);
+      }
       task.status = statusFromExit(task, code, "Antigravity");
     }
     task.finished_at = new Date().toISOString();
