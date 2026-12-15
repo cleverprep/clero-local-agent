@@ -801,6 +801,53 @@ test("drops the configured antigravity effort for a configured model that carrie
   assert.deepEqual(stringArrayField(objectField(started, "data"), "args"), ["--model", "claude-opus-5-5-high", "--sandbox"]);
 });
 
+test("an antigravity run that stops on a soft-denied call names the call on the blocked reason's first line", async (t) => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "clero-antigravity-test-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  // Shaped like agy's headless notice; its exact wording is not verified against a real run.
+  const refused = "Run required the run_command tool that headless mode cannot prompt for, so it was auto-denied.";
+  const notice = `${refused} Add an allow-rule under permissions.allow in settings.json (e.g. command(git status -sb))`;
+  const run = async (name: string, stdout: string, stderr: string, exitCode = 0): Promise<JsonObject> => {
+    const command = path.join(workspace, `${name}.js`);
+    await writeFile(command, `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stderr.write(${JSON.stringify(stderr)});
+  process.stdout.write(${JSON.stringify(stdout)});
+  process.exitCode = ${exitCode};
+});
+`);
+    await chmod(command, 0o755);
+    const adapter = new AntigravityCliAdapter({ workspacePolicy: new WorkspacePolicy({ allowedDirectories: [workspace] }), command });
+    const start = await adapter.startTask({ prompt: "inspect repo", cwd: workspace }, { requestId: "r", taskId: name });
+    return waitForTerminalStatus(adapter, stringField(start, "task_id"));
+  };
+
+  const blocked = await run("denied", "", `loading\n\u001b[33m${notice}\u001b[0m\n`);
+  assert.equal(blocked.status, "blocked");
+  // The reason says what was refused, never which allow-rule would permit it.
+  assert.equal(stringField(blocked, "blocked_reason"), `Antigravity refused a call that requires approval: ${refused}`);
+  // A reply after the denial means the run recovered.
+  const recovered = await run("recovered", "Checked it another way.\n", `${notice}\n`);
+  assert.equal(recovered.status, "completed");
+  assert.equal("blocked_reason" in recovered, false);
+  await t.test("a JSON reply counts as recovery in text mode", async () => {
+    const json = await run("json", '{"ok":true}\n', `${notice}\n`);
+    assert.equal(json.status, "completed");
+    assert.equal("blocked_reason" in json, false);
+  });
+  await t.test("a later process failure takes precedence over the notice", async () => {
+    const failed = await run("failed", "", `${notice}\nError: connection timed out\n`, 1);
+    assert.equal(failed.status, "failed");
+    assert.equal("blocked_reason" in failed, false);
+  });
+  const long = await run("long", "", `${refused.slice(0, -1)} ${"x".repeat(600)}\n`);
+  const reason = stringField(long, "blocked_reason");
+  assert.ok(!reason.includes("\n") && reason.endsWith("…") && reason.length < 460);
+  // Without the notice nothing changes.
+  assert.equal((await run("quiet", "", "")).status, "completed");
+});
+
 test("runs cursor agent as an async stream-json task", async (t) => {
   const workspace = await mkdtemp(path.join(os.tmpdir(), "clero-cursor-test-"));
   t.after(() => rm(workspace, { recursive: true, force: true }));

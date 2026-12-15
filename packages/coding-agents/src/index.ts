@@ -1219,6 +1219,11 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
     this.flushStdoutBuffer(task);
     task.exit_code = code;
     if (task.status !== "cancelled") {
+      // Only infer a soft denial on a silent success. In text mode a JSON reply can
+      // leave final_message empty, so check stdout directly.
+      if (!task.liveInput && code === 0 && !task.stdout.trim()) {
+        task.blocked_reason ??= antigravityRefusalFromStderr(task.stderr);
+      }
       task.status = statusFromExit(task, code, "Antigravity");
     }
     task.finished_at = new Date().toISOString();
@@ -3552,6 +3557,20 @@ function lastProcessDiagnostic(task: StoredCodingTask): string | undefined {
   if (last?.source === "stderr") return task.stderr.trimEnd().split(/\r?\n/).at(-1)?.trim();
   if (last?.source === "stdout") return last.text?.trim();
   return undefined;
+}
+
+// A headless run soft-denies a call that needs approval and prints a stderr notice naming
+// the tool and the allow-rule that would permit it ("... headless mode cannot prompt for,
+// so ... auto-denied ..."). The backend shows only a blocked reason's first line, so the
+// notice goes on it, on one line. Agents read that line: it says what was refused, and
+// leaves out the notice's advice on which allow-rule to add (a person's decision).
+function antigravityRefusalFromStderr(stderr: string): string | undefined {
+  const notice = stderr.split(/\r?\n/).findLast(line => /headless mode cannot prompt/i.test(line));
+  const line = notice?.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\s+/g, " ")
+    .replace(/\.?\s*Add an allow-rule\b.*$/i, ".").trim();
+  if (!line) return;
+  // "requires approval" keeps the reason classified as blocked.
+  return `Antigravity refused a call that requires approval: ${line.length > 400 ? `${line.slice(0, 399).trimEnd()}…` : line}`;
 }
 
 // A live harness can recover from a denied tool call. Classify only the final
