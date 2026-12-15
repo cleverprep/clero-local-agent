@@ -9,9 +9,10 @@ import os from "node:os";
 import path from "node:path";
 import type { ApprovalProvider } from "@clero-local-agent/approvals";
 import { ToolExecutionError, type ToolDefinition, type ToolExecutionContext } from "@clero-local-agent/mcp-runtime";
-import { isJsonObject, type JsonObject, type JsonValue } from "@clero-local-agent/protocol";
+import { isJsonObject, type JsonObject, type JsonValue, type RunTokenUsage } from "@clero-local-agent/protocol";
 import type { WorkspacePolicy } from "@clero-local-agent/workspace";
 import { CodexLiveTurn } from "./codex-live-turn.ts";
+import { addTokenUsage, claudeTokenUsage, codexTokenUsage } from "./token-usage.ts";
 import { isAgentRunCall } from "./open-in-app.ts";
 import { harnessEnvironment, harnessLookupEnvironment, isAppBundleHarnessDirectory } from "./harness-path.ts";
 import {
@@ -101,6 +102,8 @@ export type CodingTaskEvent = {
 
 export type CodingTask = {
   turnChanges?: ChangeReport;
+  /** Token counts the harness printed at its latest turn boundary; sent as `token_usage`, never in the event log. */
+  tokenUsage?: RunTokenUsage;
   task_id: string;
   request_id: string;
   provider: CodingAgentProvider;
@@ -686,7 +689,7 @@ export class CodexCliAdapter implements CodingAgentAdapter {
           task.stderr = appendBounded(task.stderr, message, this.maxOutputBytes);
           task.output = appendBounded(task.output, message, this.maxOutputBytes);
         }
-      });
+      }, usage => reportTokenUsage(task, usage, this.options.onTaskEvent));
     } else {
       child.stdout.on("data", (chunk: Buffer) => this.handleStdoutChunk(task, chunk.toString("utf8")));
     }
@@ -950,6 +953,10 @@ export class CodexCliAdapter implements CodingAgentAdapter {
 
     if (type === "item.completed" && isJsonObject(event.item)) {
       this.handleCompletedItem(task, event.item);
+    }
+
+    if (type === "turn.completed") {
+      reportTokenUsage(task, codexTokenUsage(event.usage, task.codex_thread_id), this.options.onTaskEvent);
     }
 
     if (task.liveInput) {
@@ -2456,6 +2463,10 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       rememberCodingSession(this.sessions, task, sessionId);
     }
 
+    if (type === "result") {
+      reportTokenUsage(task, claudeTokenUsage(event), this.options.onTaskEvent);
+    }
+
     if (task.liveInput) {
       task.terminalError ??= terminalErrorFromEvent(event);
       return;
@@ -2823,6 +2834,13 @@ function rememberCodingSession(
     cwd: task.cwd,
     updatedAt: new Date().toISOString()
   });
+}
+
+/** At harness turn boundaries only. Kept out of publicTask, get_output and the event log. */
+function reportTokenUsage(task: StoredCodingTask, usage: RunTokenUsage | undefined, notify?: (task: CodingTask, event: CodingTaskEvent) => void) {
+  if (!usage) return;
+  task.tokenUsage = addTokenUsage(task.tokenUsage, usage);
+  notify?.(task, { index: task.nextEventIndex, at: new Date().toISOString(), source: "process", type: "token_usage.updated" });
 }
 
 function publicTask(task: CodingTask): JsonObject {

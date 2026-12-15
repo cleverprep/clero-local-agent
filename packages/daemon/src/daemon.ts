@@ -1086,6 +1086,7 @@ export class LocalRuntimeDaemon {
       local_task_id: task.task_id,
       status: task.status,
       ...(task.turnChanges ? { turn_changes: task.turnChanges } : {}),
+      ...(task.tokenUsage ? { token_usage: task.tokenUsage } : {}),
       result: {
         provider: task.provider,
         request_id: task.request_id,
@@ -1129,6 +1130,7 @@ export class LocalRuntimeDaemon {
       event_run_id: task.event_run_id ?? task.local_task_id,
       task_id: task.task_id,
       local_task_id: task.task_id,
+      ...(task.tokenUsage ? { token_usage: task.tokenUsage } : {}),
       task: {
         provider: task.provider,
         status: task.status,
@@ -1775,6 +1777,11 @@ export class LocalRuntimeDaemon {
       },
       onTaskEvent: (task: CodingTask, event: CodingTaskEvent) => {
         this.codingTurns.observe(task);
+        if (event.type === "token_usage.updated") {
+          // Not a conversation step: no audit entry and no event-log text, only the counts.
+          this.sendCodingTaskEvent(task, event, "");
+          return;
+        }
         const text = codingTaskEventText(event);
         if (!text && event.source !== "process") {
           return;
