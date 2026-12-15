@@ -3560,10 +3560,12 @@ function lastProcessDiagnostic(task: StoredCodingTask): string | undefined {
 // A headless run soft-denies a call that needs approval and prints a stderr notice naming
 // the tool and the allow-rule that would permit it ("... headless mode cannot prompt for,
 // so ... auto-denied ..."). The backend shows only a blocked reason's first line, so the
-// notice goes on it, on one line.
+// notice goes on it, on one line. Agents read that line: it says what was refused, and
+// leaves out the notice's advice on which allow-rule to add (a person's decision).
 function antigravityRefusalFromStderr(stderr: string): string | undefined {
   const notice = stderr.split(/\r?\n/).findLast(line => /headless mode cannot prompt/i.test(line));
-  const line = notice?.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\s+/g, " ").trim();
+  const line = notice?.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\s+/g, " ")
+    .replace(/\.?\s*Add an allow-rule\b.*$/i, ".").trim();
   if (!line) return;
   // "requires approval" keeps the reason classified as blocked.
   return `Antigravity refused a call that requires approval: ${line.length > 400 ? `${line.slice(0, 399).trimEnd()}…` : line}`;

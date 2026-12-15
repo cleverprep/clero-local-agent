@@ -805,8 +805,8 @@ test("an antigravity run that stops on a soft-denied call names the call on the 
   const workspace = await mkdtemp(path.join(os.tmpdir(), "clero-antigravity-test-"));
   t.after(() => rm(workspace, { recursive: true, force: true }));
   // Shaped like agy's headless notice; its exact wording is not verified against a real run.
-  const notice = "Run required the run_command tool that headless mode cannot prompt for, so it was auto-denied. " +
-    "Add an allow-rule under permissions.allow in settings.json (e.g. command(git status -sb))";
+  const refused = "Run required the run_command tool that headless mode cannot prompt for, so it was auto-denied.";
+  const notice = `${refused} Add an allow-rule under permissions.allow in settings.json (e.g. command(git status -sb))`;
   const run = async (name: string, stdout: string, stderr: string): Promise<JsonObject> => {
     const command = path.join(workspace, `${name}.js`);
     await writeFile(command, `#!/usr/bin/env node
@@ -825,12 +825,13 @@ process.stdin.on("end", () => {
 
   const blocked = await run("denied", "", `loading\n\u001b[33m${notice}\u001b[0m\n`);
   assert.equal(blocked.status, "blocked");
-  assert.equal(stringField(blocked, "blocked_reason").split("\n")[0], `Antigravity refused a call that requires approval: ${notice}`);
+  // The reason says what was refused, never which allow-rule would permit it.
+  assert.equal(stringField(blocked, "blocked_reason"), `Antigravity refused a call that requires approval: ${refused}`);
   // A reply after the denial means the run recovered.
   const recovered = await run("recovered", "Checked it another way.\n", `${notice}\n`);
   assert.equal(recovered.status, "completed");
   assert.equal("blocked_reason" in recovered, false);
-  const long = await run("long", "", `${notice} ${"x".repeat(600)}\n`);
+  const long = await run("long", "", `${refused.slice(0, -1)} ${"x".repeat(600)}\n`);
   const reason = stringField(long, "blocked_reason");
   assert.ok(!reason.includes("\n") && reason.endsWith("…") && reason.length < 460);
   // Without the notice nothing changes.
