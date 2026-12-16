@@ -78,7 +78,7 @@ export function normalizeCodingAgentProviders(
   return { provider, providers: enabled };
 }
 
-export type CodingTaskActionKind = "command" | "file_change" | "read" | "search" | "plan" | "tool";
+export type CodingTaskActionKind = "command" | "file_change" | "read" | "search" | "plan" | "tool" | "subagent";
 export type CodingTaskActionPhase = "started" | "completed";
 export type CodingTaskAction = {
   id: string;
@@ -3283,20 +3283,140 @@ function codexActionsFromEvent(event: JsonObject): CodingTaskAction[] {
   }];
 }
 
+function subagentAction(id: string, name: "starting" | "running" | "launched" | "finished" | "failed" | "stopped", detail?: string): CodingTaskAction {
+  const terminal = name === "finished" || name === "failed" || name === "stopped";
+  return {
+    id, kind: "subagent", name, phase: terminal || name === "launched" ? "completed" : "started",
+    ...(terminal && name !== "stopped" ? { success: name === "finished" } : {}),
+    ...(detail ? { detail: trimmedActionDetail(detail) } : {})
+  };
+}
+
+// A Claude task survives a resume, but its invocation (and sometimes its run_id)
+// changes. Keep these aliases local to the turn, including nested invocations.
+type ClaudeWorker = {
+  call: string;
+  id: string;
+  recipient?: string;
+  runId?: string;
+  background?: boolean;
+  confirmed?: boolean;
+  resumed?: boolean;
+};
+type ClaudeWorkers = {
+  calls: Map<string, ClaudeWorker>;
+  tasks: Map<string, ClaudeWorker>;
+  messages: Map<string, string>;
+};
+
+function claudeChildId(parent: string | undefined, id: string): string {
+  return parent ? `claude-child/${encodeURIComponent(parent)}/${id}` : id;
+}
+
+function claudeTaskActions(
+  event: JsonObject, state: Map<string, CodingTaskAction>, workers: ClaudeWorkers
+): CodingTaskAction[] {
+  const { subtype } = event;
+  if (event.ambient === true || (subtype !== "task_started" && subtype !== "task_progress" &&
+      subtype !== "task_updated" && subtype !== "task_notification")) return [];
+  if (event.task_type && event.task_type !== "local_agent" && event.task_type !== "remote_agent") return [];
+
+  const task = stringValue(event.task_id);
+  const run = stringValue(event.run_id);
+  const prior = task ? workers.tasks.get(task) : undefined;
+  if (run && prior?.runId && run < prior.runId) return [];
+  const start = subtype === "task_started";
+  const call = stringValue(event.tool_use_id) || (start && task ? workers.messages.get(task) : undefined);
+  const parent = stringValue(event.parent_tool_use_id) || workers.tasks.get(stringValue(event.parent_task_id) ?? "")?.call;
+  const invoked = call ? workers.calls.get(call) : undefined;
+  let worker = invoked ?? prior;
+  // A resumed task can start without a tool invocation in this turn. Never
+  // synthesize a worker for an untyped, unlinked task (e.g. a background shell).
+  const newRun = run && worker?.runId && run !== worker.runId;
+  if (start && (!worker || newRun || (call && call !== worker.call))) {
+    if ((!call && !task) || (!event.task_type && !event.subagent_type && !prior)) return [];
+    const id = call && !invoked ? call : `claude-task:${run || task}`;
+    worker = { call: id, id: claudeChildId(parent, id), resumed: true };
+    workers.calls.set(id, worker);
+  }
+  if (!worker || (run && worker.runId && run !== worker.runId)) return [];
+  if (!start && prior && invoked && prior !== invoked) return [];
+  if (task) {
+    workers.tasks.set(task, worker);
+    if (start) workers.messages.delete(task);
+  }
+  if (run) worker.runId = run;
+  const previous = state.get(worker.id);
+  if (previous?.kind === "subagent" && previous.phase === "completed" && previous.name !== "launched") return [];
+
+  const patch = isJsonObject(event.patch) ? event.patch : {};
+  if (event.is_backgrounded === true || patch.is_backgrounded === true) worker.background = true;
+  const description = start ? stringValue(event.description) : undefined;
+  const detail = (worker.resumed && description) || (previous?.kind === "subagent" && previous.detail) ||
+    (prior && state.get(prior.id)?.detail) || description || stringValue(event.subagent_type);
+  const status = subtype === "task_updated" ? patch.status : event.status;
+  if (status === "completed" || status === "failed" || status === "stopped" || status === "killed") {
+    return [subagentAction(worker.id, status === "completed" ? "finished" : status === "killed" ? "stopped" : status, detail)];
+  }
+  if (!start && subtype !== "task_progress" && status !== "running") return [];
+  worker.confirmed = true;
+  return [subagentAction(worker.id, "running", detail)];
+}
+
 function claudeActionsFromEvent(
   event: JsonObject,
-  state: Map<string, CodingTaskAction>
+  state: Map<string, CodingTaskAction> & { claude?: ClaudeWorkers }
 ): CodingTaskAction[] {
+  const workers = state.claude ??= { calls: new Map(), tasks: new Map(), messages: new Map() };
+  if (event.type === "system") return claudeTaskActions(event, state, workers);
   const blocks = claudeActionBlocks(event);
   const actions: CodingTaskAction[] = [];
+  const parent = stringValue(event.parent_tool_use_id);
+  const agent = stringValue(event.agent_id);
+  const current = agent ? workers.tasks.get(agent) : undefined;
+  let owner = (parent ? workers.calls.get(parent) : undefined) ?? current;
+  if (parent && blocks.length) {
+    // A resumed session may send child tools before (or without) task_started.
+    if (!owner) {
+      owner = { call: parent, id: parent, resumed: true };
+      workers.calls.set(parent, owner);
+    }
+    // Delayed steps from an earlier invocation must not steal the current task's notifications.
+    const task = agent || owner.recipient;
+    if (task && (!workers.tasks.has(task) || workers.messages.get(task) === parent)) {
+      workers.tasks.set(task, owner);
+    }
+    owner.confirmed = true;
+    const previous = state.get(owner.id);
+    if (!previous || previous.kind !== "subagent" || previous.name === "launched") {
+      actions.push(subagentAction(owner.id, "running", previous?.detail));
+    }
+  }
+  const scopedId = (id: string) => claudeChildId(owner?.call ?? parent, id);
 
   for (const block of blocks) {
     if (block.type === "tool_use") {
       const name = stringValue(block.name) ?? "tool";
       const input = isJsonObject(block.input) ? block.input : {};
-      const detail = actionDetail(actionKindFromName(name), input);
+      if ((name === "Agent" || name === "Task") && typeof block.id === "string") {
+        const detail = [stringValue(input.subagent_type), stringValue(input.description) || stringValue(input.prompt)].filter(Boolean).join(" · ");
+        const id = scopedId(block.id);
+        const action = subagentAction(id, "running", detail);
+        workers.calls.set(block.id, { call: block.id, id, background: input.run_in_background === true });
+        actions.push(action);
+        continue;
+      }
+      const recipient = stringValue(input.to) || stringValue(input.recipient);
+      if (name === "SendMessage" && typeof block.id === "string") {
+        // Remember a possible resume, but leave plain messages as tools until a
+        // matching task event or a child tool confirms the delegation.
+        workers.calls.set(block.id, { call: block.id, id: scopedId(block.id), resumed: true, recipient });
+        if (recipient && recipient !== "*") workers.messages.set(recipient, block.id);
+      }
+      // Generic detail extraction can fall back to the message body.
+      const detail = name === "SendMessage" ? trimmedActionDetail(recipient) : actionDetail(actionKindFromName(name), input);
       actions.push({
-        id: stringValue(block.id) ?? actionFallbackId(name, detail),
+        id: scopedId(stringValue(block.id) ?? actionFallbackId(name, detail)),
         phase: "started",
         kind: actionKindFromName(name),
         name,
@@ -3309,11 +3429,29 @@ function claudeActionsFromEvent(
       continue;
     }
 
-    const id = stringValue(block.tool_use_id) ?? stringValue(block.id);
-    if (!id) {
+    const toolId = stringValue(block.tool_use_id) ?? stringValue(block.id);
+    if (!toolId) {
       continue;
     }
+    const id = scopedId(toolId);
     const previous = state.get(id);
+    if (previous?.kind === "subagent") {
+      if (block.is_error === true && (previous.phase === "started" || previous.name === "launched" || previous.name === "failed")) {
+        actions.push({
+          ...subagentAction(id, "failed", previous.detail),
+          error: trimmedActionDetail(claudeContentText(block.content)) ?? previous.error ?? "Tool execution failed"
+        });
+        continue;
+      }
+      if (previous.phase === "completed" && previous.name !== "launched") continue;
+      const result = isJsonObject(event.tool_use_result) ? event.tool_use_result : {};
+      // Acknowledging a message or a background launch does not finish the worker.
+      const worker = workers.calls.get(toolId);
+      const background = worker?.background || result.status === "async_launched";
+      if (worker?.resumed || (background && worker?.confirmed)) continue;
+      actions.push(subagentAction(id, background ? "launched" : "finished", previous.detail));
+      continue;
+    }
     const error = block.is_error === true
       ? claudeContentText(block.content) ?? "Tool execution failed"
       : undefined;
@@ -3435,7 +3573,7 @@ function rememberNormalizedActions(
   for (const action of actions) {
     const previous = state.get(action.id);
     const merged: CodingTaskAction = {
-      ...previous,
+      ...(action.kind === "subagent" ? {} : previous),
       ...action,
       kind: action.kind ?? previous?.kind ?? "tool",
       name: action.name || previous?.name || "tool",
