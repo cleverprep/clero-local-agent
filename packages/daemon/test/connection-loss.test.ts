@@ -244,7 +244,8 @@ process.stdin.on("end", () => {
     console.log("progress line " + count);
     if (${lines} > 0 && count >= ${lines}) {
       clearInterval(timer);
-      console.log(JSON.stringify({ type: "result", subtype: "success", result: "finished", session_id: "claude-drop-session" }));
+      console.log(JSON.stringify({ type: "result", subtype: "success", result: "finished", session_id: "claude-drop-session", total_cost_usd: 0.5,
+        modelUsage: { m: { inputTokens: 3, cacheCreationInputTokens: 4, cacheReadInputTokens: 5, outputTokens: 6, costUSD: 0.5 } } }));
     }
   }, ${intervalMs});
 });
@@ -813,6 +814,13 @@ test("a WebSocket drop does not stop the harness: progress is buffered, replayed
       assert.equal(completions.length, 1);
       assert.equal(completions[0]!.status, "completed");
       assert.equal(completions[0]!.result.final_message, "finished");
+      const tokenUsage = { scope: "session", session_id: "claude-drop-session", input_tokens: 7, cached_input_tokens: 5, output_tokens: 6 };
+      assert.deepEqual(completions[0]!.token_usage, tokenUsage);
+      const usageEvents = turn.filter(m => m.event?.type === "token_usage.updated");
+      assert.deepEqual(usageEvents.map(m => [m.token_usage, m.event.text]), [[tokenUsage, ""]], "one turn-boundary report, with no text");
+      const indexes = turn.filter(m => m.event).map(m => m.event.index);
+      assert.equal(new Set(indexes).size, indexes.length, "each event has a unique merge key after reconnect");
+      assert.doesNotMatch(JSON.stringify(turn), /cost/i);
       assert.ok(turn.filter(isProgress).length >= 40, "all progress arrived");
       assert.deepEqual(runtime.codingTurns.outbox.messages(taskId).map(message => message.type), ["local_task_completed"], "kept until confirmed");
       await acknowledge(runtime, taskId);

@@ -1,6 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { isJsonObject, type JsonObject, type JsonValue } from "@clero-local-agent/protocol";
+import { isJsonObject, type JsonObject, type JsonValue, type RunTokenUsage } from "@clero-local-agent/protocol";
 import { createInterface } from "node:readline";
+import { codexLiveTokenUsage } from "./token-usage.ts";
 
 /** A written steer may have reached Codex. Retrying its input ID must not send it again. */
 export class UnconfirmedSteerError extends Error {}
@@ -18,10 +19,14 @@ export class CodexLiveTurn {
 
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly event: (event: JsonObject) => void;
+  private readonly reportTokens?: (usage: RunTokenUsage) => void;
+  /** The thread's latest running total, reported once when the turn ends. */
+  private tokens?: RunTokenUsage;
 
-  constructor(child: ChildProcessWithoutNullStreams, event: (event: JsonObject) => void) {
+  constructor(child: ChildProcessWithoutNullStreams, event: (event: JsonObject) => void, reportTokens?: (usage: RunTokenUsage) => void) {
     this.child = child;
     this.event = event;
+    this.reportTokens = reportTokens;
     createInterface({ input: child.stdout }).on("line", line => this.receive(line));
     child.once("error", error => this.finish(error));
     child.once("close", () => this.finish(new Error("Codex closed its input channel.")));
@@ -98,6 +103,10 @@ export class CodexLiveTurn {
     }
     const params = value.params;
     if (!isJsonObject(params) || params.threadId !== this.threadId) return;
+    if (value.method === "thread/tokenUsage/updated" && (!this.turnId || params.turnId === this.turnId)) {
+      this.tokens = codexLiveTokenUsage(params) ?? this.tokens;
+      return;
+    }
     if (value.method === "turn/started" && isJsonObject(params.turn) && typeof params.turn.id === "string") {
       this.turnId = params.turn.id;
       this.event({ type: "turn.started" });
@@ -126,6 +135,7 @@ export class CodexLiveTurn {
     if (this.ended) return;
     this.ended = true;
     this.failed = Boolean(error);
+    if (this.tokens) this.reportTokens?.(this.tokens);
     this.event(error ? { type: "turn.failed", error: { message: error.message } } : { type: "turn.completed" });
     for (const reply of this.pending.values()) reply.reject(error ?? new Error("This Codex turn has ended."));
     this.pending.clear();

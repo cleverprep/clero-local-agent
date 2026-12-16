@@ -225,6 +225,19 @@ export type HeartbeatMessage = {
   };
 };
 
+/** Token counts a harness printed for its conversation. Never cost, balance or billing data. */
+export type RunTokenUsage = {
+  /** "session": running total of the provider conversation `session_id`. "turn": this local task only. */
+  scope: "session" | "turn";
+  /** Provider conversation id (Codex thread, Claude session, Antigravity conversation); at most 200 chars. */
+  session_id?: string;
+  /** Input tokens not read from cache (cache writes count here). */
+  input_tokens: number;
+  cached_input_tokens: number;
+  /** Reasoning/thinking included. */
+  output_tokens: number;
+};
+
 export type LocalTaskCompletedMessage = {
   turn_changes?: JsonObject;
   type: "local_task_completed";
@@ -236,6 +249,7 @@ export type LocalTaskCompletedMessage = {
   local_task_id?: string;
   status: string;
   result: JsonObject;
+  token_usage?: RunTokenUsage;
   /** Coding turns: per-turn message number, contiguous from 1; none on an interrupted report after a restart. */
   seq?: number;
   /** Coding turns: the daemon keeps the completion until `local_task_completed_ack` confirms it. */
@@ -252,6 +266,7 @@ export type LocalTaskEventMessage = {
   local_task_id?: string;
   task: JsonObject;
   event: JsonObject;
+  token_usage?: RunTokenUsage;
   /** Coding turns: per-turn message number, contiguous from 1. */
   seq?: number;
 };
