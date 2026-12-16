@@ -2840,7 +2840,11 @@ function rememberCodingSession(
 function reportTokenUsage(task: StoredCodingTask, usage: RunTokenUsage | undefined, notify?: (task: CodingTask, event: CodingTaskEvent) => void) {
   if (!usage) return;
   task.tokenUsage = addTokenUsage(task.tokenUsage, usage);
-  notify?.(task, { index: task.nextEventIndex, at: new Date().toISOString(), source: "process", type: "token_usage.updated" });
+  if (!notify) return;
+  // The daemon merges by index even for notifications omitted from the event log.
+  const index = task.nextEventIndex++;
+  task.events_count = task.nextEventIndex;
+  notify(task, { index, at: new Date().toISOString(), source: "process", type: "token_usage.updated" });
 }
 
 function publicTask(task: CodingTask): JsonObject {

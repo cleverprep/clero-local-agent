@@ -818,6 +818,8 @@ test("a WebSocket drop does not stop the harness: progress is buffered, replayed
       assert.deepEqual(completions[0]!.token_usage, tokenUsage);
       const usageEvents = turn.filter(m => m.event?.type === "token_usage.updated");
       assert.deepEqual(usageEvents.map(m => [m.token_usage, m.event.text]), [[tokenUsage, ""]], "one turn-boundary report, with no text");
+      const indexes = turn.filter(m => m.event).map(m => m.event.index);
+      assert.equal(new Set(indexes).size, indexes.length, "each event has a unique merge key after reconnect");
       assert.doesNotMatch(JSON.stringify(turn), /cost/i);
       assert.ok(turn.filter(isProgress).length >= 40, "all progress arrived");
       assert.deepEqual(runtime.codingTurns.outbox.messages(taskId).map(message => message.type), ["local_task_completed"], "kept until confirmed");

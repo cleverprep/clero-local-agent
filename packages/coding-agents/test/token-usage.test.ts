@@ -56,7 +56,11 @@ test("per-turn reports of one task add up; a session total replaces them", () =>
   assert.deepEqual(addTokenUsage(addTokenUsage(undefined, turn(1)), turn(2)), turn(3));
   const session: RunTokenUsage = { scope: "session", session_id: "s", input_tokens: 9, cached_input_tokens: 0, output_tokens: 1 };
   assert.deepEqual(addTokenUsage(turn(3), session), session);
-  assert.deepEqual(addTokenUsage(session, turn(1)), turn(1));
+  const updated = addTokenUsage(addTokenUsage(session, turn(1)), turn(2));
+  assert.deepEqual(updated, { ...session, input_tokens: 12, cached_input_tokens: 3, output_tokens: 4 });
+  assert.deepEqual(addTokenUsage(updated, session), session);
+  const other = { ...turn(1), session_id: "other" };
+  assert.deepEqual(addTokenUsage(updated, other), other);
 });
 
 // ---------------------------------------------------------------- adapters (fake harness CLIs)
@@ -77,12 +81,14 @@ async function runTask(
   args: JsonObject = {}
 ) {
   const reports: RunTokenUsage[] = [];
+  const indexes: number[] = [];
   let resolveFinished!: () => void;
   const finished = new Promise<void>(resolve => { resolveFinished = resolve; });
   let finalUsage: RunTokenUsage | undefined;
   const adapter = create({
     workspacePolicy: new WorkspacePolicy({ allowedDirectories: [cli.cwd] }), command: cli.command,
     onTaskEvent: (task, event) => {
+      indexes.push(event.index);
       if (event.type === "token_usage.updated") reports.push({ ...task.tokenUsage! });
       finalUsage = task.tokenUsage;
     },
@@ -92,6 +98,7 @@ async function runTask(
   await finished;
   const snapshot = await adapter.getOutput(String(task.task_id));
   assert.equal(snapshot.status, "completed");
+  assert.equal(new Set(indexes).size, indexes.length, "usage and recorded events have distinct indexes");
   assert.equal((snapshot.events as JsonObject[]).some(event => event.type === "token_usage.updated"), false, "not in the event log");
   assert.equal(JSON.stringify(await adapter.getStatus(String(task.task_id))).includes("tokenUsage"), false);
   return { reports, finalUsage };

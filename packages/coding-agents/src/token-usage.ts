@@ -34,9 +34,10 @@ export function codexLiveTokenUsage(params: JsonObject): RunTokenUsage | undefin
   return tokenUsage("session", params.threadId, Math.max(0, tokens(total.inputTokens) - cached), cached, tokens(total.outputTokens));
 }
 
-/** Per-turn reports of one local task add up; a session total replaces whatever came before. */
+/** A session snapshot replaces earlier counts. Later turn deltas extend that snapshot. */
 export function addTokenUsage(previous: RunTokenUsage | undefined, next: RunTokenUsage): RunTokenUsage {
-  if (previous?.scope !== "turn" || next.scope !== "turn") return next;
-  return tokenUsage("turn", next.session_id, previous.input_tokens + next.input_tokens,
+  if (!previous || next.scope === "session") return next;
+  if (previous.session_id && next.session_id && previous.session_id !== next.session_id) return next;
+  return tokenUsage(previous.scope, next.session_id ?? previous.session_id, previous.input_tokens + next.input_tokens,
     previous.cached_input_tokens + next.cached_input_tokens, previous.output_tokens + next.output_tokens) ?? next;
 }
