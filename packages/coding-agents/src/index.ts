@@ -3305,9 +3305,21 @@ type ClaudeWorker = {
 };
 type ClaudeWorkers = {
   calls: Map<string, ClaudeWorker>;
-  tasks: Map<string, ClaudeWorker>;
+  tasks: Map<string, { worker: ClaudeWorker; retiredRuns: Set<string> }>;
   messages: Map<string, string>;
 };
+
+// A child can confirm a resume before task_started supplies the new run ID.
+// Retain earlier run IDs so a delayed event cannot claim the new invocation.
+function bindClaudeTask(workers: ClaudeWorkers, task: string, worker: ClaudeWorker): void {
+  const current = workers.tasks.get(task);
+  if (!current) {
+    workers.tasks.set(task, { worker, retiredRuns: new Set() });
+  } else if (current.worker !== worker) {
+    if (current.worker.runId) current.retiredRuns.add(current.worker.runId);
+    current.worker = worker;
+  }
+}
 
 function claudeChildId(parent: string | undefined, id: string): string {
   return parent ? `claude-child/${encodeURIComponent(parent)}/${id}` : id;
@@ -3323,26 +3335,29 @@ function claudeTaskActions(
 
   const task = stringValue(event.task_id);
   const run = stringValue(event.run_id);
-  const prior = task ? workers.tasks.get(task) : undefined;
-  if (run && prior?.runId && run < prior.runId) return [];
+  const tracked = task ? workers.tasks.get(task) : undefined;
+  const prior = tracked?.worker;
+  if (run && (tracked?.retiredRuns.has(run) || (prior?.runId && run < prior.runId))) return [];
   const start = subtype === "task_started";
   const call = stringValue(event.tool_use_id) || (start && task ? workers.messages.get(task) : undefined);
-  const parent = stringValue(event.parent_tool_use_id) || workers.tasks.get(stringValue(event.parent_task_id) ?? "")?.call;
+  const parent = stringValue(event.parent_tool_use_id) || workers.tasks.get(stringValue(event.parent_task_id) ?? "")?.worker.call;
   const invoked = call ? workers.calls.get(call) : undefined;
   let worker = invoked ?? prior;
   // A resumed task can start without a tool invocation in this turn. Never
   // synthesize a worker for an untyped, unlinked task (e.g. a background shell).
   const newRun = run && worker?.runId && run !== worker.runId;
-  if (start && (!worker || newRun || (call && call !== worker.call))) {
+  if (start && (!worker || newRun || (call && !invoked))) {
     if ((!call && !task) || (!event.task_type && !event.subagent_type && !prior)) return [];
     const id = call && !invoked ? call : `claude-task:${run || task}`;
     worker = { call: id, id: claudeChildId(parent, id), resumed: true };
     workers.calls.set(id, worker);
+    // Claude can reuse a tool ID even when the new run needs a distinct row.
+    if (call && call !== id) workers.calls.set(call, worker);
   }
   if (!worker || (run && worker.runId && run !== worker.runId)) return [];
   if (!start && prior && invoked && prior !== invoked) return [];
   if (task) {
-    workers.tasks.set(task, worker);
+    bindClaudeTask(workers, task, worker);
     if (start) workers.messages.delete(task);
   }
   if (run) worker.runId = run;
@@ -3373,18 +3388,17 @@ function claudeActionsFromEvent(
   const actions: CodingTaskAction[] = [];
   const parent = stringValue(event.parent_tool_use_id);
   const agent = stringValue(event.agent_id);
-  const current = agent ? workers.tasks.get(agent) : undefined;
+  const current = agent ? workers.tasks.get(agent)?.worker : undefined;
   let owner = (parent ? workers.calls.get(parent) : undefined) ?? current;
   if (parent && blocks.length) {
     // A resumed session may send child tools before (or without) task_started.
-    if (!owner) {
-      owner = { call: parent, id: parent, resumed: true };
-      workers.calls.set(parent, owner);
-    }
+    owner ??= { call: parent, id: parent, resumed: true };
+    // A later tool_result may have only the parent alias, without agent_id.
+    workers.calls.set(parent, owner);
     // Delayed steps from an earlier invocation must not steal the current task's notifications.
     const task = agent || owner.recipient;
     if (task && (!workers.tasks.has(task) || workers.messages.get(task) === parent)) {
-      workers.tasks.set(task, owner);
+      bindClaudeTask(workers, task, owner);
     }
     owner.confirmed = true;
     const previous = state.get(owner.id);
