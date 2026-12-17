@@ -594,6 +594,8 @@ async function runDaemon(args: CliArgs, runtimeConfig: LocalRuntimeConfig, confi
     },
     // Set by the desktop app for enabled non-default harnesses that are not installed.
     unavailableCodingProviders: unavailableCodingProvidersFromEnvironment(),
+    // Set by the desktop host to the coding-state scopes of its other daemons.
+    codingStateKeepScopes: codingStateKeepScopesFromEnvironment(),
     capabilities: withLiveViewFlags(capabilityOptionsFromConfig(
       runtimeConfig,
       capabilityOverrides(args)
@@ -616,6 +618,13 @@ function unavailableCodingProvidersFromEnvironment(): CodingAgentProvider[] {
     .split(",")
     .map(value => value.trim())
     .filter(isCodingAgentProvider);
+}
+
+function codingStateKeepScopesFromEnvironment(): string[] {
+  return (process.env.CLERO_CODING_STATE_KEEP_SCOPES ?? "")
+    .split(",")
+    .map(value => value.trim())
+    .filter(value => /^[0-9a-f]{16}$/.test(value));
 }
 
 async function pairWithBackend(

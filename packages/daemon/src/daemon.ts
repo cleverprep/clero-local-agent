@@ -127,6 +127,8 @@ export type LocalRuntimeDaemonOptions = {
   stateDirectory?: string;
   /** Outbox and reconcile bounds; tests use small ones. */
   codingTurnLimits?: Partial<CodingTurnLimits>;
+  /** Coding-state scopes of the host's other daemons; their state is never swept. */
+  codingStateKeepScopes?: string[];
   logger?: Logger;
   auditLogger?: AuditLogger;
   interactiveApprovals?: boolean;
@@ -643,6 +645,7 @@ export class LocalRuntimeDaemon {
     this.codingTurns = new CodingTurnTracker({
       stateDirectory: options.stateDirectory,
       scope: codingStateScope(options.wsUrl, options.token),
+      keepScopes: options.codingStateKeepScopes,
       limits: options.codingTurnLimits,
       logger: this.logger,
       send: message => this.websocket.send(message),
