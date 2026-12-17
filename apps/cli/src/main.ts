@@ -5,7 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import {
-  applyCodingAgentConfigUpdate,
   capabilitiesFromConfig,
   capabilityOptionsFromConfig,
   codingAgentConfigFromRuntimeConfig,
@@ -18,6 +17,7 @@ import {
   loadAgentsSyncSnapshot,
   loadRuntimeConfig,
   resolveDeviceToken,
+  saveCodingAgentConfigUpdate,
   saveRuntimeConfig,
   type AgentsSyncSnapshot,
   type LocalRuntimeConfig
@@ -553,6 +553,8 @@ async function runDaemon(args: CliArgs, runtimeConfig: LocalRuntimeConfig, confi
     getBoolean(args, "browser-headless") ||
     process.env.CLERO_BROWSER_HEADLESS === "true" ||
     runtimeConfig.capabilities?.browser?.browser_headless;
+  // Coding settings saves run one at a time, each over the file on disk.
+  let codingConfigSave = Promise.resolve();
 
   const daemon = createDaemon({
     wsUrl,
@@ -587,13 +589,19 @@ async function runDaemon(args: CliArgs, runtimeConfig: LocalRuntimeConfig, confi
     codingAgentConfiguration: {
       get: () => codingAgentConfigFromRuntimeConfig(runtimeConfig),
       set: async (config) => {
-        const saved = applyCodingAgentConfigUpdate(runtimeConfig, config);
-        await saveRuntimeConfig(configPath, runtimeConfig);
-        return saved;
+        const update = codingConfigSave.then(async () => {
+          const { config: next, saved } = await saveCodingAgentConfigUpdate(configPath, runtimeConfig, config);
+          runtimeConfig.capabilities = next.capabilities;
+          return saved;
+        });
+        codingConfigSave = update.then(() => {}, () => {});
+        return update;
       }
     },
     // Set by the desktop app for enabled non-default harnesses that are not installed.
     unavailableCodingProviders: unavailableCodingProvidersFromEnvironment(),
+    // Set by the desktop host to the coding-state scopes of its other daemons.
+    codingStateKeepScopes: codingStateKeepScopesFromEnvironment(),
     capabilities: withLiveViewFlags(capabilityOptionsFromConfig(
       runtimeConfig,
       capabilityOverrides(args)
@@ -616,6 +624,13 @@ function unavailableCodingProvidersFromEnvironment(): CodingAgentProvider[] {
     .split(",")
     .map(value => value.trim())
     .filter(isCodingAgentProvider);
+}
+
+function codingStateKeepScopesFromEnvironment(): string[] {
+  return (process.env.CLERO_CODING_STATE_KEEP_SCOPES ?? "")
+    .split(",")
+    .map(value => value.trim())
+    .filter(value => /^[0-9a-f]{16}$/.test(value));
 }
 
 async function pairWithBackend(

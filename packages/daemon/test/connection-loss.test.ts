@@ -1295,6 +1295,48 @@ test("another pairing's coding state is left alone while its local agent runs, a
   }
 });
 
+test("a pairing the desktop host keeps is left alone after its local agent exits; one it does not list is still cleaned up", async () => {
+  const stateDirectory = await mkdtemp(path.join(os.tmpdir(), "clero-keep-scopes-"));
+  const children: ChildProcess[] = [];
+  try {
+    const keptOwner = await startIdleChild(children);
+    const keptHarness = await startIdleChild(children);
+    const kept = await stateOwnedBy(stateDirectory, "token-kept", keptOwner, keptHarness);
+    const orphanOwner = await startIdleChild(children);
+    const orphanHarness = await startIdleChild(children);
+    const orphaned = await stateOwnedBy(stateDirectory, "token-rotated", orphanOwner, orphanHarness);
+    const keptBefore = snapshot(kept);
+    await exitOf(keptOwner);
+    await exitOf(orphanOwner);
+
+    const logs: { message: string; metadata?: Record<string, unknown> }[] = [];
+    const recordingLogger = { ...logger, info(message: string, metadata?: Record<string, unknown>) { logs.push({ message, metadata }); } };
+    const active = makeDaemon({ stateDirectory, token: "token-active", logger: recordingLogger, codingStateKeepScopes: [path.basename(kept)] });
+    try {
+      active.runtime.websocket.start = async () => undefined;
+      await active.daemon.start();
+      const sent = goOnline(active.runtime);
+      await connect(active.runtime);
+      await until(() => !isProcessAlive(orphanHarness.pid!), "the unlisted leftover to stop");
+      assert.equal(isProcessAlive(keptHarness.pid!), true, "the kept pairing's harness keeps running");
+      assert.deepEqual(snapshot(kept), keptBefore, "the kept pairing's files are left as they were");
+      const scopes = await readdir(path.join(stateDirectory, CODING_STATE_DIRECTORY));
+      assert.equal(scopes.includes(path.basename(orphaned)), false, "the unlisted pairing's files are deleted");
+      assert.deepEqual(codingMessages(sent), [], "nothing of either pairing is sent or reported");
+      assert.deepEqual(
+        logs.find(entry => entry.message === "local runtime coding state scope")?.metadata,
+        { codingStateScope: codingStateScope(testUrl, "token-active") },
+        "the daemon logs its own scope id for the host"
+      );
+    } finally {
+      await shutDown(active.daemon);
+    }
+  } finally {
+    for (const child of children) child.kill("SIGKILL");
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+});
+
 test("a second local agent of the same pairing keeps coding turns in memory while the first runs; after it exits the next start recovers", async () => {
   const stateDirectory = await mkdtemp(path.join(os.tmpdir(), "clero-owner-same-"));
   const children: ChildProcess[] = [];

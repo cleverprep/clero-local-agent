@@ -14,6 +14,7 @@ export {
   NEW_SETUP_CODING_ACCESS,
   resolveDeviceToken,
   saveAgentsSyncSnapshot,
+  saveCodingAgentConfigUpdate,
   saveRuntimeConfig,
   STORED_CODING_ACCESS,
   updateCodingAgentRuntimeConfig,

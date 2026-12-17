@@ -237,6 +237,23 @@ export async function saveRuntimeConfig(configPath: string, config: LocalRuntime
   await writeFile(configPath, `${JSON.stringify(mergeRuntimeConfig(storedRuntimeConfigBase(), config), null, 2)}\n`);
 }
 
+/**
+ * Saves a coding settings update over the config file as it is on disk now,
+ * not over the copy loaded at startup: the desktop host and its other daemons
+ * write the same file. Everything but the coding settings is kept as it is
+ * there. The startup copy is used only when the file cannot be read.
+ */
+export async function saveCodingAgentConfigUpdate(
+  configPath: string,
+  current: LocalRuntimeConfig,
+  input: JsonObject
+): Promise<{ config: LocalRuntimeConfig; saved: JsonObject }> {
+  const config = await loadRuntimeConfig(configPath).catch(() => structuredClone(current));
+  const saved = applyCodingAgentConfigUpdate(config, input);
+  await saveRuntimeConfig(configPath, config);
+  return { config, saved };
+}
+
 export function codingAgentConfigFromRuntimeConfig(config: LocalRuntimeConfig): JsonObject {
   const coding = config.capabilities?.codex ?? {};
   const { provider, providers } = normalizeCodingAgentProviders(coding.provider, coding.providers);
@@ -525,6 +542,9 @@ export function mergeRuntimeConfig(base: LocalRuntimeConfig, override: LocalRunt
         ? override.allowed_directories
         : base.allowed_directories,
     capabilities: {
+      // Sections this version does not know are kept as they are.
+      ...base.capabilities,
+      ...override.capabilities,
       browser: {
         ...base.capabilities?.browser,
         ...override.capabilities?.browser

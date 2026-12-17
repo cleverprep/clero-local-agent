@@ -84,6 +84,11 @@ export type CodingTurnTrackerOptions = {
   stateDirectory?: string;
   /** codingStateScope of this pairing; state of any other scope is never sent. */
   scope: string;
+  /**
+   * codingStateScope of other pairings whose daemons the desktop host keeps,
+   * running or not: their state is never swept, even while their owner is gone.
+   */
+  keepScopes?: readonly string[];
   limits?: Partial<CodingTurnLimits>;
   logger: Logger;
   /** Hands a message to the socket; throws while disconnected. */
@@ -124,6 +129,8 @@ export class CodingTurnTracker {
     this.options = options;
     this.logger = options.logger;
     this.limits = { ...DEFAULT_CODING_TURN_LIMITS, ...options.limits };
+    // The desktop host reads it to keep this pairing's state when it starts another daemon.
+    this.logger.info("local runtime coding state scope", { codingStateScope: options.scope });
     const scopeDirectory = options.stateDirectory
       ? path.join(options.stateDirectory, CODING_STATE_DIRECTORY, options.scope)
       : undefined;
@@ -459,8 +466,8 @@ export class CodingTurnTracker {
   /**
    * State of another pairing (and the unscoped files of the first version) is
    * never reported: once its owner has exited, its verified leftover
-   * harnesses are stopped and its files deleted. While its owner runs it is
-   * left completely alone.
+   * harnesses are stopped and its files deleted. While its owner runs, or
+   * while the host keeps its daemon (`keepScopes`), it is left completely alone.
    */
   private async discardForeignState(): Promise<void> {
     const root = this.options.stateDirectory;
@@ -478,6 +485,10 @@ export class CodingTurnTracker {
     for (const name of safeReaddir(scopes)) {
       if (name === this.options.scope) continue;
       const directory = path.join(scopes, name);
+      if (this.options.keepScopes?.includes(name)) {
+        this.logger.info("left the coding state of a pairing the host keeps alone", { path: directory });
+        continue;
+      }
       foreign.push({ directory, remove: () => rmSync(directory, { recursive: true, force: true }) });
     }
     for (const { directory, remove } of foreign) {
