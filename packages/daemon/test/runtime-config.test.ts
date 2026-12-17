@@ -14,6 +14,7 @@ import {
   mergeRuntimeConfig,
   resolveDeviceToken,
   saveAgentsSyncSnapshot,
+  saveCodingAgentConfigUpdate,
   saveRuntimeConfig,
   updateCodingAgentRuntimeConfig,
   loadRuntimeConfig,
@@ -497,6 +498,45 @@ test("config files without a harness list keep working with only their default h
     assert.deepEqual(multi.capabilities?.codex?.providers, ["cursor", "claude-code", "codex"]);
     assert.deepEqual(capabilityOptionsFromConfig(multi).codex?.providers, ["cursor", "claude-code", "codex"]);
     assert.equal(capabilityOptionsFromConfig(multi).codex?.provider, "codex");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a coding settings save writes over the file on disk and keeps everything else there, keys this version does not know too", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "clero-coding-save-"));
+  try {
+    const configPath = path.join(directory, "config.json");
+    await saveRuntimeConfig(configPath, {
+      ...defaultRuntimeConfig(),
+      runtime_scope: "https://clero.so|7|1",
+      websocket_url: "wss://clero.so/ws/1"
+    } as LocalRuntimeConfig);
+    const loadedAtStartup = await loadRuntimeConfig(configPath);
+    // Written since by the desktop host or one of its other daemons.
+    const onDisk = JSON.parse(await readFile(configPath, "utf8"));
+    onDisk.runtime_scope = "https://clero.so|7|2";
+    onDisk.websocket_url = "wss://clero.so/ws/2";
+    onDisk.capabilities.browser.enabled = !onDisk.capabilities.browser.enabled;
+    onDisk.capabilities.future_tool = { enabled: true };
+    onDisk.desktop_assistant = { shortcut: "Alt+Space" };
+    await writeFile(configPath, JSON.stringify(onDisk, null, 2));
+
+    const { config, saved } = await saveCodingAgentConfigUpdate(configPath, loadedAtStartup, { model: "gpt-test" });
+
+    const written = JSON.parse(await readFile(configPath, "utf8"));
+    assert.equal(written.capabilities.codex.model, "gpt-test");
+    assert.equal(saved.model, "gpt-test");
+    const withoutCoding = (value: any) => ({ ...value, capabilities: { ...value.capabilities, codex: undefined } });
+    assert.deepEqual(withoutCoding(written), withoutCoding(onDisk), "everything but the coding settings is the file's");
+    assert.equal(config.capabilities?.browser?.enabled, onDisk.capabilities.browser.enabled, "the returned config is the file's too");
+    assert.equal((config as any).runtime_scope, "https://clero.so|7|2");
+
+    // An unreadable file falls back to the copy loaded at startup.
+    await writeFile(configPath, "{ not json");
+    const fallback = await saveCodingAgentConfigUpdate(configPath, loadedAtStartup, { model: "gpt-fallback" });
+    assert.equal((fallback.config as any).runtime_scope, "https://clero.so|7|1");
+    assert.equal(JSON.parse(await readFile(configPath, "utf8")).capabilities.codex.model, "gpt-fallback");
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
