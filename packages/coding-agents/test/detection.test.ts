@@ -10,6 +10,9 @@ import {
   bareLookupDependsOnTask,
   detectCodingHarnesses,
   helpListsCommand,
+  helpListsFlag,
+  parseClaudeModels,
+  parseCodexModels,
   parseHarnessModels,
   parseHarnessSignIn,
   parseHarnessVersion,
@@ -254,8 +257,18 @@ const CURSOR_MODELS = [
 const CURSOR_ANSI_PREFIX = "\u001b[2K\u001b[1A\u001b[2K\u001b[G";
 
 test("the fixed command table, executable names and limits are the documented ones", () => {
-  assert.deepEqual(HARNESS_PROBES.codex, { signIn: { subcommand: "login", args: ["login", "status"], format: "text" }, models: null });
-  assert.deepEqual(HARNESS_PROBES["claude-code"], { signIn: { subcommand: "auth", args: ["auth", "status", "--json"], format: "json" }, models: null });
+  assert.deepEqual(HARNESS_PROBES.codex, {
+    signIn: { subcommand: "login", args: ["login", "status"], format: "text" },
+    models: { subcommand: "app-server", args: ["app-server"], dialogue: "codex-app-server" }
+  });
+  const claudeArgs = ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"];
+  assert.deepEqual(HARNESS_PROBES["claude-code"], {
+    signIn: { subcommand: "auth", args: ["auth", "status", "--json"], format: "json" },
+    models: {
+      variants: [[...claudeArgs, "--safe-mode"], [...claudeArgs, "--settings", '{"disableAllHooks":true}', "--strict-mcp-config"]],
+      dialogue: "claude-initialize"
+    }
+  });
   assert.deepEqual(HARNESS_PROBES.antigravity, { signIn: null, models: { subcommand: "models", args: ["models"] } });
   assert.deepEqual(HARNESS_PROBES.cursor, {
     signIn: { subcommand: "status", args: ["status"], format: "text" },
@@ -482,6 +495,11 @@ test("no parser does quadratic work on a 256 KB line", () => {
   for (const character of ["a", "1", "x@", "not logged in ", " - ", "\t"]) {
     const line = character.repeat(Math.ceil(262_144 / character.length));
     timed(`version ${JSON.stringify(character)}`, () => parseHarnessVersion(line, line));
+    timed(`help flag ${JSON.stringify(character)}`, () => helpListsFlag(`Options:\n${line}`, "--safe-mode"));
+    timed(`dialogue models ${JSON.stringify(character)}`, () => {
+      parseClaudeModels([{ value: line, displayName: line }, { value: "x", resolvedModel: line, displayName: line }]);
+      parseCodexModels([{ model: "gpt-6", displayName: line }]);
+    });
     timed(`help ${JSON.stringify(character)}`, () => helpListsCommand(`Commands:\n${line}`, "login"));
     timed(`sign-in text ${JSON.stringify(character)}`, () => parseHarnessSignIn("text", line, line, 0));
     timed(`sign-in json ${JSON.stringify(character)}`, () => parseHarnessSignIn("json", line));
@@ -782,6 +800,329 @@ test("model lists: tab separated and bullets, a failed list and an empty list ar
   });
 });
 
+// ---------------------------------------------------------------------------
+// The model lists of Codex and Claude Code, asked for over stdin
+
+const CODEX_APP_SERVER_HELP = CODEX_HELP.replace(
+  "  logout  ",
+  "  app-server        [experimental] Run the app server or related tooling\n  logout  "
+);
+const CLAUDE_FLAG_LINES = [
+  "  --input-format <format>               Input format (only works with --print):",
+  "  --no-session-persistence              Don't save sessions to disk; they can't",
+  "                                        be resumed (only works with --print)",
+  "  --output-format <format>              Output format (only works with --print):",
+  "  -p, --print                           Print response and exit (useful for",
+  "  --restricted                          Restricted mode: add",
+  "                                        --strict-mcp-config to skip MCP servers",
+  "                                        --safe-mode to turn everything off"
+];
+const CLAUDE_SAFE_LINE = "  --safe-mode                           Start with all customizations";
+const CLAUDE_SETTINGS_LINES = [
+  "  --settings <file-or-json>             Settings file or JSON string to load",
+  "  --strict-mcp-config                   Only use MCP servers from --mcp-config,"
+];
+const claudeHelp = (...lines: string[]) => CLAUDE_HELP.replace(
+  "\n\nCommands:",
+  `\n${[...CLAUDE_FLAG_LINES, ...lines, "  --verbose                             Override the verbose setting"].join("\n")}\n\nCommands:`
+);
+const CLAUDE_SAFE_ARGS = "--print --input-format stream-json --output-format stream-json --verbose --no-session-persistence --safe-mode";
+const CLAUDE_SETTINGS_ARGS = '--print --input-format stream-json --output-format stream-json --verbose --no-session-persistence --settings {"disableAllHooks":true} --strict-mcp-config';
+
+const CLAUDE_MODEL_ENTRIES = [
+  { value: "default", resolvedModel: "claude-opus-5-5", displayName: "Default (recommended)" },
+  { value: "fable[1m]", resolvedModel: "claude-fable-5-2", displayName: "Fable 5.2" },
+  { value: "opus", resolvedModel: "claude-opus-5-5", displayName: "Opus 5.5" },
+  { value: "claude-opus-5-5", resolvedModel: "claude-opus-5-5", displayName: "Opus 5.5 again" },
+  { value: "claude-haiku-4-5-20251001", resolvedModel: "claude-haiku-4-5-20251001", displayName: "Haiku 4.5" }
+];
+const claudeAnswer = (models: unknown) => `${JSON.stringify({
+  type: "control_response",
+  response: {
+    subtype: "success",
+    request_id: "models",
+    response: { commands: [], models, account: { email: "user@example.com", organization: "Example Org" } }
+  }
+})}\n`;
+const codexModel = (model: string, displayName: string, hidden = false) => ({ id: `id-${model}`, model, displayName, hidden, isDefault: false });
+const codexAnswer = (id: number, data: unknown, nextCursor: string | null = null) => `${JSON.stringify({ id, result: { data, nextCursor } })}\n`;
+
+/** Shell lines of a fake app-server up to its first `model/list` request; each stdin line is kept in `file`. */
+const readLine = (file: string) => `IFS= read -r line; printf '%s\\n' "$line" >> '${file}'`;
+const codexHandshake = (file: string) => [
+  readLine(file),
+  `echo 'not json'; echo '{"method":"remoteControl/status/changed","params":{}}'; echo '{"id":1,"result":{"userAgent":"x"}}'`,
+  readLine(file),
+  readLine(file)
+].join("\n    ");
+/** Ends only when stdin is closed. */
+const UNTIL_STDIN_CLOSES = "cat > /dev/null";
+
+type ModelsReplies = { codex?: FakeReply; claude?: FakeReply; claudeHelp?: string; claudeArgs?: string };
+async function modelFakes(directory: string, folder: string, replies: ModelsReplies) {
+  return {
+    codex: await writeFakeCli(directory, `${folder}/codex`, {
+      "--version": { stdout: "codex-cli 0.167.0\n" },
+      "--help": { stdout: CODEX_APP_SERVER_HELP },
+      "login status": { stdout: "Logged in using ChatGPT\n" },
+      "app-server": replies.codex ?? { code: 1 }
+    }),
+    claude: await writeFakeCli(directory, `${folder}/claude`, {
+      "--version": { stdout: "2.1.332 (Claude Code)\n" },
+      "--help": { stdout: replies.claudeHelp ?? claudeHelp(CLAUDE_SAFE_LINE, ...CLAUDE_SETTINGS_LINES) },
+      "auth status --json": { stdout: '{"loggedIn": true}\n' },
+      [replies.claudeArgs ?? CLAUDE_SAFE_ARGS]: replies.claude ?? { code: 1 }
+    })
+  };
+}
+const NOT_THERE = "/nonexistent/clero-detection/models";
+const modelsInput = (fakes: { codex?: FakeCli; claude?: FakeCli }) => input({
+  codex: fakes.codex?.path ?? NOT_THERE, claude: fakes.claude?.path ?? NOT_THERE, antigravity: NOT_THERE, cursor: NOT_THERE
+});
+
+test("the flag gate counts an option only as itself, inside the options section", () => {
+  const help = claudeHelp(CLAUDE_SAFE_LINE);
+  for (const flag of ["--print", "--input-format", "--output-format", "--verbose", "--no-session-persistence", "--safe-mode", "--model"]) {
+    assert.equal(helpListsFlag(help, flag), true, flag);
+  }
+  assert.equal(helpListsFlag(claudeHelp(), "--safe-mode"), false, "named only in another option's description");
+  assert.equal(helpListsFlag(claudeHelp(), "--strict-mcp-config"), false);
+  assert.equal(helpListsFlag("Options:\n  --allowedTools, --allowed-tools <tools...>\n", "--allowed-tools"), true);
+  assert.equal(helpListsFlag("Options:\n  --safe-mode-x   Other\n", "--safe-mode"), false);
+  assert.equal(helpListsFlag("Commands:\n  --safe-mode   Not an option\n", "--safe-mode"), false);
+  assert.equal(helpListsFlag("Options:\n  -d   Debug\nExamples:\n  --safe-mode\n", "--safe-mode"), false);
+  assert.equal(helpListsFlag("Options:\n  --safe-mode\n", "safe-mode"), false);
+});
+
+test("Claude Code's models: the resolved versioned id, once each, without the default entry and unresolved aliases", () => {
+  assert.deepEqual(parseClaudeModels(CLAUDE_MODEL_ENTRIES), [
+    { id: "claude-fable-5-2", label: "Fable 5.2" },
+    { id: "claude-opus-5-5", label: "Opus 5.5" },
+    { id: "claude-haiku-4-5-20251001", label: "Haiku 4.5" }
+  ]);
+  assert.deepEqual(parseClaudeModels([
+    { value: "sonnet", displayName: "Sonnet" },
+    { value: "fable[1m]", displayName: "Fable" },
+    { value: "claude-3-5-sonnet-latest", displayName: "Moving" },
+    { value: "claude-sonnet-5", displayName: "Sonnet 5" },
+    { value: "claude-opus-5", resolvedModel: 5, displayName: { name: "x" } },
+    { value: "x", resolvedModel: "user@example.com", displayName: "X" },
+    { value: "y", resolvedModel: "claude-long-1", displayName: "y".repeat(100_000) },
+    null, "claude-opus-9", ["claude-opus-9"], {}
+  ]), [
+    { id: "claude-sonnet-5", label: "Sonnet 5" },
+    { id: "claude-opus-5", label: "claude-opus-5" },
+    { id: "claude-long-1", label: "claude-long-1" }
+  ]);
+});
+
+test("Codex's models: shown ones once each, by their model id, named as elsewhere", () => {
+  assert.deepEqual(parseCodexModels([
+    codexModel("gpt-6.3-astra", "GPT-6.3-Astra"),
+    codexModel("gpt-6.1-terra", "GPT-6.1 Terra"),
+    codexModel("gpt-6-sol", "GPT-6-Sol"),
+    codexModel("gpt-secret", "GPT-Secret", true),
+    codexModel("gpt-6-sol", "Again"),
+    codexModel("gpt-5.5", "GPT-5.5"),
+    codexModel("gpt-5.3-codex-spark", "GPT-5.3-Codex-Spark"),
+    codexModel("gpt-oss-120b", "GPT-OSS-120B"),
+    { id: "only-an-id", displayName: "No model" },
+    { model: "gpt-7", displayName: fake("s", "k-", "live-abc") },
+    null
+  ]), [
+    { id: "gpt-6.3-astra", label: "GPT-6.3 Astra" },
+    { id: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
+    { id: "gpt-6-sol", label: "GPT-6 Sol" },
+    { id: "gpt-5.5", label: "GPT-5.5" },
+    { id: "gpt-5.3-codex-spark", label: "GPT-5.3 Codex-Spark" },
+    { id: "gpt-oss-120b", label: "GPT-OSS-120B" },
+    { id: "gpt-7", label: "gpt-7" }
+  ]);
+  assert.equal(parseCodexModels(Array.from({ length: 250 }, (_, index) => codexModel(`m-${index}`, "M"))).length, 200);
+});
+
+test("Codex and Claude Code are asked for their models with fixed requests, and only the list is reported", async () => {
+  await withDirectory(async directory => {
+    const codexStdin = path.join(directory, "codex.stdin");
+    const claudeStdin = path.join(directory, "claude.stdin");
+    const fakes = await modelFakes(directory, "ok", {
+      codex: {
+        before: [
+          codexHandshake(codexStdin),
+          `printf '%s' '${codexAnswer(2, [codexModel("gpt-6.3-astra", "GPT-6.3-Astra"), codexModel("gpt-hidden", "Hidden", true)], "page-2").trim()}'; echo`,
+          readLine(codexStdin),
+          `printf '%s' '${codexAnswer(3, [codexModel("gpt-6.3-astra", "GPT-6.3-Astra"), codexModel("gpt-6-sol", "GPT-6-Sol")]).trim()}'; echo`,
+          UNTIL_STDIN_CLOSES,
+          `echo closed >> '${codexStdin}'`
+        ].join("\n    ")
+      },
+      claude: {
+        // Everything on stdin, up to its end: one request and no message.
+        before: `cat > '${claudeStdin}'\n    echo '{"type":"system","subtype":"status"}'`,
+        stdout: claudeAnswer(CLAUDE_MODEL_ENTRIES),
+        stderr: "user@example.com\n"
+      }
+    });
+    const report = await detect(modelsInput(fakes));
+    assert.deepEqual(harness(report, "codex").models, [{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra" }, { id: "gpt-6-sol", label: "GPT-6 Sol" }]);
+    assert.deepEqual(harness(report, "claude-code").models, [
+      { id: "claude-fable-5-2", label: "Fable 5.2" },
+      { id: "claude-opus-5-5", label: "Opus 5.5" },
+      { id: "claude-haiku-4-5-20251001", label: "Haiku 4.5" }
+    ]);
+    for (const provider of ["codex", "claude-code"]) {
+      assert.deepEqual(harness(report, provider).checks, { version: "ok", sign_in: "ok", models: "ok" });
+      assert.deepEqual(Object.keys(harness(report, provider)), ["provider", "enabled", "installed", "command", "path", "version", "sign_in", "models", "checks", "desktop_app"]);
+    }
+    assert.equal(/example\.com|Example Org/.test(JSON.stringify(report)), false);
+    assert.deepEqual(await fakes.codex.runs(), ["--version", "--help", "login status", "app-server"]);
+    assert.deepEqual(await fakes.claude.runs(), ["--version", "--help", "auth status --json", CLAUDE_SAFE_ARGS]);
+    const codexLines = (await readFile(codexStdin, "utf8")).trim().split("\n");
+    assert.equal(codexLines.pop(), "closed", "stdin was closed at the answer and the CLI left by itself");
+    assert.deepEqual(codexLines.map(line => JSON.parse(line)), [
+      { id: 1, method: "initialize", params: { clientInfo: { name: "clero", title: "Clero", version: "1" }, capabilities: null } },
+      { method: "initialized" },
+      { id: 2, method: "model/list", params: {} },
+      { id: 3, method: "model/list", params: { cursor: "page-2" } }
+    ]);
+    assert.deepEqual(JSON.parse(await readFile(claudeStdin, "utf8")), { type: "control_request", request_id: "models", request: { subtype: "initialize" } });
+  });
+});
+
+test("Claude Code's model list never runs hooks: without --safe-mode the settings that disable them, without either flag nothing", async () => {
+  const models = HARNESS_PROBES["claude-code"].models;
+  assert.ok(models && "variants" in models);
+  for (const args of models.variants) {
+    assert.ok(args.includes("--safe-mode") || (args.includes('{"disableAllHooks":true}') && args.includes("--strict-mcp-config")), args.join(" "));
+    assert.ok(args.includes("--no-session-persistence"), args.join(" "));
+  }
+  await withDirectory(async directory => {
+    const claude = { before: UNTIL_STDIN_CLOSES, stdout: claudeAnswer(CLAUDE_MODEL_ENTRIES) };
+    const older = await modelFakes(directory, "older", { claude, claudeHelp: claudeHelp(...CLAUDE_SETTINGS_LINES), claudeArgs: CLAUDE_SETTINGS_ARGS });
+    const report = await detect(modelsInput({ claude: older.claude }));
+    assert.equal(harness(report, "claude-code").models?.length, 3);
+    assert.equal((await older.claude.runs()).at(-1), CLAUDE_SETTINGS_ARGS);
+
+    // One missing flag, of either way, is enough not to run it; nor is Codex asked without app-server.
+    for (const [folder, help] of [
+      ["neither", claudeHelp()],
+      ["half", claudeHelp(CLAUDE_SETTINGS_LINES[0]!)],
+      ["no-persistence-flag", claudeHelp(CLAUDE_SAFE_LINE).replace("  --no-session-persistence ", "  --other ")]
+    ] as const) {
+      const fakes = await modelFakes(directory, folder, { claudeHelp: help });
+      const codex = await writeFakeCli(directory, `${folder}-codex/codex`, {
+        "--version": { stdout: "codex-cli 0.1.0\n" }, "--help": { stdout: CODEX_HELP }, "login status": { stdout: "Logged in using ChatGPT\n" }
+      });
+      const second = await detect(modelsInput({ codex, claude: fakes.claude }));
+      for (const provider of ["codex", "claude-code"]) {
+        assert.equal(harness(second, provider).models, null);
+        assert.deepEqual(harness(second, provider).checks, { version: "ok", sign_in: "ok", models: "unsupported" }, folder);
+      }
+      assert.deepEqual(await fakes.claude.runs(), ["--version", "--help", "auth status --json"]);
+      assert.deepEqual(await codex.runs(), ["--version", "--help", "login status"]);
+    }
+  });
+});
+
+test("a refused, malformed or missing answer fails only the model check", async () => {
+  await withDirectory(async directory => {
+    const stdin = path.join(directory, "stdin");
+    const cases: Record<string, ModelsReplies> = {
+      refused: {
+        codex: { before: codexHandshake(stdin), stdout: '{"id":2,"error":{"code":-32601,"message":"no such method"}}\n' },
+        claude: { stdout: '{"type":"control_response","response":{"subtype":"error","request_id":"models","error":"no"}}\n' }
+      },
+      malformed: {
+        codex: { before: codexHandshake(stdin), stdout: codexAnswer(2, { "gpt-6": true }) },
+        claude: { stdout: claudeAnswer("claude-opus-5-5") }
+      },
+      // Model-like lines are not an answer, nor is one to another request; stdin is not even read.
+      unanswered: {
+        codex: { stdout: `gpt-6\n{"id":7,"result":{"data":[{"model":"gpt-6"}]}}\n{broken\n` },
+        claude: { stdout: claudeAnswer(CLAUDE_MODEL_ENTRIES).replace('"request_id":"models"', '"request_id":"other"') }
+      },
+      initialize: { codex: { stdout: '{"id":1,"error":{"message":"no"}}\n' }, claude: { code: 1 } }
+    };
+    for (const [folder, replies] of Object.entries(cases)) {
+      const report = await detect(modelsInput(await modelFakes(directory, folder, replies)));
+      for (const [provider, version] of [["codex", "0.167.0"], ["claude-code", "2.1.332"]] as const) {
+        const entry = harness(report, provider);
+        assert.deepEqual([entry.version, entry.sign_in, entry.models], [version, "signed_in", null], folder);
+        assert.deepEqual(entry.checks, { version: "ok", sign_in: "ok", models: "failed" }, `${folder} ${provider}`);
+      }
+    }
+    // An empty list is an answer.
+    const empty = await detect(modelsInput(await modelFakes(directory, "empty", {
+      codex: { before: codexHandshake(stdin), stdout: codexAnswer(2, []) }, claude: { stdout: claudeAnswer([]) }
+    })));
+    for (const provider of ["codex", "claude-code"]) {
+      assert.equal(harness(empty, provider).models, null);
+      assert.equal(harness(empty, provider).checks.models, "ok");
+    }
+  });
+});
+
+test("a model list past the output cap or the time limit is stopped with its process tree", async () => {
+  await withDirectory(async directory => {
+    const pid = (name: string) => path.join(directory, `${name}.pid`);
+    const stdin = path.join(directory, "stdin");
+    const fakes = await modelFakes(directory, "limits", {
+      codex: { before: `echo $$ > '${pid("huge")}'\n    ${codexHandshake(stdin)}\n    head -c 40000 /dev/zero | tr '\\000' a\n    exec sleep 60` },
+      claude: { before: `trap '' TERM\n    sleep 60 &\n    echo $! > '${pid("slow-child")}'\n    echo $$ > '${pid("slow")}'\n    wait` }
+    });
+    const report = await detect(modelsInput(fakes), { limits: { maxOutputBytes: 16_384, modelsMs: 3_000, killGraceMs: 100 } });
+    assert.deepEqual(harness(report, "codex").checks, { version: "ok", sign_in: "ok", models: "failed" });
+    assert.deepEqual(harness(report, "claude-code").checks, { version: "ok", sign_in: "ok", models: "timeout" });
+    for (const name of ["huge", "slow", "slow-child"]) {
+      assert.equal(await processGone(await readPid(pid(name))), true, name);
+    }
+  });
+});
+
+test("a CLI that stays after its answer is ended with its process tree, and the answer counts", async () => {
+  await withDirectory(async directory => {
+    const pid = (name: string) => path.join(directory, `${name}.pid`);
+    const stdin = path.join(directory, "stdin");
+    const stay = (name: string) => `trap '' TERM\n    sleep 60 &\n    echo $! > '${pid(`${name}-child`)}'\n    echo $$ > '${pid(name)}'`;
+    const codexOut = path.join(directory, "codex.out");
+    const claudeOut = path.join(directory, "claude.out");
+    await writeFile(codexOut, codexAnswer(2, [codexModel("gpt-6-sol", "GPT-6-Sol")]));
+    await writeFile(claudeOut, claudeAnswer(CLAUDE_MODEL_ENTRIES));
+    const fakes = await modelFakes(directory, "stay", {
+      codex: { before: `${stay("codex")}\n    ${codexHandshake(stdin)}\n    cat '${codexOut}'\n    head -c 400000 /dev/zero\n    wait` },
+      claude: { before: `${stay("claude")}\n    cat '${claudeOut}'\n    wait` }
+    });
+    const report = await detect(modelsInput(fakes), { limits: { killGraceMs: 100, modelsMs: 30_000 } });
+    assert.deepEqual(harness(report, "codex").models, [{ id: "gpt-6-sol", label: "GPT-6 Sol" }]);
+    assert.equal(harness(report, "claude-code").models?.length, 3);
+    for (const name of ["codex", "codex-child", "claude", "claude-child"]) {
+      assert.equal(await processGone(await readPid(pid(name))), true, name);
+    }
+  });
+});
+
+test("a Codex list that never ends its pages is taken as it is after ten", async () => {
+  await withDirectory(async directory => {
+    const stdin = path.join(directory, "stdin");
+    const fakes = await modelFakes(directory, "pages", {
+      codex: {
+        before: [
+          codexHandshake(stdin),
+          "page=2",
+          "while :; do",
+          `  printf '{"id":%s,"result":{"data":[{"model":"gpt-%s","displayName":"GPT-%s"}],"nextCursor":"c%s"}}\\n' "$page" "$page" "$page" "$page"`,
+          "  page=$((page + 1))",
+          `  IFS= read -r line || break`,
+          "done"
+        ].join("\n    ")
+      }
+    });
+    const report = await detect(modelsInput({ codex: fakes.codex }));
+    assert.deepEqual(harness(report, "codex").models?.map(model => model.id), Array.from({ length: 10 }, (_, index) => `gpt-${index + 2}`));
+    assert.equal(harness(report, "codex").checks.models, "ok");
+  });
+});
+
 test("a probe past its time limit is stopped with its whole process tree, even when it ignores SIGTERM", async () => {
   await withDirectory(async directory => {
     const missing = path.join(directory, "missing", "x");
@@ -863,7 +1204,7 @@ test("the detection deadline stops running probes and skips the steps not starte
       input({ codex: codex.path, claude: missing, antigravity: missing, cursor: cursor.path }),
       { limits: { totalMs: 4_000, versionMs: 30_000, helpMs: 30_000, killGraceMs: 100 } }
     );
-    assert.deepEqual(harness(report, "codex").checks, { version: "ok", sign_in: "skipped", models: "unsupported" });
+    assert.deepEqual(harness(report, "codex").checks, { version: "ok", sign_in: "skipped", models: "skipped" });
     assert.deepEqual(harness(report, "cursor").checks, { version: "timeout", sign_in: "skipped", models: "skipped" });
     assert.deepEqual(await codex.runs(), ["--version", "--help"], "login status was never started");
     assert.equal(await processGone(await readPid(helpPid)), true);
@@ -897,7 +1238,7 @@ test("a file that cannot be started fails the version check and skips the rest",
     await writeFile(broken, "#!/no/such/interpreter\n");
     await chmod(broken, 0o755);
     const report = await detect(input({ codex: broken, claude: missing, antigravity: missing, cursor: missing }));
-    assert.deepEqual(harness(report, "codex").checks, { version: "failed", sign_in: "skipped", models: "unsupported" });
+    assert.deepEqual(harness(report, "codex").checks, { version: "failed", sign_in: "skipped", models: "skipped" });
     assert.equal(harness(report, "codex").installed, true);
   });
 });

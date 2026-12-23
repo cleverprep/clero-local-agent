@@ -23,9 +23,12 @@ import {
  * has, their versions, whether each is signed in and, where the CLI can list
  * them, its models. Only the fixed commands in HARNESS_PROBES run, only for a
  * harness that is switched on, only from a file with the harness's own name in
- * an absolute location, each without a shell and without stdin, bounded in time
- * and output. Only parsed values leave this module: never a CLI's stdout,
- * stderr, exit text, environment or error.
+ * an absolute location, each without a shell, bounded in time and output. None
+ * gets stdin, except the model lists of Codex and Claude Code: these have no
+ * plain command, so the CLI's own protocol is spoken over stdin with fixed
+ * requests (ModelsDialogue) that never carry a prompt and never start a
+ * session. Only parsed values leave this module: never a CLI's stdout, stderr,
+ * exit text, environment or error.
  *
  * A bare harness name is looked up in the harness search path
  * (harness-path.ts): this process's absolute PATH entries, then the login
@@ -127,22 +130,50 @@ export type HarnessDetectionOptions = {
 };
 
 type SignInFormat = "json" | "text";
+/** How a CLI without a plain model list command is asked for its models over stdin. */
+type ModelsDialogue = "codex-app-server" | "claude-initialize";
+type ModelsProbe =
+  | { readonly subcommand: string; readonly args: readonly string[]; readonly dialogue?: ModelsDialogue }
+  /** Argument lists in order of preference: the first whose every `--flag` the help lists is run. */
+  | { readonly variants: readonly (readonly string[])[]; readonly dialogue: ModelsDialogue };
 type HarnessProbe = {
   readonly signIn: { readonly subcommand: string; readonly args: readonly string[]; readonly format: SignInFormat } | null;
-  readonly models: { readonly subcommand: string; readonly args: readonly string[] } | null;
+  readonly models: ModelsProbe | null;
 };
 
 const VERSION_ARGS: readonly string[] = ["--version"];
 const HELP_ARGS: readonly string[] = ["--help"];
 
+const CLAUDE_MODELS_ARGS: readonly string[] = [
+  "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"
+];
+
 /**
  * The only commands detection runs. A sign-in or model command runs only when
- * the CLI's own `--help` lists its subcommand: an older CLI without it could
- * take the words as a prompt and start a session.
+ * the CLI's own `--help` lists its subcommand (for Claude Code's model list:
+ * every flag it uses): an older CLI without it could take the words as a prompt
+ * and start a session.
+ *
+ * Claude Code runs the person's SessionStart hooks even for a run that is only
+ * asked for its models, so its model list always turns them off: with
+ * `--safe-mode`, else (a CLI without it) with settings that disable all hooks
+ * and no MCP servers; a CLI with neither is not asked.
  */
 export const HARNESS_PROBES: Readonly<Record<CodingAgentProvider, HarnessProbe>> = Object.freeze({
-  codex: { signIn: { subcommand: "login", args: ["login", "status"], format: "text" }, models: null },
-  "claude-code": { signIn: { subcommand: "auth", args: ["auth", "status", "--json"], format: "json" }, models: null },
+  codex: {
+    signIn: { subcommand: "login", args: ["login", "status"], format: "text" },
+    models: { subcommand: "app-server", args: ["app-server"], dialogue: "codex-app-server" }
+  },
+  "claude-code": {
+    signIn: { subcommand: "auth", args: ["auth", "status", "--json"], format: "json" },
+    models: {
+      variants: [
+        [...CLAUDE_MODELS_ARGS, "--safe-mode"],
+        [...CLAUDE_MODELS_ARGS, "--settings", '{"disableAllHooks":true}', "--strict-mcp-config"]
+      ],
+      dialogue: "claude-initialize"
+    }
+  },
   antigravity: { signIn: null, models: { subcommand: "models", args: ["models"] } },
   cursor: {
     signIn: { subcommand: "status", args: ["status"], format: "text" },
@@ -537,8 +568,9 @@ async function probeHarness(plan: HarnessPlan, context: ProbeContext): Promise<O
   if (!plan.probe || !executable) {
     return entry;
   }
-  const run = (args: readonly string[], timeoutMs: number) => runProbe(executable, args, {
+  const run = (args: readonly string[], timeoutMs: number, dialogue?: ProbeDialogue) => runProbe(executable, args, {
     timeoutMs,
+    dialogue,
     killGraceMs: context.limits.killGraceMs,
     maxOutputBytes: context.limits.maxOutputBytes,
     cwd: context.cwd,
@@ -586,12 +618,16 @@ async function probeHarness(plan: HarnessPlan, context: ProbeContext): Promise<O
   }
 
   if (probe.models) {
-    if (!helpListsCommand(helpText, probe.models.subcommand)) {
+    const args = modelsArguments(probe.models, helpText);
+    if (!args) {
       entry.checks.models = "unsupported";
     } else {
-      const list = await run(probe.models.args, context.limits.modelsMs);
-      if (list.outcome === "exited" && list.exitCode === 0) {
-        const models = parseHarnessModels(list.stdout);
+      const dialogue = probe.models.dialogue;
+      const list = await run(args, context.limits.modelsMs, dialogue && MODELS_DIALOGUES[dialogue]());
+      const models = dialogue
+        ? list.answer
+        : list.outcome === "exited" && list.exitCode === 0 ? parseHarnessModels(list.stdout) : null;
+      if (models) {
         entry.models = models.length > 0 ? models : null;
         entry.checks.models = "ok";
       } else if (list.outcome === "timeout") {
@@ -603,6 +639,14 @@ async function probeHarness(plan: HarnessPlan, context: ProbeContext): Promise<O
     }
   }
   return entry;
+}
+
+/** The model list arguments the CLI's own help allows, or null when it lists none of them. */
+function modelsArguments(probe: ModelsProbe, helpText: string): readonly string[] | null {
+  if ("variants" in probe) {
+    return probe.variants.find(args => args.every(arg => !arg.startsWith("--") || helpListsFlag(helpText, arg))) ?? null;
+  }
+  return helpListsCommand(helpText, probe.subcommand) ? probe.args : null;
 }
 
 function detectionLimits(overrides: Partial<HarnessDetectionLimits> | undefined): HarnessDetectionLimits {
@@ -630,10 +674,29 @@ export function probeEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 // ---------------------------------------------------------------------------
 // Running one probe
 
-type ProbeOutcome = "exited" | "timeout" | "overflow" | "spawn_error" | "not_started";
-type ProbeRun = { outcome: ProbeOutcome; exitCode: number | null; stdout: string; stderr: string };
+type ProbeOutcome = "exited" | "answered" | "timeout" | "overflow" | "spawn_error" | "not_started";
+type ProbeRun = {
+  outcome: ProbeOutcome;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  /** What a dialogue ended with; null without one, without an answer or for a refused request. */
+  answer: HarnessModel[] | null;
+};
+/**
+ * A conversation in JSON lines with a CLI over its stdin and stdout. It ends
+ * with `done` (null: the CLI refused or its answer is not a model list).
+ */
+type ProbeDialogue = {
+  readonly opening: string;
+  /** Whether stdin is closed after the opening line, instead of at the answer. */
+  readonly closeAfterOpening: boolean;
+  /** Takes each whole stdout line that is a JSON object; null waits for the next one. */
+  readonly receive: (message: Record<string, unknown>) => { send: string } | { done: HarnessModel[] | null } | null;
+};
 type ProbeRunOptions = {
   timeoutMs: number;
+  dialogue?: ProbeDialogue;
   killGraceMs: number;
   maxOutputBytes: number;
   cwd: string;
@@ -648,42 +711,50 @@ const activeProbes = new Set<{ stop: () => void }>();
 const PIPE_DRAIN_MS = 500;
 /** After SIGKILL the result waits this long for the process to go, then gives up waiting. */
 const KILL_WAIT_MS = 1_000;
+/** After a dialogue's answer stdin is closed, and the CLI has this long to exit by itself before it is stopped. */
+const ANSWER_EXIT_MS = 1_000;
 
 /**
  * Runs one fixed command without a shell and never throws. On its time limit,
  * the detection deadline or the output cap, the whole process tree is stopped:
  * SIGTERM to its process group (taskkill /T on Windows), SIGKILL (taskkill /T /F)
- * after the grace period.
+ * after the grace period. With a dialogue the run is over at its answer: the
+ * CLI's stdin is closed, its later output is dropped, and it is stopped the
+ * same way when it does not exit by itself. Such a run returns no output.
  */
 function runProbe(file: string, args: readonly string[], options: ProbeRunOptions): Promise<ProbeRun> {
   if (options.signal.aborted) {
-    return Promise.resolve({ outcome: "not_started", exitCode: null, stdout: "", stderr: "" });
+    return Promise.resolve({ outcome: "not_started", exitCode: null, stdout: "", stderr: "", answer: null });
   }
   const windows = process.platform === "win32";
+  const dialogue = options.dialogue;
   return new Promise(resolve => {
     let child: ChildProcess;
     try {
       child = spawnProcess(file, [...args], {
         cwd: options.cwd,
         env: options.env,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [dialogue ? "pipe" : "ignore", "pipe", "pipe"],
         // Its own process group lets a stop reach whatever the CLI started.
         detached: !windows,
         windowsHide: true
       });
     } catch {
-      resolve({ outcome: "spawn_error", exitCode: null, stdout: "", stderr: "" });
+      resolve({ outcome: "spawn_error", exitCode: null, stdout: "", stderr: "", answer: null });
       return;
     }
     const output = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
     const sizes = { stdout: 0, stderr: 0 };
-    let stopping: "timeout" | "overflow" | null = null;
+    let stopping: "timeout" | "overflow" | "answered" | null = null;
+    let answered: { models: HarnessModel[] | null } | null = null;
+    let partialLine: Buffer[] = [];
     let settled = false;
     let exited = false;
     let exitCode: number | null = null;
     let forceTimer: NodeJS.Timeout | undefined;
     let waitTimer: NodeJS.Timeout | undefined;
     let drainTimer: NodeJS.Timeout | undefined;
+    let answerTimer: NodeJS.Timeout | undefined;
 
     const handle = {
       stop: () => {
@@ -703,23 +774,28 @@ function runProbe(file: string, args: readonly string[], options: ProbeRunOption
       if (forceTimer) clearTimeout(forceTimer);
       if (waitTimer) clearTimeout(waitTimer);
       if (drainTimer) clearTimeout(drainTimer);
+      if (answerTimer) clearTimeout(answerTimer);
       options.signal.removeEventListener("abort", onDeadline);
       resolve({
-        outcome,
+        // An answer already given counts, however the process ended after it.
+        outcome: answered ? "answered" : outcome,
         exitCode: outcome === "exited" ? exitCode : null,
         stdout: Buffer.concat(output.stdout).toString("utf8"),
-        stderr: Buffer.concat(output.stderr).toString("utf8")
+        stderr: Buffer.concat(output.stderr).toString("utf8"),
+        answer: answered ? answered.models : null
       });
     };
     const destroyPipes = () => {
+      child.stdin?.destroy();
       child.stdout?.destroy();
       child.stderr?.destroy();
     };
-    const stop = (reason: "timeout" | "overflow") => {
+    const stop = (reason: "timeout" | "overflow" | "answered") => {
       if (stopping || settled) return;
       stopping = reason;
       clearTimeout(limitTimer);
       if (drainTimer) clearTimeout(drainTimer);
+      if (answerTimer) clearTimeout(answerTimer);
       signalProcessTree(child, "SIGTERM");
       forceTimer = setTimeout(() => {
         signalProcessTree(child, "SIGKILL");
@@ -731,17 +807,46 @@ function runProbe(file: string, args: readonly string[], options: ProbeRunOption
     const limitTimer = setTimeout(() => stop("timeout"), options.timeoutMs);
     options.signal.addEventListener("abort", onDeadline, { once: true });
 
+    const settleAnswer = (models: HarnessModel[] | null) => {
+      answered = { models };
+      partialLine = [];
+      clearTimeout(limitTimer);
+      child.stdin?.end();
+      if (!exited) answerTimer = setTimeout(() => stop("answered"), ANSWER_EXIT_MS);
+    };
+    const converse = (talk: ProbeDialogue, chunk: Buffer) => {
+      let start = 0;
+      for (let end = chunk.indexOf(10); end >= 0; end = chunk.indexOf(10, start)) {
+        partialLine.push(chunk.subarray(start, end));
+        start = end + 1;
+        const line = Buffer.concat(partialLine).toString("utf8").trim();
+        partialLine = [];
+        const message = line.startsWith("{") ? jsonObject(line) : null;
+        const step = message && talk.receive(message);
+        if (!step) continue;
+        if ("done" in step) {
+          settleAnswer(step.done);
+          return;
+        }
+        child.stdin?.write(`${step.send}\n`);
+      }
+      if (start < chunk.length) partialLine.push(chunk.subarray(start));
+    };
     const collect = (stream: "stdout" | "stderr") => (chunk: Buffer) => {
-      if (stopping || settled) return;
+      if (stopping || settled || answered) return;
       const room = options.maxOutputBytes - sizes[stream];
       if (chunk.length > room) {
-        if (room > 0) output[stream].push(chunk.subarray(0, room));
+        if (room > 0 && !dialogue) output[stream].push(chunk.subarray(0, room));
         sizes[stream] = options.maxOutputBytes;
         stop("overflow");
         return;
       }
-      output[stream].push(chunk);
       sizes[stream] += chunk.length;
+      if (!dialogue) {
+        output[stream].push(chunk);
+      } else if (stream === "stdout") {
+        converse(dialogue, chunk);
+      }
     };
     child.stdout?.on("data", collect("stdout"));
     child.stderr?.on("data", collect("stderr"));
@@ -759,6 +864,7 @@ function runProbe(file: string, args: readonly string[], options: ProbeRunOption
       }
       // It exited within its limit: a helper holding the pipes cannot turn that into a timeout.
       clearTimeout(limitTimer);
+      if (answerTimer) clearTimeout(answerTimer);
       // Whatever it left in its process group (a helper holding the pipes or
       // with its output redirected) is ended now, before the run settles.
       if (!windows) signalProcessTree(child, "SIGKILL");
@@ -778,6 +884,12 @@ function runProbe(file: string, args: readonly string[], options: ProbeRunOption
       if (stopping && !exited) return;
       finish(stopping ?? (exited ? "exited" : "spawn_error"));
     });
+    if (dialogue && child.stdin) {
+      // A CLI that closed its stdin or exited: the exit or the time limit settles the run.
+      child.stdin.on("error", () => undefined);
+      child.stdin.write(`${dialogue.opening}\n`);
+      if (dialogue.closeAfterOpening) child.stdin.end();
+    }
   });
 }
 
@@ -810,6 +922,66 @@ function signalDirectly(child: ChildProcess, signal: "SIGTERM" | "SIGKILL"): voi
   } catch {
     // The process already exited.
   }
+}
+
+// ---------------------------------------------------------------------------
+// The model list dialogues: fixed requests only
+
+/** `model/list` answers in pages; a list still unfinished after this many is taken as it is. */
+const MAX_MODEL_PAGES = 10;
+const MAX_CURSOR_LENGTH = 512;
+
+const MODELS_DIALOGUES: Readonly<Record<ModelsDialogue, () => ProbeDialogue>> = {
+  "codex-app-server": codexModelsDialogue,
+  "claude-initialize": claudeModelsDialogue
+};
+
+/** Codex's app-server: `initialize`, then `model/list` page by page. No thread is started. */
+function codexModelsDialogue(): ProbeDialogue {
+  const entries: unknown[] = [];
+  let request = 1;
+  let lastCursor = "";
+  const listRequest = (cursor?: string) => {
+    request += 1;
+    return JSON.stringify({ id: request, method: "model/list", params: cursor === undefined ? {} : { cursor } });
+  };
+  return {
+    opening: JSON.stringify({
+      id: 1, method: "initialize", params: { clientInfo: { name: "clero", title: "Clero", version: "1" }, capabilities: null }
+    }),
+    // app-server exits when its stdin closes, so it stays open until the answer.
+    closeAfterOpening: false,
+    receive: message => {
+      // Notifications and app-server's own requests carry a method; answers do not.
+      if ("method" in message || message.id !== request) return null;
+      const result = record(message.result);
+      if (!result) return { done: null };
+      if (request === 1) return { send: `${JSON.stringify({ method: "initialized" })}\n${listRequest()}` };
+      if (!Array.isArray(result.data)) return { done: null };
+      entries.push(...result.data);
+      const cursor = result.nextCursor;
+      if (typeof cursor === "string" && cursor && cursor !== lastCursor && cursor.length <= MAX_CURSOR_LENGTH && request <= MAX_MODEL_PAGES) {
+        lastCursor = cursor;
+        return { send: listRequest(cursor) };
+      }
+      return { done: parseCodexModels(entries) };
+    }
+  };
+}
+
+/** Claude Code's stream-json control channel: `initialize` alone, without any user message. */
+function claudeModelsDialogue(): ProbeDialogue {
+  const requestId = "models";
+  return {
+    opening: JSON.stringify({ type: "control_request", request_id: requestId, request: { subtype: "initialize" } }),
+    closeAfterOpening: true,
+    receive: message => {
+      const response = message.type === "control_response" ? record(message.response) : null;
+      if (response?.request_id !== requestId) return null;
+      const models = response.subtype === "success" ? record(response.response)?.models : null;
+      return { done: Array.isArray(models) ? parseClaudeModels(models) : null };
+    }
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -903,15 +1075,20 @@ function isNegativeSignInLine(line: string): boolean {
 
 function jsonObject(text: string): Record<string, unknown> | null {
   try {
-    const value: unknown = JSON.parse(text.replace(/^﻿/, "").trim());
-    return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+    return record(JSON.parse(text.replace(/^﻿/, "").trim()));
   } catch {
     return null;
   }
 }
 
+function record(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
 const HELP_GATE_NAME = /^[a-z][a-z0-9-]{0,31}$/;
 const HELP_COMMANDS_HEADER = /^(?:available )?(?:sub)?commands:?$/i;
+const HELP_GATE_FLAG = /^--[a-z][a-z0-9-]{0,47}$/;
+const HELP_OPTIONS_HEADER = /^options:?$/i;
 
 /**
  * Whether help output lists `name` as a command: inside a commands section (a
@@ -922,17 +1099,32 @@ const HELP_COMMANDS_HEADER = /^(?:available )?(?:sub)?commands:?$/i;
  */
 export function helpListsCommand(helpText: string, name: string): boolean {
   if (!HELP_GATE_NAME.test(name)) return false;
-  const listed = new RegExp(`^ {1,8}${name}(?:\\|[A-Za-z0-9_-]{1,32})?(?:\\s|$)`);
-  let inCommands = false;
+  return helpSectionLists(helpText, HELP_COMMANDS_HEADER, new RegExp(`^ {1,8}${name}(?:\\|[A-Za-z0-9_-]{1,32})?(?:\\s|$)`));
+}
+
+/**
+ * Whether help output lists `flag` (`--safe-mode`) as an option: inside an
+ * `Options:` section, a line of 1 to 8 spaces, optionally a short form and
+ * another long spelling (`-p, `, `--allowedTools, `), then the whole flag. A
+ * flag named in another option's description does not count.
+ */
+export function helpListsFlag(helpText: string, flag: string): boolean {
+  if (!HELP_GATE_FLAG.test(flag)) return false;
+  return helpSectionLists(helpText, HELP_OPTIONS_HEADER, new RegExp(`^ {1,8}(?:-[A-Za-z0-9], )?(?:--[A-Za-z0-9-]{1,48}, )?${flag}(?:[\\s,=]|$)`));
+}
+
+/** Whether a line matches `listed` between a line that is `header` and the next one that is not indented. */
+function helpSectionLists(helpText: string, header: RegExp, listed: RegExp): boolean {
+  let inSection = false;
   for (const line of parsedLines(helpText)) {
     const trimmed = line.trim();
-    if (HELP_COMMANDS_HEADER.test(trimmed)) {
-      inCommands = true;
+    if (header.test(trimmed)) {
+      inSection = true;
     } else if (!trimmed) {
       continue;
     } else if (!/^\s/.test(line)) {
-      inCommands = false;
-    } else if (inCommands && listed.test(line)) {
+      inSection = false;
+    } else if (inSection && listed.test(line)) {
       return true;
     }
   }
@@ -982,6 +1174,56 @@ export function parseHarnessModels(stdout: string): HarnessModel[] {
     if (!isModelId(id) || seen.has(id)) continue;
     seen.add(id);
     models.push({ id, label: modelLabel(label, id) });
+    if (models.length >= MAX_MODELS) break;
+  }
+  return models;
+}
+
+/** A Claude Code id that names one version (`claude-opus-5-5`), not an alias that moves with each release (`opus`). */
+const CLAUDE_VERSIONED_ID = /^claude-(?!.*-latest$)[a-z0-9.-]{0,60}[0-9]/;
+
+/**
+ * Claude Code's `initialize` models, `{ value, resolvedModel, displayName }`:
+ * the id is what an entry's alias stands for now (`opus` is `claude-opus-5-5`),
+ * so a saved model stays that version. An alias that does not say what it
+ * stands for, and the `default` entry (no model of its own), are left out.
+ */
+export function parseClaudeModels(entries: readonly unknown[]): HarnessModel[] {
+  return listedModels(entries, entry => {
+    if (entry.value === "default") return null;
+    const resolved = entry.resolvedModel;
+    if (typeof resolved === "string" && resolved) return { id: resolved, label: entry.displayName };
+    return typeof entry.value === "string" && entry.value.length <= MAX_PARSED_LINE && CLAUDE_VERSIONED_ID.test(entry.value)
+      ? { id: entry.value, label: entry.displayName }
+      : null;
+  });
+}
+
+/** `GPT-6.3-Astra` reads `GPT-6.3 Astra`: only the hyphen between the version and a name. */
+const GPT_NAME_HYPHEN = /^(GPT-[0-9]{1,3}(?:\.[0-9]{1,3})?)-(?=[A-Z])/;
+
+/** Codex's `model/list` entries, `{ model, displayName, hidden }`, without the hidden ones. */
+export function parseCodexModels(entries: readonly unknown[]): HarnessModel[] {
+  return listedModels(entries, entry => entry.hidden === true ? null : {
+    id: entry.model,
+    label: typeof entry.displayName === "string" ? entry.displayName.replace(GPT_NAME_HYPHEN, "$1 ") : ""
+  });
+}
+
+/** The entries `read` accepts, held to the same rules as a printed list's lines. */
+function listedModels(
+  entries: readonly unknown[],
+  read: (entry: Record<string, unknown>) => { id: unknown; label: unknown } | null
+): HarnessModel[] {
+  const models: HarnessModel[] = [];
+  const seen = new Set<string>();
+  for (const value of entries) {
+    const entry = record(value);
+    const model = entry && read(entry);
+    if (!model || typeof model.id !== "string" || !isModelId(model.id) || seen.has(model.id)) continue;
+    seen.add(model.id);
+    const label = typeof model.label === "string" && model.label.length <= MAX_PARSED_LINE ? model.label : "";
+    models.push({ id: model.id, label: modelLabel(label, model.id) });
     if (models.length >= MAX_MODELS) break;
   }
   return models;

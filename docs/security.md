@@ -122,18 +122,20 @@ On request (the `detect_coding_agents` control request), the daemon reports whic
 
 | harness | version | help | sign-in | models |
 |---|---|---|---|---|
-| Codex | `--version` | `--help` | `login status` | none |
-| Claude Code | `--version` | `--help` | `auth status --json` | none |
+| Codex | `--version` | `--help` | `login status` | `app-server` |
+| Claude Code | `--version` | `--help` | `auth status --json` | `--print --input-format stream-json --output-format stream-json --verbose --no-session-persistence --safe-mode` |
 | Antigravity | `--version` | `--help` | none | `models` |
 | Cursor | `--version` | `--help` | `status` | `models` |
+
+Codex and Claude Code have no plain command for their models, so these two are asked over stdin, in the CLI's own protocol, with fixed requests only: for Codex `initialize`, `initialized` and `model/list` (the next page is asked for with the cursor the same process returned), for Claude Code one `initialize` control request, after which stdin is closed. No prompt is sent and no thread or session is started. Claude Code would run the person's `SessionStart` hooks even for this, so hooks are always off: with `--safe-mode`, or on a version without it with `--settings '{"disableAllHooks":true}' --strict-mcp-config` in its place (hooks an administrator enforces through managed settings are outside both). Once the list has arrived the CLI's stdin is closed, and a CLI that does not exit within a second is stopped like one past its limit.
 
 Restrictions:
 
 - nothing in a command line comes from the request, the server or the CLI's own output
-- a sign-in or model command runs only when the CLI's own `--help` lists that subcommand in its commands section
+- a sign-in or model command runs only when the CLI's own `--help` lists that subcommand in its commands section, and Claude Code's model list only when its options section lists every flag used
 - commands run only while coding is enabled and only for the harnesses enabled in the local configuration
 - only a file with the harness's own name (`codex`; `claude`; `agy` or `antigravity`; `agent` or `cursor-agent`) at an absolute path, found for a bare name only in an absolute folder of the harness search path (below); on Windows never a `.cmd` or `.bat` file
-- no shell, no stdin, the home folder as working directory, the daemon's own credentials removed from the environment, the harness search path added after the probe's own `PATH`
+- no shell, no stdin (except the two model lists above), the home folder as working directory, the daemon's own credentials removed from the environment, the harness search path added after the probe's own `PATH`
 - a time limit per command (5 to 15 seconds) and 40 seconds for the whole detection, 256 KB of output per stream; on a limit the command's process group is stopped (SIGTERM, then SIGKILL)
 - one detection at a time; probes are stopped when the daemon stops
 
