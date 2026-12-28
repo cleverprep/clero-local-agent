@@ -539,6 +539,7 @@ npm run smoke:browser
 - `release_lease`
 - `get_daemon_status`
 - `list_capabilities`
+- `harness_login` (see [Signing in to a harness](#signing-in-to-a-harness))
 
 Clero acts as the broker, not the lease owner. Normal backend `tool_call` messages do not need a `lease_id`; for lease-required tools, the daemon maps `agent_id` into a local lease. Coding-agent start tasks and git writes are leased per workspace path, so two agents can run Codex or Claude Code in different workspaces at the same time. A different agent gets `busy` only when it tries to use the same leased workspace scope.
 
@@ -561,6 +562,22 @@ Current backend tool-call shape:
 ```
 
 The daemon accepts tool input from `arguments`. It also tolerates broker aliases (`input`, `tool_input`, `parameters`, `params`) and JSON-string encoded arguments, but the backend should prefer `arguments` with a JSON object.
+
+## Signing in to a harness
+
+The owner of the computer can sign a harness in from the Clero page. The Connector runs the harness's own sign-in, and the page shows its link:
+
+| Harness | What runs | How it ends |
+| --- | --- | --- |
+| Codex | `codex login --device-auth` | The person enters the shown code on the provider's page |
+| Claude Code | `claude` in stream-JSON mode, asked for a subscription sign-in | The person pastes the authorization code back |
+| Antigravity | `agy login --no-browser` | The person pastes the authorization code back |
+| Cursor | `cursor-agent login` | The person approves it in the browser |
+
+- `harness_login` takes `provider`, `operation` (`start`, `status`, `submit`, `cancel`), `flow_id`, `owner_id` and, for `submit`, `code`. The hello and heartbeat capabilities say `harness_login: true`.
+- The commands are fixed. The code goes only to the harness's stdin. Neither the code, the link nor the harness's output is logged, and its output is never sent; the link and the device code go only to the owner's page.
+- One sign-in runs per harness, for at most 10 minutes. It ends when the connection is lost or the Connector stops.
+- Not supported: a harness that is not enabled or not installed, a version without the sign-in above (it is asked for its help first and never gets a word it does not know), a `.cmd` or `.bat` command on Windows, and API-key or organization sign-ins. Sign in on the computer itself then.
 
 ## MVP Tool Set
 
