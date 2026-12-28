@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import childProcess, { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { mkdtempSync, rmSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -210,10 +210,11 @@ const gone = (pid: number) => eventually(`process ${pid} is gone`, () => !alive(
 /** The harness, its helpers and its guard: no process of the group is left. */
 const groupGone = (call: Call) => eventually(`group ${call.guard} is gone`, () => call.guard !== process.pid && !alive(-call.guard));
 
-function manager(t: TestContext, limits: Partial<HarnessLoginLimits> = {}) {
+/** Each one is alone on its computer, unless it is given the lock folder of another. */
+function manager(t: TestContext, limits: Partial<HarnessLoginLimits> = {}, locks = mkdtempSync(path.join(os.tmpdir(), "clero-login-locks-"))) {
   const signedIn: CodingAgentProvider[] = [];
-  const logins = new HarnessLogins(provider => { signedIn.push(provider); }, { drainMs: 200, ...limits });
-  t.after(() => logins.clear());
+  const logins = new HarnessLogins(provider => { signedIn.push(provider); }, { drainMs: 200, ...limits }, locks);
+  t.after(() => { logins.clear(); rmSync(locks, { recursive: true, force: true }); });
   const flow = (fake: Fakes, provider: CodingAgentProvider, owner = 1, flow_id = randomUUID() as string) => {
     const request = (operation: string, code?: string) =>
       logins.request(provider, owner, { operation, flow_id, ...(code === undefined ? {} : { code }) }, operation === "start" ? fake.target(provider) : undefined);
@@ -225,7 +226,21 @@ function manager(t: TestContext, limits: Partial<HarnessLoginLimits> = {}) {
     });
     return { flow_id, request, until };
   };
-  return { logins, flow, signedIn };
+  return { logins, flow, signedIn, locks };
+}
+
+/** Where an agent keeps its locks in the home folder `home`: the same for the Connector and the desktop app. */
+const lockFolder = (home: string) => path.join(home, ".clero-local-agent", "harness-login");
+
+/** Another agent on this computer that starts a Codex sign-in, with the fakes' folder as its home folder. */
+function otherAgent(t: TestContext, fake: Fakes) {
+  const env = { ...process.env, HOME: fake.dir, CLERO_LOGIN_TEST_COMMAND: fake.command("codex") };
+  delete (env as NodeJS.ProcessEnv).NODE_TEST_CONTEXT;
+  const agent = spawn(process.execPath, [...process.execArgv.filter(arg => arg === "--experimental-strip-types"), fileURLToPath(import.meta.url)], { env, stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => agent.kill("SIGKILL"));
+  let printed = "";
+  agent.stdout.setEncoding("utf8").on("data", text => { printed += text; });
+  return { printed: () => printed, kill: async () => { agent.kill("SIGKILL"); await gone(agent.pid!); } };
 }
 
 /** Finishes a flow the way the person does. */
@@ -638,21 +653,112 @@ if (process.env.CLERO_LOGIN_TEST_COMMAND) {
     ];
     await Promise.all(cases.map(async ([when, behaviour, reached]) => {
       const fake = await fakes(t, { codex: behaviour });
-      const env = { ...process.env, CLERO_LOGIN_TEST_COMMAND: fake.command("codex") };
-      delete (env as NodeJS.ProcessEnv).NODE_TEST_CONTEXT;
-      const agent = spawn(process.execPath, [...process.execArgv.filter(arg => arg === "--experimental-strip-types"), fileURLToPath(import.meta.url)], { env, stdio: ["ignore", "pipe", "inherit"] });
-      t.after(() => agent.kill("SIGKILL"));
-      let printed = "";
-      agent.stdout.setEncoding("utf8").on("data", text => { printed += text; });
-      await eventually(when, () => reached(fake, () => printed));
-      agent.kill("SIGKILL");
-      await gone(agent.pid!);
+      const agent = otherAgent(t, fake);
+      await eventually(when, () => reached(fake, agent.printed));
+      await agent.kill();
       // A harness that was only just being started had time to write itself down.
       await sleep(500);
       const calls = await fake.calls("codex");
       if (when === "a link") assert.equal(calls.length, 2);
       await Promise.all([...calls.map(groupGone), ...calls.map(call => gone(call.pid)), ...(await fake.helpers("codex")).map(gone)]);
     }));
+  });
+
+  test("two agents on one computer do not sign the same harness in at once", posix, async t => {
+    const fake = await fakes(t);
+    const one = manager(t);
+    const two = manager(t, {}, one.locks);
+    const [first, second] = [one.flow(fake, "claude-code"), two.flow(fake, "claude-code")];
+    assert.deepEqual(first.request("start"), { state: "starting" });
+    assert.deepEqual([second.request("start"), second.request("start")], [{ state: "busy" }, { state: "busy" }]);
+    assert.deepEqual(two.flow(fake, "codex").request("start"), { state: "starting" }, "another harness is free");
+    await first.until("authorize");
+    const lock = path.join(one.locks, "claude-code.lock");
+    assert.equal((await stat(lock)).mode & 0o777, 0o600);
+    assert.deepEqual(Object.keys(JSON.parse(await readFile(lock, "utf8"))), ["pid", "nonce"]);
+    first.request("cancel");
+    assert.deepEqual(second.request("start"), { state: "starting" }, "refused, not over: it may ask again");
+    assert.deepEqual(one.flow(fake, "claude-code").request("start"), { state: "busy" });
+    one.logins.clear();
+    assert.deepEqual(one.flow(fake, "claude-code").request("start"), { state: "busy" }, "only its own lock is let go");
+    await second.until("authorize");
+    await approve(fake, "claude-code", second);
+    await second.until("complete");
+    assert.deepEqual(one.flow(fake, "claude-code").request("start"), { state: "starting" });
+    one.logins.clear();
+    two.logins.clear();
+    assert.deepEqual(await readdir(one.locks), []);
+  });
+
+  test("an agent that was killed holds no harness", posix, async t => {
+    const fake = await fakes(t);
+    const agent = otherAgent(t, fake);
+    await eventually("a link", () => agent.printed().includes("authorize"));
+    const { flow } = manager(t, {}, lockFolder(fake.dir));
+    const mine = flow(fake, "codex");
+    assert.deepEqual(mine.request("start"), { state: "busy" });
+    assert.equal((await stat(lockFolder(fake.dir))).mode & 0o777, 0o700);
+    await agent.kill();
+    assert.deepEqual(mine.request("start"), { state: "starting" });
+    await mine.until("authorize");
+  });
+
+  test("a lock left behind is taken over, a newer one is not, and trouble with it stops no sign-in", posix, async t => {
+    const fake = await fakes(t);
+    const start = (locks: string, command: string | null = fake.command("codex")) => {
+      const { logins } = manager(t, {}, locks);
+      const { state } = logins.request("codex", 1, { flow_id: randomUUID(), operation: "start" }, { installed: true, command });
+      logins.clear();
+      return state;
+    };
+    const locks = path.join(fake.dir, "locks");
+    const lock = path.join(locks, "codex.lock");
+    const put = async (text: string, minutes = 0) => {
+      await mkdir(locks, { recursive: true });
+      await writeFile(lock, text);
+      await utimes(lock, new Date(), new Date(Date.now() - minutes * 60_000));
+    };
+    const parent = JSON.stringify({ pid: process.ppid, nonce: "a" });
+    await put(parent, 10.5);
+    assert.equal(start(locks), "busy", "a process that is there holds it");
+    assert.equal(await readFile(lock, "utf8"), parent);
+    assert.equal(start(locks, null), "starting", "nothing runs, so nothing is locked");
+    await put(parent, 11.5);
+    assert.equal(start(locks), "starting", "no sign-in takes that long");
+    for (const text of ["", "{", "null", '{"pid":-1}', '{"pid":"1"}']) {
+      await put(text);
+      assert.equal(start(locks), "busy", `${text} may be a lock that is just being written`);
+      await put(text, 11.5);
+      assert.equal(start(locks), "starting", text);
+    }
+    await put(JSON.stringify({ pid: process.pid, nonce: "b" }));
+    assert.equal(start(locks), "starting", "this process's number, but not its lock");
+    assert.deepEqual(await readdir(locks), []);
+
+    // Between judging the old lock and taking it away, another agent did so and has it now.
+    await put("", 11.5);
+    const rename = fs.renameSync;
+    const mocked = t.mock.method(fs, "renameSync", (from: string, to: string) => {
+      fs.writeFileSync(from, parent);
+      fs.utimesSync(from, new Date(), new Date());
+      rename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(start(locks), "busy");
+    } finally {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(mocked.mock.callCount(), 1);
+    assert.equal(await readFile(lock, "utf8"), parent, "it still has it");
+    assert.deepEqual(await readdir(locks), ["codex.lock"]);
+
+    assert.equal(start(path.join(fake.dir, "codex.json", "locks")), "starting", "no such folder can be");
+    const readOnly = path.join(fake.dir, "read-only");
+    await mkdir(readOnly, { mode: 0o500 });
+    assert.equal(start(path.join(readOnly, "locks")), "starting");
+    assert.equal(start(readOnly), "starting");
   });
 
   test("without its guard a harness never starts", posix, async t => {

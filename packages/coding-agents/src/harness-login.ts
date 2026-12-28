@@ -1,5 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
+import path from "node:path";
 import type { Readable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
 import { helpListsCommand, probeEnvironment, type HarnessLoginTarget } from "./detection.ts";
@@ -147,6 +150,74 @@ class Program {
   }
 }
 
+/** What this process has written into its locks: its number in any other is of an earlier process. */
+const ownLocks = new Set<string>();
+
+/**
+ * Several agents may run on one computer, the Connector and one for each
+ * organization of the desktop app, and they share the harness's sign-in data.
+ * So one harness has one sign-in at a time for the person's whole account
+ * here. Gives what lets go of the lock again; null: another agent has it.
+ * Trouble with the files never stops a sign-in, which then goes on without.
+ */
+function lock(folder: string | undefined, provider: CodingAgentProvider, staleMs: number): (() => void) | null {
+  let file = "";
+  const nonce = randomUUID();
+  const mine = JSON.stringify({ pid: process.pid, nonce });
+  const code = (error: unknown) => (error as NodeJS.ErrnoException).code;
+  /** null: there, but not readable; undefined: not there. */
+  const read = (name: string) => {
+    try { return readFileSync(name, "utf8"); } catch (error) { return code(error) === "ENOENT" ? undefined : null; }
+  };
+  /** Takes away the lock that holds `text`. A newer one, put there by someone who did the same just before, is put back. */
+  const remove = (text: string | null) => {
+    const aside = `${file}.${nonce}`;
+    try { renameSync(file, aside); } catch (error) {
+      if (code(error) === "ENOENT") return;
+      throw error;
+    }
+    try {
+      if (read(aside) !== text) linkSync(aside, file);
+    } catch { /* Yet another one is there already. */ } finally { unlinkSync(aside); }
+  };
+  /** Whether the process that wrote it is there. What cannot be read may be a lock that is just being written. */
+  const held = (text: string | null) => {
+    let pid: unknown;
+    try { pid = JSON.parse(text ?? "").pid; } catch { return true; }
+    if (!Number.isSafeInteger(pid) || Number(pid) <= 0) return true;
+    if (pid === process.pid) return ownLocks.has(text!);
+    try { return process.kill(Number(pid), 0); } catch (error) { return code(error) !== "ESRCH"; }
+  };
+  try {
+    // The same for every agent of the person's account on this computer.
+    folder ??= path.join(homedir(), ".clero-local-agent", "harness-login");
+    file = path.join(folder, `${provider}.lock`);
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    for (let tries = 0; tries < 5; tries += 1) {
+      try {
+        const opened = openSync(file, "wx", 0o600);
+        try { writeSync(opened, mine); } catch (error) {
+          unlinkSync(file);
+          throw error;
+        } finally { closeSync(opened); }
+        ownLocks.add(mine);
+        return () => {
+          ownLocks.delete(mine);
+          try { if (read(file) === mine) remove(mine); } catch { /* It goes stale. */ }
+        };
+      } catch (error) { if (code(error) !== "EEXIST") throw error; }
+      const text = read(file);
+      const written = statSync(file, { throwIfNoEntry: false })?.mtimeMs;
+      if (text === undefined || written === undefined) continue;
+      if (Math.abs(Date.now() - written) <= staleMs && held(text)) return null;
+      remove(text);
+    }
+    return null; // Others are taking it right now.
+  } catch {
+    return () => undefined;
+  }
+}
+
 /** Cursor's link. It is wrapped to the terminal's width even when stdout is a pipe; older versions do not indent the rest. */
 function cursorLink(output: string): string | undefined {
   const complete = (link: string) => {
@@ -184,6 +255,7 @@ class Login {
   readonly provider: CodingAgentProvider;
   private readonly limits: HarnessLoginLimits;
   private readonly signedIn: (provider: CodingAgentProvider) => void;
+  private readonly release: () => void;
   private limit: NodeJS.Timeout;
   private program?: Program;
   private output = { stdout: "", stderr: "" };
@@ -192,12 +264,13 @@ class Login {
   result: JsonObject = { state: "starting" };
 
   constructor(id: string, owner: number, provider: CodingAgentProvider, limits: HarnessLoginLimits,
-    signedIn: (provider: CodingAgentProvider) => void) {
+    signedIn: (provider: CodingAgentProvider) => void, release: () => void) {
     this.id = id;
     this.owner = owner;
     this.provider = provider;
     this.limits = limits;
     this.signedIn = signedIn;
+    this.release = release;
     this.limit = setTimeout(() => {
       if (this.result.state === "starting") this.stop(this.printed ? "unsupported" : "failed");
     }, limits.startupMs);
@@ -342,6 +415,7 @@ class Login {
     this.over = true;
     clearTimeout(this.limit);
     this.program?.stop();
+    this.release();
     // It may hold what the harness printed about the account.
     this.output = { stdout: "", stderr: "" };
     this.result = { state, ...(state === "complete" && this.provider === "claude-code" && process.env.CLAUDE_CODE_OAUTH_TOKEN
@@ -359,10 +433,13 @@ export class HarnessLogins {
   private readonly spent = new Map<string, { state: "cancelled" | "expired"; until: number }>();
   private readonly limits: HarnessLoginLimits;
   private readonly onSignedIn: (provider: CodingAgentProvider) => void;
+  private readonly locks?: string;
 
-  /** `onSignedIn` is called once for each completed sign-in, whether or not anyone asks about it. */
-  constructor(onSignedIn: (provider: CodingAgentProvider) => void = () => undefined, limits: Partial<HarnessLoginLimits> = {}) {
+  /** `onSignedIn` is called once for each completed sign-in, whether or not anyone asks about it. `locks`: another folder for the locks, for tests. */
+  constructor(onSignedIn: (provider: CodingAgentProvider) => void = () => undefined, limits: Partial<HarnessLoginLimits> = {},
+    locks?: string) {
     this.onSignedIn = onSignedIn;
+    this.locks = locks;
     this.limits = { ...LIMITS, ...limits };
   }
 
@@ -390,14 +467,18 @@ export class HarnessLogins {
     if (spent && spent.until > Date.now()) return { state: spent.state };
     if (!target?.installed) return { state: "unavailable" };
     if (flow?.login.active && !this.givesWay(flow, owner)) return { state: "busy" };
+    if (flow?.login.active) this.forget(provider);
+    // An installed harness Clero may not run itself is, for example, one named by a path in a task's folder.
+    const command = signInSupportedHere() ? target.command : null;
+    const release = command === null ? () => undefined : lock(this.locks, provider, this.limits.flowMs + 60_000);
+    if (!release) return { state: "busy" };
     this.forget(provider);
-    const login = new Login(id, owner, provider, this.limits, this.onSignedIn);
+    const login = new Login(id, owner, provider, this.limits, this.onSignedIn, release);
     const expiry = setTimeout(() => this.forget(provider), this.limits.flowMs);
     expiry.unref();
     this.flows.set(provider, { login, expiry, askedAt: Date.now() });
-    // An installed harness Clero may not run itself, such as one named by a path in a task's folder.
-    if (target.command === null || !signInSupportedHere()) login.end("unsupported");
-    else void login.run(target.command);
+    if (command === null) login.end("unsupported");
+    else void login.run(command);
     // Always this first, whatever is known by now: an agent too old for sign-in answers "start" with an error.
     return { state: "starting" };
   }
