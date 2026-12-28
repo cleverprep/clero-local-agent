@@ -577,7 +577,7 @@ The owner of the computer can sign a harness in from the Clero page. The Connect
 - `harness_login` takes `provider`, `operation` (`start`, `status`, `submit`, `cancel`), `flow_id`, `owner_id` and, for `submit`, `code`. The hello and heartbeat capabilities say `harness_login: true`.
 - The commands are fixed. The code goes only to the harness's stdin. Neither the code, the link nor the harness's output is logged, and its output is never sent; the link and the device code go only to the owner's page.
 - One sign-in runs per harness, for at most 10 minutes. It ends when the connection is lost or the Connector stops.
-- Not supported: a harness that is not enabled or not installed, a version without the sign-in above (it is asked for its help first and never gets a word it does not know), a `.cmd` or `.bat` command on Windows, and API-key or organization sign-ins. Sign in on the computer itself then.
+- Not supported: Windows for now, a harness that is not enabled or not installed, a version without the sign-in above (it is asked for its help first and never gets a word it does not know), and API-key or organization sign-ins. Sign in on the computer itself then.
 
 ## MVP Tool Set
 

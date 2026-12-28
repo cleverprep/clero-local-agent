@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import childProcess, { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import test, { type TestContext } from "node:test";
+import test, { after, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { harnessLoginTarget } from "../../coding-agents/src/detection.ts";
 import { HarnessLogins, type HarnessLoginLimits } from "../../coding-agents/src/harness-login.ts";
 import type { CodingAgentProvider } from "../../coding-agents/src/index.ts";
 import type { JsonObject } from "../../protocol/src/index.ts";
@@ -15,7 +18,12 @@ import { ConsoleLogger } from "../src/logger.ts";
 
 // Signing in to a harness from the page. Every harness here is a fake program
 // in a temporary folder, always named by its absolute path: a real one on this
-// computer is never run.
+// computer is never run. The home folder is a temporary one too.
+
+if (!process.env.CLERO_LOGIN_TEST_COMMAND) {
+  const home = process.env.HOME = mkdtempSync(path.join(os.tmpdir(), "clero-login-home-"));
+  after(() => rmSync(home, { recursive: true, force: true }));
+}
 
 const NAMES: Record<CodingAgentProvider, string> = { codex: "codex", "claude-code": "claude", antigravity: "agy", cursor: "cursor-agent" };
 const PROVIDERS = Object.keys(NAMES) as CodingAgentProvider[];
@@ -170,6 +178,14 @@ async function fakes(t: TestContext, behaviours: Partial<Record<CodingAgentProvi
 type Fakes = Awaited<ReturnType<typeof fakes>>;
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+/** Replaces a function of node:child_process for everyone who imported it. */
+function mockChildProcess(t: TestContext, method: "spawn" | "spawnSync" | "exec" | "execSync" | "execFile" | "execFileSync" | "fork", implementation: (...args: any[]) => any) {
+  const mocked = t.mock.method(childProcess, method as "spawn", implementation);
+  syncBuiltinESMExports();
+  t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
+  return mocked.mock;
+}
 
 async function eventually<T>(what: string, look: () => T | Promise<T>): Promise<NonNullable<T>> {
   const until = Date.now() + 15_000;
@@ -361,6 +377,32 @@ if (process.env.CLERO_LOGIN_TEST_COMMAND) {
     flow.flow_id = randomUUID();
     assert.deepEqual(ask("start", { installed: true, command: path.join(os.tmpdir(), "clero-no-such-folder", "codex") }), { state: "starting" });
     await eventually("failed", () => ask("status").state === "failed");
+  });
+
+  test("on Windows every sign-in is unsupported before anything runs", posix, async t => {
+    const fake = await fakes(t);
+    const { flow } = manager(t);
+    const never = (["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"] as const)
+      .map(method => mockChildProcess(t, method, () => { throw new Error("no process may start"); }));
+    const commands = { command: fake.command("codex"), claude_command: fake.command("claude-code"), antigravity_command: fake.command("antigravity"), cursor_command: fake.command("cursor") };
+    for (const provider of PROVIDERS) {
+      assert.deepEqual(harnessLoginTarget({ codingEnabled: true, providers: PROVIDERS, ...commands }, provider), fake.target(provider), "looking it up runs nothing");
+    }
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      for (const provider of PROVIDERS) {
+        const one = flow(fake, provider);
+        assert.deepEqual(one.request("start"), { state: "starting" }, "the page tells an agent too old by this");
+        assert.deepEqual(one.request("status"), { state: "unsupported" });
+        assert.deepEqual(one.request("start"), { state: "unsupported" });
+      }
+      await sleep(50);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+    assert.deepEqual(never.map(mock => mock.callCount()), never.map(() => 0));
+    for (const provider of PROVIDERS) assert.deepEqual(await fake.calls(provider), []);
   });
 
   test("only the four operations of a canonical flow id are known", async t => {

@@ -21,6 +21,14 @@ const destinations = {
   codex: /^https:\/\/auth\.openai\.com\/(?:codex\/)?device\/?$/,
   cursor: /^https:\/\/(?:www\.)?cursor\.com\/loginDeepControl\?[^\s<>]+$/,
 };
+/**
+ * Not on Windows yet: nothing there ends a sign-in whose agent died, and
+ * taskkill is asynchronous and goes by a number that may be another process's
+ * by then. It needs a Job Object with KILL_ON_JOB_CLOSE that owns the whole
+ * tree from the moment it is created, a new start that waits for the old
+ * tree's end, no taskkill by pid, and a test on a real Windows computer.
+ */
+const signInSupportedHere = () => process.platform !== "win32";
 const MAX_LINK_LENGTH = 8192;
 /** Kept of each stream. A spinner redraws for as long as the person takes, so volume never ends a flow. */
 const TAIL_LENGTH = 64 * 1024;
@@ -68,7 +76,7 @@ class Program {
   constructor(command: string, argv: string[], env: NodeJS.ProcessEnv, drainMs: number,
     printed: (stream: "stdout" | "stderr", text: string) => void, ended: (code: number | null) => void) {
     const child = this.child = spawn(command, argv,
-      { cwd: homedir(), env, windowsHide: true, detached: process.platform !== "win32", stdio: "pipe" });
+      { cwd: homedir(), env, detached: true, stdio: "pipe" });
     const end = (code: number | null) => {
       if (this.over) return;
       this.stop();
@@ -83,7 +91,7 @@ class Program {
     for (const stream of ["stdout", "stderr"] as const) {
       child[stream].setEncoding("utf8").on("data", (text: string) => { if (!this.over) printed(stream, text); });
     }
-    if (process.platform !== "win32" && child.pid) this.guard = guardGroup(child.pid);
+    if (child.pid) this.guard = guardGroup(child.pid);
   }
 
   stop() {
@@ -93,8 +101,8 @@ class Program {
     // The guard goes first, so that it can never signal a later process with the same number.
     this.guard?.kill("SIGKILL");
     const { child } = this;
-    // A helper may outlive the harness in its POSIX group. On Windows the number may be another process's by now.
-    if (process.platform !== "win32" || (child.exitCode === null && child.signalCode === null)) signalProcessTree(child, "SIGKILL");
+    // A helper may outlive the harness in its group.
+    signalProcessTree(child, "SIGKILL");
     child.stdin.destroy();
     child.stdout.destroy();
     child.stderr.destroy();
@@ -334,8 +342,8 @@ export class HarnessLogins {
     }, this.limits.flowMs);
     expiry.unref();
     this.flows.set(provider, { login, expiry, askedAt: Date.now() });
-    // An installed harness Clero may not run itself, such as a script for cmd.exe.
-    if (target.command === null) login.end("unsupported");
+    // An installed harness Clero may not run itself, such as one named by a path in a task's folder.
+    if (target.command === null || !signInSupportedHere()) login.end("unsupported");
     else void login.run(target.command);
     // Always this first, whatever is known by now: an agent too old for sign-in answers "start" with an error.
     return { state: "starting" };
