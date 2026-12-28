@@ -200,6 +200,15 @@ type Fakes = Awaited<ReturnType<typeof fakes>>;
 /** A negative number is a process group's. macOS answers EPERM for a group of zombies. */
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
+/** The processes `parent` started. There is not always a `ps` on Linux. */
+async function children(parent: number): Promise<number[]> {
+  const pairs = process.platform === "linux"
+    ? await Promise.all((await readdir("/proc")).filter(name => /^\d+$/.test(name)).map(async pid =>
+      [pid, (await readFile(`/proc/${pid}/stat`, "utf8").catch(() => "")).replace(/^.*\) \S /s, "").split(" ")[0]]))
+    : childProcess.execFileSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8" }).split("\n").map(line => line.trim().split(/\s+/));
+  return pairs.filter(([, ppid]) => Number(ppid) === parent).map(([pid]) => Number(pid));
+}
+
 /** Replaces a function of node:child_process for everyone who imported it. */
 function mockChildProcess(t: TestContext, method: "spawn" | "spawnSync" | "exec" | "execSync" | "execFile" | "execFileSync" | "fork", implementation: (...args: any[]) => any) {
   const mocked = t.mock.method(childProcess, method as "spawn", implementation);
@@ -675,17 +684,17 @@ if (process.env.CLERO_LOGIN_TEST_COMMAND) {
     }));
   });
 
-  test("a sign-in that ends while its harness is just being started leaves no harness", posix, async t => {
+  test("a harness that the first kill missed, being forked just then, does not outlive its sign-in", posix, async t => {
     const fake = await fakes(t, { codex: { silent: true, help: {} } });
-    const { logins, flow } = manager(t);
-    for (let round = 0; round < 150; round += 1) {
-      flow(fake, "codex").request("start");
-      await sleep(round % 8);
-      logins.clear();
-    }
-    // One that got away had time to write itself down.
-    await sleep(1_000);
-    await Promise.all((await fake.calls("codex")).map(call => gone(call.pid)));
+    const one = manager(t).flow(fake, "codex");
+    one.request("start");
+    const call = await eventually("the harness runs", async () => (await fake.calls("codex"))[0]);
+    // As such a kill leaves it: its leader and the first guard are gone, the harness is not.
+    const first = (await children(call.guard)).filter(pid => pid !== call.pid);
+    assert.equal(first.length, 1);
+    for (const pid of [...first, call.guard]) process.kill(pid, "SIGKILL");
+    await one.until("failed");
+    await gone(call.pid);
   });
 
   test("two agents on one computer do not sign the same harness in at once", posix, async t => {
