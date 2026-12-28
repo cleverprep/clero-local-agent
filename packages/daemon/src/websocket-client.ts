@@ -78,7 +78,7 @@ export class RuntimeWebSocketClient extends EventEmitter {
     socket.addEventListener("message", (event: { data: string }) => {
       try {
         const message: unknown = JSON.parse(event.data);
-        this.options.logger.info("received websocket message", { inbound: redactTurnImagePayloads(isRecord(message) && "stagehand_token" in message ? { ...message, stagehand_token: "[redacted]" } : message) });
+        this.options.logger.info("received websocket message", { inbound: loggedInbound(message) });
         if (!this.authenticated && isAuthAcknowledgementMessage(message)) {
           this.authenticated = true;
           this.options.logger.info("local runtime websocket authenticated");
@@ -126,6 +126,15 @@ export class RuntimeWebSocketClient extends EventEmitter {
 
 function isAuthAcknowledgementMessage(value: unknown): value is { type: string } {
   return isRecord(value) && (value.type === "auth_ack" || value.type === "authenticated" || value.type === "connected");
+}
+
+/** What the log may hold of an inbound message. */
+function loggedInbound(message: unknown): unknown {
+  // A sign-in's arguments hold the person's authorization code.
+  if (isRecord(message) && message.type === "control_request" && message.action === "harness_login") {
+    return { type: message.type, request_id: message.request_id, action: message.action };
+  }
+  return redactTurnImagePayloads(isRecord(message) && "stagehand_token" in message ? { ...message, stagehand_token: "[redacted]" } : message);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
