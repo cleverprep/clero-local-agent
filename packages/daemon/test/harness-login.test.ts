@@ -1,74 +1,692 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { HarnessLogins } from "../../coding-agents/src/harness-login.ts";
+import { fileURLToPath } from "node:url";
+import { HarnessLogins, type HarnessLoginLimits } from "../../coding-agents/src/harness-login.ts";
 import type { CodingAgentProvider } from "../../coding-agents/src/index.ts";
+import type { JsonObject } from "../../protocol/src/index.ts";
+import { LocalRuntimeDaemon } from "../src/daemon.ts";
+import { ConsoleLogger } from "../src/logger.ts";
 
-test("provider sign-in keeps each challenge bound to its initiating owner and flow", { skip: process.platform === "win32" }, async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "clero-login-test-"));
-  const cli = path.join(dir, "provider");
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  await writeFile(cli, `#!/usr/bin/env node
+// Signing in to a harness from the page. Every harness here is a fake program
+// in a temporary folder, always named by its absolute path: a real one on this
+// computer is never run.
+
+const NAMES: Record<CodingAgentProvider, string> = { codex: "codex", "claude-code": "claude", antigravity: "agy", cursor: "cursor-agent" };
+const PROVIDERS = Object.keys(NAMES) as CodingAgentProvider[];
+const CLAUDE_ARGS = ["--safe-mode", "--no-session-persistence", "--strict-mcp-config", "--tools", "", "-p",
+  "--verbose", "--input-format", "stream-json", "--output-format", "stream-json"];
+
+const STATE = "state-marker-5512";
+const CODE = "code-marker-7719";
+const DEVICE = "WXYZ-98765";
+const TOKEN = "token-marker-3308";
+const GOOGLE_CLIENT = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+const LINKS: Record<CodingAgentProvider, string> = {
+  codex: "https://auth.openai.com/codex/device",
+  "claude-code": `https://claude.com/cai/oauth/authorize?code=true&state=${STATE}`,
+  antigravity: "https://accounts.google.com/o/oauth2/auth?" + new URLSearchParams({
+    access_type: "offline", client_id: GOOGLE_CLIENT, code_challenge: "c", code_challenge_method: "S256", prompt: "consent",
+    redirect_uri: "https://antigravity.google/oauth-callback", response_type: "code",
+    scope: "openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email", state: STATE
+  }),
+  cursor: `https://cursor.com/loginDeepControl?challenge=${STATE}&uuid=7d3cf4f1-6d0c-4d7e-9f5e-0c7d1b0a2f11&mode=login&redirectTarget=cli`
+};
+
+/** How a fake harness behaves; everything else is as a current version does it. */
+type Behaviour = {
+  /** Its help, by its arguments joined with a space; a current version's otherwise. */
+  help?: Record<string, string>;
+  /** What `login` prints, in pieces 40 ms apart. */
+  print?: string[];
+  /** Keeps redrawing a spinner after the link. */
+  redraw?: boolean;
+  /** Leaves a helper behind that holds its pipes, for help as for login. */
+  helper?: boolean;
+  /** Prints this as it ends. */
+  last?: string;
+  /** Claude Code's answer to the first request; "exit" ends without one. */
+  begin?: "exit" | "error" | "other-link" | "endless-line";
+  silent?: boolean;
+};
+
+const FAKE = `#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { createInterface } from "node:readline";
+const name = path.basename(process.argv[1]);
+const file = part => path.join(path.dirname(process.argv[1]), name + "." + part);
 const args = process.argv.slice(2);
-if (args[0] === "--help") { console.log(" login    Sign in"); process.exit(0); }
-if (args[0] === "help") { console.log("--no-browser"); process.exit(0); }
-if (args[0] === "login") {
-  if (args.includes("--no-browser")) {
-    console.log("https://accounts.google.com/o/oauth2/auth?test=1");
-    for await (const code of createInterface({input:process.stdin})) process.exit(code === "valid" ? 0 : 1);
-  } else {
-    console.log(args.includes("--device-auth") ? "https://auth.openai.com/codex/device\\nABCD-1234" :
-      "https://cursor.com/loginDeepControl?challenge=abc&uuid=123&mode=login&redirec\\n tTarget=cli");
-    setTimeout(() => process.exit(0), 300);
+const how = JSON.parse(readFileSync(file("json"), "utf8"));
+const LINKS = ${JSON.stringify(Object.fromEntries(PROVIDERS.map(provider => [NAMES[provider], LINKS[provider]])))};
+const link = LINKS[name];
+const say = text => new Promise(done => process.stdout.write(text, done));
+const wait = ms => new Promise(done => setTimeout(done, ms));
+appendFileSync(file("calls"), JSON.stringify({ args, pid: process.pid, ci: process.env.CI, setupToken: "CLAUDE_CODE_OAUTH_TOKEN" in process.env }) + "\\n");
+if (how.helper) {
+  const helper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: ["ignore", "inherit", "inherit"] });
+  appendFileSync(file("helpers"), helper.pid + "\\n");
+  helper.unref();
+}
+const help = {
+  codex: { "--help": "Commands:\\n  login  Manage login\\n", "login --help": "Usage: codex login [OPTIONS] [COMMAND]\\n\\nOptions:\\n      --with-api-key\\n          Read the API key from stdin\\n\\n      --device-auth\\n\\n  -h, --help\\n" },
+  "cursor-agent": { "--help": "Commands:\\n  login                        Authenticate with Cursor\\n  logout                       Sign out\\n" },
+  agy: { "--help": "Available subcommands:\\n  login           Sign in to Antigravity\\n", "help login": "Flags:\\n  --no-browser   Do not open a browser\\n" },
+}[name] ?? {};
+const text = (how.help ?? help)[args.join(" ")];
+if (text !== undefined) { await say(text); process.exit(0); }
+if (args[0] === "--version") { await say("codex-cli 0.167.0\\n"); process.exit(0); }
+if (args.join(" ") === "login status") {
+  const signedIn = existsSync(file("signed-in"));
+  await say(signedIn ? "Logged in using ChatGPT\\n" : "Not logged in\\n");
+  process.exit(signedIn ? 0 : 1);
+}
+const finish = async code => {
+  if (how.last) await say(how.last);
+  if (code === 0) writeFileSync(file("signed-in"), "");
+  process.exit(code);
+};
+if (how.silent) setInterval(() => {}, 1000);
+else if (name === "claude") {
+  if (how.begin === "exit") { await say("Unknown option\\n"); process.exit(1); }
+  if (how.begin === "endless-line") { await say("x".repeat(300 * 1024)); setInterval(() => {}, 1000); }
+  await say('{"type":"system","subtype":"init"}\\n');
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { request, request_id } = JSON.parse(line);
+    const answer = (subtype, response) => say(JSON.stringify({ type: "control_response", response: { subtype, request_id, response, access_token: "${TOKEN}" } }) + "\\n");
+    if (request.subtype === "claude_authenticate") {
+      if (how.begin === "error") await answer("error");
+      else await answer("success", { manualUrl: how.begin === "other-link" ? "https://example.com/oauth/authorize?state=1" : link, automaticUrl: "http://localhost:1" });
+    } else {
+      const good = request.subtype === "claude_oauth_callback" && request.authorizationCode === "${CODE}" && request.state === "${STATE}";
+      if (good) writeFileSync(file("signed-in"), "");
+      await answer(good ? "success" : "error", { account: { email: "someone@example.com" } });
+    }
   }
 } else {
-  for await (const line of createInterface({input:process.stdin})) {
-    const {request, request_id} = JSON.parse(line);
-    const begin = request.subtype === "claude_authenticate";
-    const success = begin || (request.subtype === "claude_oauth_callback" && request.authorizationCode === "valid" && request.state === "abc");
-    console.log(JSON.stringify({type:"control_response",response:{request_id, subtype:success?"success":"error",
-      response:{manualUrl:"https://claude.com/cai/oauth/authorize?state=abc",access_token:"private"}}}));
+  const lines = { codex: "\\n1. Open this link\\n   " + link + "\\n\\n2. Enter this one-time code\\n   ${DEVICE}\\n\\nDevice codes are a common target.\\n",
+    agy: "Open this link:\\n  " + link + "\\n\\nEnter the authorization code:\\n",
+    "cursor-agent": "Waiting for browser authentication...\\n" + link.slice(0, 80) + "\\n " + link.slice(80) + "\\n" };
+  for (const piece of how.print ?? [lines[name]]) { await say(piece); await wait(40); }
+  if (name === "agy") {
+    for await (const line of createInterface({ input: process.stdin })) await finish(line === "${CODE}" ? 0 : 1);
   }
+  while (!existsSync(file("answer"))) {
+    if (how.redraw) await say("\\u001b[2K\\u001b[1A\\u001b[2K\\u001b[G " + "Waiting for browser authentication... ".repeat(300) + "\\n");
+    await wait(10);
+  }
+  if (how.redraw) await say("\\n".repeat(200 * 1024));
+  await finish(Number(readFileSync(file("answer"), "utf8")));
 }
-`, { mode: 0o700 });
-  const logins = new HarnessLogins();
-  t.after(() => logins.clear());
-  for (const provider of ["claude-code", "codex", "cursor", "antigravity"] as CodingAgentProvider[]) {
-    const flow_id = randomUUID();
-    const request = (operation: string, code?: string, owner = 1) => logins.request(provider, owner, { operation, flow_id, ...(code ? { code } : {}) }, cli);
-    async function waitFor(state: string) {
-      for (let i = 0; i < 200; i++) {
-        const reply = request("status");
-        if (reply.state === state) return reply;
-        await sleep(10);
-      }
-      assert.fail("did not reach " + state);
-    }
-    assert.equal(request("start").state, "starting");
-    assert.equal(request("status", undefined, 2).state, "expired");
-    assert.equal(logins.request(provider, 1, {operation:"start", flow_id:randomUUID()}, cli).state, "busy");
-    const reply = await waitFor("authorize");
-    assert.ok(!JSON.stringify(reply).includes("private"));
-    if (provider === "claude-code") {
-      assert.equal(request("submit", "valid#other").state, "invalid_code");
-      assert.equal(request("submit", "valid#abc").state, "verifying");
-    } else if (provider === "antigravity") {
-      assert.equal(request("submit", "valid").state, "verifying");
-    } else if (provider === "codex") {
-      assert.equal(reply.device_code, "ABCD-1234");
-    } else {
-      assert.match(String(reply.url), /redirectTarget=cli$/);
-    }
-    await waitFor("complete");
+`;
+
+type Call = { args: string[]; pid: number; ci?: string; setupToken: boolean };
+
+async function fakes(t: TestContext, behaviours: Partial<Record<CodingAgentProvider, Behaviour>> = {}) {
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "clero-login-test-")));
+  const program = path.join(dir, "fake.mjs");
+  await writeFile(program, FAKE, { mode: 0o700 });
+  for (const provider of PROVIDERS) {
+    await symlink(program, path.join(dir, NAMES[provider]));
+    await writeFile(path.join(dir, `${NAMES[provider]}.json`), JSON.stringify(behaviours[provider] ?? {}));
   }
-  const flow = { flow_id: randomUUID(), operation: "start" };
-  logins.request("codex", 1, flow, cli);
-  assert.equal(logins.request("codex", 1, { ...flow, operation: "cancel" }, cli).state, "cancelled");
-  logins.clear();
-  assert.equal(logins.request("codex", 1, { ...flow, operation: "status" }, cli).state, "expired");
-});
+  const lines = async (provider: CodingAgentProvider, part: string) =>
+    (await readFile(path.join(dir, `${NAMES[provider]}.${part}`), "utf8").catch(() => "")).split("\n").filter(Boolean);
+  const calls = async (provider: CodingAgentProvider) => (await lines(provider, "calls")).map(line => JSON.parse(line) as Call);
+  const all = {
+    dir,
+    command: (provider: CodingAgentProvider) => path.join(dir, NAMES[provider]),
+    target: (provider: CodingAgentProvider) => ({ installed: true, command: path.join(dir, NAMES[provider]) }),
+    calls,
+    /** The sign-in commands that ran, without the help checks. */
+    logins: async (provider: CodingAgentProvider) => (await calls(provider)).filter(call =>
+      provider === "claude-code" || (call.args[0] === "login" && !["--help", "status"].includes(call.args[1] ?? ""))),
+    helpers: async (provider: CodingAgentProvider) => (await lines(provider, "helpers")).map(Number),
+    /** The person approved it (0) or it went wrong, where the harness waits for its provider. */
+    answer: (provider: CodingAgentProvider, code: number) => writeFile(path.join(dir, `${NAMES[provider]}.answer`), String(code))
+  };
+  t.after(async () => {
+    for (const provider of PROVIDERS) {
+      for (const pid of [...(await calls(provider)).map(call => call.pid), ...await all.helpers(provider)]) {
+        try { process.kill(pid, "SIGKILL"); } catch { /* gone, as it should be */ }
+      }
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+  return all;
+}
+type Fakes = Awaited<ReturnType<typeof fakes>>;
+
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+async function eventually<T>(what: string, look: () => T | Promise<T>): Promise<NonNullable<T>> {
+  const until = Date.now() + 15_000;
+  while (Date.now() < until) {
+    const found = await look();
+    if (found) return found as NonNullable<T>;
+    await sleep(10);
+  }
+  assert.fail(`never: ${what}`);
+}
+const gone = (pid: number) => eventually(`process ${pid} is gone`, () => !alive(pid));
+
+function manager(t: TestContext, limits: Partial<HarnessLoginLimits> = {}) {
+  const signedIn: CodingAgentProvider[] = [];
+  const logins = new HarnessLogins(provider => { signedIn.push(provider); }, { drainMs: 200, ...limits });
+  t.after(() => logins.clear());
+  const flow = (fake: Fakes, provider: CodingAgentProvider, owner = 1, flow_id = randomUUID() as string) => {
+    const request = (operation: string, code?: string) =>
+      logins.request(provider, owner, { operation, flow_id, ...(code === undefined ? {} : { code }) }, operation === "start" ? fake.target(provider) : undefined);
+    const until = (state: string) => eventually(`${provider} is ${state}`, () => {
+      const reply = request("status");
+      if (reply.state === state) return reply;
+      assert.ok(["starting", "authorize", "verifying"].includes(String(reply.state)), `${provider} is ${String(reply.state)}, not ${state}`);
+      return null;
+    });
+    return { flow_id, request, until };
+  };
+  return { logins, flow, signedIn };
+}
+
+/** Finishes a flow the way the person does. */
+async function approve(fake: Fakes, provider: CodingAgentProvider, flow: { request: (operation: string, code?: string) => JsonObject }) {
+  if (provider === "claude-code") assert.deepEqual(flow.request("submit", `${CODE}#${STATE}`), { state: "verifying" });
+  else if (provider === "antigravity") assert.deepEqual(flow.request("submit", CODE), { state: "verifying" });
+  else await fake.answer(provider, 0);
+}
+
+const challenge = (provider: CodingAgentProvider) =>
+  ({ state: "authorize", url: LINKS[provider], ...(provider === "codex" ? { device_code: DEVICE } : {}) });
+
+if (process.env.CLERO_LOGIN_TEST_COMMAND) {
+  // This file again, as the agent the test below kills.
+  const logins = new HarnessLogins();
+  const flow = { flow_id: randomUUID() };
+  const command = process.env.CLERO_LOGIN_TEST_COMMAND;
+  delete process.env.CLERO_LOGIN_TEST_COMMAND;
+  logins.request("codex", 1, { ...flow, operation: "start" }, { installed: true, command });
+  setInterval(() => console.log(logins.request("codex", 1, { ...flow, operation: "status" }).state), 20);
+} else {
+  const posix = { skip: process.platform === "win32" && "Uses executable POSIX shebang fixtures" };
+
+  test("every harness signs in with its fixed command, and only its owner's flow sees the challenge", posix, async t => {
+    const fake = await fakes(t);
+    const { logins, flow, signedIn } = manager(t);
+    const before = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = TOKEN;
+    t.after(() => { if (before === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN; else process.env.CLAUDE_CODE_OAUTH_TOKEN = before; });
+    for (const provider of PROVIDERS) {
+      const mine = flow(fake, provider);
+      assert.deepEqual(mine.request("start"), { state: "starting" });
+      assert.deepEqual(flow(fake, provider, 2, mine.flow_id).request("status"), { state: "expired" });
+      assert.deepEqual(await mine.until("authorize"), challenge(provider));
+      assert.deepEqual(flow(fake, provider, 2, mine.flow_id).request("submit", CODE), { state: "expired" });
+      assert.deepEqual(flow(fake, provider, 2, mine.flow_id).request("cancel"), { state: "expired" });
+      await approve(fake, provider, mine);
+      assert.deepEqual(await mine.until("complete"), { state: "complete", ...(provider === "claude-code" ? { setup_token_override: true } : {}) });
+      assert.deepEqual(mine.request("cancel").state, "complete", "too late");
+      const [ran, ...more] = await fake.logins(provider);
+      assert.deepEqual(more, []);
+      assert.deepEqual(ran!.args, { codex: ["login", "--device-auth"], "claude-code": CLAUDE_ARGS, antigravity: ["login", "--no-browser"], cursor: ["login"] }[provider]);
+      assert.equal(ran!.ci, provider === "cursor" ? "false" : "1");
+      assert.equal(ran!.setupToken, provider !== "claude-code");
+      await gone(ran!.pid);
+    }
+    assert.deepEqual(signedIn, PROVIDERS);
+    logins.clear();
+    assert.deepEqual(signedIn, PROVIDERS, "told once each");
+  });
+
+  test("a completed sign-in is told even when nobody asks", posix, async t => {
+    const fake = await fakes(t);
+    const { flow, signedIn } = manager(t);
+    await fake.answer("cursor", 0);
+    flow(fake, "cursor").request("start");
+    await eventually("told", () => signedIn.length);
+    assert.deepEqual(signedIn, ["cursor"]);
+  });
+
+  test("a wrong code fails, a code of another attempt is refused and the flow goes on", posix, async t => {
+    const fake = await fakes(t);
+    const { flow, signedIn } = manager(t);
+    const claude = flow(fake, "claude-code");
+    assert.equal(claude.request("start").state, "starting");
+    assert.deepEqual(claude.request("submit", `${CODE}#${STATE}`), { state: "invalid_code" }, "nothing to submit to yet");
+    await claude.until("authorize");
+    for (const code of [`${CODE}#other`, CODE, `#${STATE}`, `${CODE}#${STATE}#x`, "", "two words", `${CODE}#${STATE}\n`, "x".repeat(4097)]) {
+      assert.deepEqual(claude.request("submit", code), { state: "invalid_code" }, JSON.stringify(code).slice(0, 40));
+    }
+    assert.deepEqual(claude.request("status"), challenge("claude-code"));
+    assert.deepEqual(claude.request("submit", `wrong#${STATE}`), { state: "verifying" });
+    assert.deepEqual(await claude.until("failed"), { state: "failed" });
+    const agy = flow(fake, "antigravity");
+    agy.request("start");
+    await agy.until("authorize");
+    assert.deepEqual(agy.request("submit", "a\nb"), { state: "invalid_code" });
+    assert.deepEqual(agy.request("submit", "wrong"), { state: "verifying" });
+    assert.deepEqual(await agy.until("failed"), { state: "failed" });
+    const codex = flow(fake, "codex");
+    codex.request("start");
+    await codex.until("authorize");
+    assert.deepEqual(codex.request("submit", CODE), { state: "invalid_code" }, "Codex takes no code");
+    await fake.answer("codex", 1);
+    await codex.until("failed");
+    assert.deepEqual(signedIn, []);
+  });
+
+  test("a sign-in ends with its process on cancel, on expiry and when cleared", posix, async t => {
+    const fake = await fakes(t);
+    const { logins, flow } = manager(t);
+    const cancelled = flow(fake, "codex");
+    cancelled.request("start");
+    await cancelled.until("authorize");
+    assert.deepEqual(cancelled.request("cancel"), { state: "cancelled" });
+    assert.deepEqual(cancelled.request("status"), { state: "cancelled" });
+    assert.deepEqual(cancelled.request("start"), { state: "cancelled" }, "the same flow does not start again");
+    await gone((await fake.logins("codex"))[0]!.pid);
+
+    const [codex, claude] = [flow(fake, "codex"), flow(fake, "claude-code")];
+    codex.request("start");
+    claude.request("start");
+    await Promise.all([codex.until("authorize"), claude.until("authorize")]);
+    logins.keepOnly(["claude-code"]);
+    assert.deepEqual(codex.request("status"), { state: "expired" });
+    assert.equal(claude.request("status").state, "authorize");
+    await gone((await fake.logins("codex"))[1]!.pid);
+    logins.clear();
+    assert.deepEqual(claude.request("status"), { state: "expired" });
+    await gone((await fake.logins("claude-code"))[0]!.pid);
+
+    const short = manager(t, { flowMs: 2_000 });
+    const expired = short.flow(fake, "claude-code");
+    expired.request("start");
+    await expired.until("authorize");
+    await expired.until("expired");
+    await gone((await fake.logins("claude-code"))[1]!.pid);
+    assert.deepEqual(short.signedIn, []);
+  });
+
+  test("a harness without a link in time: unsupported when it said something else, failed when it said nothing", posix, async t => {
+    const quiet = await fakes(t, { codex: { silent: true }, "claude-code": { silent: true } });
+    const other = await fakes(t, { codex: { print: ["Visit https://example.com/device\n ABCD-1234 \n"] }, antigravity: { print: ["Working...\n"] } });
+    const run = async (fake: Fakes, provider: CodingAgentProvider, state: string) => {
+      const one = manager(t, { startupMs: 2_500 }).flow(fake, provider);
+      assert.deepEqual(one.request("start"), { state: "starting" });
+      assert.deepEqual(await one.until(state), { state });
+      await gone((await fake.logins(provider))[0]!.pid);
+    };
+    await Promise.all([run(quiet, "codex", "failed"), run(quiet, "claude-code", "failed"), run(other, "codex", "unsupported"), run(other, "antigravity", "unsupported")]);
+  });
+
+  test("an older harness is unsupported and never gets a word it does not know", posix, async t => {
+    const cases: [CodingAgentProvider, Behaviour, string[][]][] = [
+      ["antigravity", { help: { "--help": "Available subcommands:\n  models   List\n" } }, [["--help"]]],
+      ["antigravity", { help: { "--help": "Available subcommands:\n  login    Sign in to Antigravity\n", "help login": "Flags:\n" } }, [["--help"], ["help", "login"]]],
+      ["cursor", { help: { "--help": "Usage: a login is needed\n\nCommands:\n  status    Check\n" } }, [["--help"]]],
+      ["codex", { help: { "login --help": "Options:\n  --with-api-key\n  --no-device-auth\n" } }, [["login", "--help"]]],
+      ["claude-code", { begin: "exit" }, [CLAUDE_ARGS]],
+      ["claude-code", { begin: "error" }, [CLAUDE_ARGS]],
+      ["claude-code", { begin: "other-link" }, [CLAUDE_ARGS]]
+    ];
+    for (const [provider, behaviour, calls] of cases) {
+      const fake = await fakes(t, { [provider]: behaviour });
+      const one = manager(t).flow(fake, provider);
+      assert.deepEqual(one.request("start"), { state: "starting" });
+      assert.deepEqual(await one.until("unsupported"), { state: "unsupported" });
+      assert.deepEqual((await fake.calls(provider)).map(call => call.args), calls);
+    }
+  });
+
+  test("a harness that is not installed, or that Clero may not run itself", async t => {
+    const { logins } = manager(t);
+    const flow = { flow_id: randomUUID() as string };
+    const ask = (operation: string, target?: { installed: boolean; command: string | null }) => logins.request("codex", 1, { ...flow, operation }, target);
+    assert.deepEqual(ask("start", { installed: false, command: null }), { state: "unavailable" });
+    assert.deepEqual(ask("status"), { state: "expired" });
+    assert.deepEqual(ask("start"), { state: "unavailable" });
+    assert.deepEqual(ask("start", { installed: true, command: null }), { state: "starting" }, "the page tells an agent too old by this");
+    assert.deepEqual(ask("status"), { state: "unsupported" });
+    flow.flow_id = randomUUID();
+    assert.deepEqual(ask("start", { installed: true, command: path.join(os.tmpdir(), "clero-no-such-folder", "codex") }), { state: "starting" });
+    await eventually("failed", () => ask("status").state === "failed");
+  });
+
+  test("only the four operations of a canonical flow id are known", async t => {
+    const { logins } = manager(t);
+    const flow_id = randomUUID();
+    const target = { installed: true, command: null };
+    for (const input of [{ flow_id }, { flow_id, operation: "restart" }, { flow_id, operation: ["start"] }, { operation: "start" },
+      { flow_id: flow_id.toUpperCase().replace(/^./, "A"), operation: "start" }, { flow_id: flow_id.replaceAll("-", ""), operation: "start" },
+      { flow_id: `{${flow_id}}`, operation: "start" }, { flow_id: "-".repeat(36), operation: "start" }, { flow_id: `${flow_id}\n`, operation: "start" }] as JsonObject[]) {
+      assert.deepEqual(logins.request("codex", 1, input, target), { state: "failed" }, JSON.stringify(input));
+    }
+    assert.deepEqual(logins.request("codex", 1, { flow_id, operation: "status" }), { state: "expired" }, "nothing started");
+  });
+
+  test("one sign-in per harness: a second start is busy, the same one is repeated, an abandoned one gives way to its owner", posix, async t => {
+    const fake = await fakes(t);
+    const { flow } = manager(t, { abandonedMs: 1_500 });
+    const first = flow(fake, "claude-code");
+    const second = flow(fake, "claude-code");
+    const other = flow(fake, "claude-code", 2);
+    assert.deepEqual([first.request("start"), second.request("start"), first.request("start")], [{ state: "starting" }, { state: "busy" }, { state: "starting" }]);
+    await first.until("authorize");
+    assert.deepEqual(first.request("start"), challenge("claude-code"));
+    assert.deepEqual(second.request("start"), { state: "busy" });
+    assert.equal((await fake.logins("claude-code")).length, 1);
+    await sleep(1_600);
+    assert.deepEqual(other.request("start"), { state: "busy" }, "another owner waits for it to end");
+    assert.deepEqual(second.request("start"), { state: "starting" });
+    assert.deepEqual(first.request("status"), { state: "expired" });
+    await second.until("authorize");
+    const processes = await fake.logins("claude-code");
+    assert.equal(processes.length, 2);
+    await gone(processes[0]!.pid);
+    assert.equal(alive(processes[1]!.pid), true);
+    second.request("cancel");
+    assert.deepEqual(other.request("start"), { state: "starting" }, "a finished one is in nobody's way");
+  });
+
+  test("a helper that keeps the harness's pipes open delays nothing and ends with the sign-in", posix, async t => {
+    const fake = await fakes(t, Object.fromEntries(PROVIDERS.map(provider => [provider, { helper: true }])));
+    const { flow } = manager(t);
+    for (const provider of ["codex", "antigravity", "cursor"] as const) {
+      const one = flow(fake, provider);
+      one.request("start");
+      await one.until("authorize");
+      await approve(fake, provider, one);
+      await one.until("complete");
+      const helpers = await fake.helpers(provider);
+      assert.equal(helpers.length, (await fake.calls(provider)).length);
+      await Promise.all(helpers.map(gone));
+    }
+  });
+
+  test("a spinner may redraw for as long as the person takes", posix, async t => {
+    const fake = await fakes(t, { cursor: { redraw: true }, "claude-code": { begin: "endless-line" } });
+    const { flow } = manager(t);
+    const cursor = flow(fake, "cursor");
+    cursor.request("start");
+    await cursor.until("authorize");
+    await sleep(500); // About 11 KB every 10 ms, then 200 KB at the end.
+    assert.deepEqual(cursor.request("status"), challenge("cursor"));
+    await fake.answer("cursor", 0);
+    await cursor.until("complete");
+    const claude = flow(fake, "claude-code");
+    claude.request("start");
+    await claude.until("failed");
+  });
+
+  test("a link and code that arrive in pieces are read whole", posix, async t => {
+    const link = LINKS.cursor;
+    const wrapped = (width: number, indent: string) => link.match(new RegExp(`.{1,${width}}`, "g"))!.join(`\n${indent}`);
+    const cases: [CodingAgentProvider, string[]][] = [
+      ["codex", ["AAAA-1111 is not it\nhttps://auth.openai.com/cod", "ex/device", "\n\n   \u001b[9", "4mWXYZ-9876", "5", "\u001b[0m", "\n"]],
+      ["antigravity", [LINKS.antigravity.slice(0, 90), LINKS.antigravity.slice(90, 200), LINKS.antigravity.slice(200), "\n"]],
+      ["cursor", [link.slice(0, 70), link.slice(70, -2), "li", "\n"]],
+      ["cursor", [wrapped(79, " ").slice(0, 130), `${wrapped(79, " ").slice(130)}\n`]],
+      ["cursor", [`${wrapped(60, "").slice(0, 100)}`, `${wrapped(60, "").slice(100)}\nWaiting for the browser\n`]],
+      ["cursor", [`   ${wrapped(76, "   ")}\n   Waiting for the browser\n`]]
+    ];
+    for (const [provider, print] of cases) {
+      const fake = await fakes(t, { [provider]: { print } });
+      const one = manager(t).flow(fake, provider);
+      one.request("start");
+      assert.deepEqual(await one.until("authorize"), challenge(provider), JSON.stringify(print));
+    }
+    const cut = await fakes(t, { cursor: { print: [`${link.replace("&mode=login&redirectTarget=cli", "")}\nWaiting\n`] } });
+    const one = manager(t, { startupMs: 1_500 }).flow(cut, "cursor");
+    one.request("start");
+    await one.until("unsupported");
+  });
+
+  test("an older Cursor that could not store its tokens failed, whatever it exits with", posix, async t => {
+    for (const last of [`Failed to store authentication tokens.\nAccess token: ${TOKEN}\n`, `Failed to store authentication\n tokens.\nAccess token: ${TOKEN}\n`, "Login failed or timed out.\n"]) {
+      const fake = await fakes(t, { cursor: { last } });
+      const { flow, signedIn } = manager(t);
+      const one = flow(fake, "cursor");
+      one.request("start");
+      await one.until("authorize");
+      await fake.answer("cursor", 0);
+      assert.deepEqual(await one.until("failed"), { state: "failed" });
+      assert.deepEqual(signedIn, []);
+    }
+  });
+
+  test("an agent that is killed leaves no sign-in behind", posix, async t => {
+    const fake = await fakes(t, { codex: { helper: true } });
+    const env = { ...process.env, CLERO_LOGIN_TEST_COMMAND: fake.command("codex") };
+    delete (env as NodeJS.ProcessEnv).NODE_TEST_CONTEXT;
+    const agent = spawn(process.execPath, [...process.execArgv.filter(arg => arg === "--experimental-strip-types"), fileURLToPath(import.meta.url)], { env, stdio: ["ignore", "pipe", "inherit"] });
+    t.after(() => agent.kill("SIGKILL"));
+    let printed = "";
+    agent.stdout.setEncoding("utf8").on("data", text => { printed += text; });
+    await eventually("the agent has a link", () => printed.includes("authorize"));
+    const [login] = await fake.logins("codex");
+    const helpers = await fake.helpers("codex");
+    assert.equal(alive(login!.pid), true);
+    agent.kill("SIGKILL");
+    await gone(login!.pid);
+    await Promise.all(helpers.map(gone));
+  });
+
+  // ---- Through the daemon ----
+
+  class FakeWebSocket {
+    static readonly OPEN = 1;
+    static last: FakeWebSocket;
+    readyState = FakeWebSocket.OPEN;
+    readonly sent: any[] = [];
+    private readonly listeners = new Map<string, ((event: any) => void)[]>();
+    constructor() { FakeWebSocket.last = this; }
+    send(data: string) { this.sent.push(JSON.parse(data)); }
+    close() { this.readyState = 3; }
+    addEventListener(type: string, listener: (event: any) => void) { this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]); }
+    emit(type: string, event: any = {}) { for (const listener of this.listeners.get(type) ?? []) listener(event); }
+    /** What the server sends, as text. */
+    receive(message: JsonObject) { this.emit("message", { data: JSON.stringify(message) }); }
+  }
+
+  /** A connected daemon, asked the way the server asks (harness_login in local_runtime_harness_report_service.py). */
+  async function connected(t: TestContext, fake: Fakes) {
+    const original = globalThis.WebSocket;
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const stored: JsonObject = { enabled: true, provider: "codex", providers: PROVIDERS,
+      command: fake.command("codex"), claude_command: fake.command("claude-code"), antigravity_command: fake.command("antigravity"), cursor_command: fake.command("cursor") };
+    const daemon = new LocalRuntimeDaemon({
+      wsUrl: "wss://example.invalid/runtime", token: "synthetic", allowedDirectories: [fake.dir], interactiveApprovals: false,
+      logger: new ConsoleLogger("debug"),
+      codingAgentConfiguration: { get: () => stored, set: async config => Object.assign(stored, config) },
+      capabilities: { browser: { enabled: false }, codex: { enabled: true, provider: "codex", providers: PROVIDERS,
+        command: fake.command("codex"), claudeCommand: fake.command("claude-code"), antigravityCommand: fake.command("antigravity"), cursorCommand: fake.command("cursor") } }
+    });
+    t.after(async () => { await daemon.stop(); globalThis.WebSocket = original; });
+    await daemon.start();
+    const socket = FakeWebSocket.last;
+    socket.emit("open");
+    socket.receive({ type: "connected", connection_id: 7, session_id: "session-7" });
+    let requests = 0;
+    const control = async (action: string, args: JsonObject) => {
+      const request_id = `lrc_${++requests}`;
+      socket.receive({ type: "control_request", request_id, action, arguments: args });
+      return eventually(`an answer to ${action}`, () => socket.sent.find(message => message.request_id === request_id));
+    };
+    const flow = (provider: CodingAgentProvider, more: JsonObject = {}) => {
+      const flow_id = randomUUID() as string;
+      const request = async (operation: string, code?: string) => {
+        const reply = await control("harness_login", { provider, operation, flow_id, owner_id: 5, ...(code === undefined ? {} : { code }), ...more });
+        assert.deepEqual([reply.type, reply.status], ["control_result", "ok"]);
+        assert.deepEqual(relayed(provider, reply.result), reply.result, "the server passes on all of it, and nothing more was sent");
+        return reply.result as JsonObject;
+      };
+      const until = async (state: string) => {
+        let reply: JsonObject;
+        do { reply = await request("status"); } while (reply.state !== state && ["starting", "authorize", "verifying"].includes(String(reply.state)));
+        assert.equal(reply.state, state);
+        return reply;
+      };
+      return { flow_id, request, until };
+    };
+    return { daemon, runtime: daemon as any, socket, control, flow };
+  }
+
+  // The server's rules, as harness_login there has them.
+  const RELAYED_LINKS: Record<CodingAgentProvider, RegExp> = {
+    "claude-code": /^https:\/\/(?:claude\.ai\/oauth\/authorize|claude\.com\/cai\/oauth\/authorize)\?[^\s<>]+$/,
+    antigravity: /^https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth\?[^\s<>]+$/,
+    codex: /^https:\/\/auth\.openai\.com\/(?:codex\/)?device\/?$/,
+    cursor: /^https:\/\/(?:www\.)?cursor\.com\/loginDeepControl\?[^\s<>]+$/
+  };
+  const GOOGLE_SCOPES = ["openid", ...["cloud-platform", "userinfo.email", "userinfo.profile", "cclog", "experimentsandconfigs", "aicode"].map(scope => `https://www.googleapis.com/auth/${scope}`)];
+  function relayed(provider: CodingAgentProvider, result: any): JsonObject {
+    if (result.state === "authorize") {
+      if (result.url.length > 8192 || !RELAYED_LINKS[provider].test(result.url)) return { state: "failed" };
+      if (provider === "antigravity") {
+        const params = [...new URL(result.url).searchParams];
+        const value = Object.fromEntries(params);
+        const known = ["client_id", "redirect_uri", "scope", "response_type", "access_type", "state", "code_challenge", "code_challenge_method", "prompt"];
+        if (new Set(params.map(([name]) => name)).size !== params.length || params.some(([name]) => !known.includes(name)) ||
+            value.client_id !== GOOGLE_CLIENT || value.redirect_uri !== "https://antigravity.google/oauth-callback" || value.response_type !== "code" ||
+            !(value.scope ?? "").split(" ").every(scope => GOOGLE_SCOPES.includes(scope))) return { state: "failed" };
+      }
+      if (provider !== "codex") return { state: "authorize", url: result.url };
+      return /^[A-Z0-9]{4,5}-[A-Z0-9]{4,5}$/.test(result.device_code) ? { state: "authorize", url: result.url, device_code: result.device_code } : { state: "failed" };
+    }
+    if (result.state === "complete" && provider === "claude-code" && result.setup_token_override === true) return { state: "complete", setup_token_override: true };
+    return ["starting", "verifying", "complete", "unavailable", "busy", "expired", "cancelled", "unsupported", "invalid_code"].includes(result.state)
+      ? { state: result.state } : { state: "failed" };
+  }
+
+  test("the server's requests are answered by its rules, and nothing of the sign-in is logged", posix, async t => {
+    const logged: string[] = [];
+    for (const method of ["log", "info", "warn", "error", "debug"] as const) {
+      t.mock.method(console, method, (...args: unknown[]) => { logged.push(args.map(arg => typeof arg === "string" ? arg : JSON.stringify(arg)).join(" ")); });
+    }
+    const fake = await fakes(t, { cursor: { last: `Failed to store authentication tokens.\nAccess token: ${TOKEN}\n` } });
+    const { socket, flow } = await connected(t, fake);
+    assert.equal(socket.sent.find(message => message.type === "hello").capabilities.harness_login, true);
+    for (const provider of PROVIDERS) {
+      const one = flow(provider);
+      assert.deepEqual(await one.request("start"), { state: "starting" });
+      assert.deepEqual(await one.until("authorize"), challenge(provider));
+      if (provider === "claude-code") {
+        assert.deepEqual(await one.request("submit", `${CODE}#other`), { state: "invalid_code" });
+        assert.deepEqual(await one.request("submit", `${CODE}#${STATE}`), { state: "verifying" });
+      } else if (provider === "antigravity") assert.deepEqual(await one.request("submit", CODE), { state: "verifying" });
+      else await fake.answer(provider, 0);
+      await one.until(provider === "cursor" ? "failed" : "complete");
+    }
+    const text = logged.join("\n");
+    assert.match(text, /received websocket message/);
+    const inbound = logged.filter(line => line.includes("harness_login") && line.includes("received websocket message"));
+    assert.ok(inbound.length >= 12);
+    for (const line of inbound) assert.deepEqual(Object.keys(JSON.parse(line).inbound), ["type", "request_id", "action"]);
+    for (const secret of [CODE, STATE, DEVICE, TOKEN, "https://claude.com", "https://auth.openai.com", "https://accounts.google.com", "https://cursor.com", "someone@example.com"]) {
+      assert.equal(text.includes(secret), false, `${secret} is in the log`);
+    }
+  });
+
+  test("the daemon refuses what it should not run, and looks the harness up itself", posix, async t => {
+    t.mock.method(console, "log", () => undefined);
+    const fake = await fakes(t);
+    const { control, runtime } = await connected(t, fake);
+    const request = async (change: JsonObject) => (await control("harness_login",
+      { provider: "codex", operation: "start", flow_id: randomUUID(), owner_id: 5, ...change })).result;
+    for (const change of [{ owner_id: 0 }, { owner_id: "5" }, { owner_id: 1.5 }, { owner_id: null }, { provider: "custom" }, { provider: null }] as JsonObject[]) {
+      assert.deepEqual(await request(change), { state: "unavailable" }, JSON.stringify(change));
+    }
+    assert.deepEqual(await request({ operation: "login" }), { state: "failed" });
+    const codex = runtime.options.capabilities.codex;
+    codex.providers = ["codex"];
+    assert.deepEqual(await request({ provider: "cursor" }), { state: "unavailable" });
+    codex.enabled = false;
+    assert.deepEqual(await request({}), { state: "unavailable" });
+    codex.enabled = true;
+    codex.command = path.join(fake.dir, "missing", "codex");
+    assert.deepEqual(await request({}), { state: "unavailable" });
+    // A program of another name is there, but not one Clero runs by itself.
+    codex.command = path.join(fake.dir, "fake.mjs");
+    const flow_id = randomUUID();
+    assert.deepEqual(await request({ flow_id, command: "/bin/echo" }), { state: "starting" });
+    assert.deepEqual(await request({ flow_id, operation: "status" }), { state: "unsupported" });
+    for (const provider of PROVIDERS) assert.deepEqual(await fake.calls(provider), []);
+  });
+
+  test("a sign-in does not wait for a running tool call, and saving the settings does not end it", posix, async t => {
+    t.mock.method(console, "log", () => undefined);
+    const fake = await fakes(t);
+    const { control, flow, runtime, socket } = await connected(t, fake);
+    let release!: (result: JsonObject) => void;
+    const running = t.mock.method(runtime.registry, "execute", () => new Promise(resolve => { release = resolve; }));
+    socket.receive({ type: "tool_call", request_id: "lrt_1", agent_id: 3, tool: "coding_agent.start_task", arguments: { prompt: "work" } });
+    await eventually("the tool runs", () => running.mock.callCount());
+    const [codex, claude] = [flow("codex"), flow("claude-code")];
+    assert.deepEqual([await codex.request("start"), await claude.request("start")], [{ state: "starting" }, { state: "starting" }]);
+    await Promise.all([codex.until("authorize"), claude.until("authorize")]);
+    assert.equal(socket.sent.some(message => message.request_id === "lrt_1"), false, "the tool call is still running");
+    release({ type: "tool_result", request_id: "lrt_1", status: "ok", result: { done: true } });
+    assert.deepEqual((await eventually("its result", () => socket.sent.find(message => message.request_id === "lrt_1"))).result, { done: true });
+
+    const processes = [(await fake.logins("codex"))[0]!.pid, (await fake.logins("claude-code"))[0]!.pid] as const;
+    assert.equal((await control("set_coding_agent_config", { model: "other" })).status, "ok");
+    assert.deepEqual([(await codex.request("status")).state, (await claude.request("status")).state], ["authorize", "authorize"]);
+    assert.equal((await control("set_coding_agent_config", { providers: ["codex"] })).status, "ok");
+    assert.deepEqual(await claude.request("status"), { state: "unavailable" });
+    await gone(processes[1]);
+    assert.deepEqual([(await codex.request("status")).state, alive(processes[0])], ["authorize", true]);
+    assert.equal((await control("set_coding_agent_config", { enabled: false })).status, "ok");
+    assert.deepEqual(await codex.request("status"), { state: "unavailable" });
+    await gone(processes[0]);
+  });
+
+  test("a harness is detected anew after its sign-in", posix, async t => {
+    t.mock.method(console, "log", () => undefined);
+    const fake = await fakes(t);
+    const { control, flow, runtime } = await connected(t, fake);
+    const signIn = async () => (await control("detect_coding_agents", {})).result.harnesses.find((item: any) => item.provider === "codex").sign_in;
+    const codex = flow("codex");
+    await codex.request("start");
+    await codex.until("authorize");
+    assert.equal(await signIn(), "signed_out");
+    runtime.quotaReads.set("codex", {});
+    runtime.quotaReads.set("claude-code", {});
+    await fake.answer("codex", 0);
+    await eventually("the sign-in is known", () => !runtime.quotaReads.has("codex"));
+    assert.equal(await signIn(), "signed_in", "not the report of a moment ago");
+    assert.equal(runtime.quotaReads.has("claude-code"), true);
+  });
+
+  test("losing the connection or stopping ends every sign-in, and an answer that cannot be sent is dropped", posix, async t => {
+    t.mock.method(console, "log", () => undefined);
+    t.mock.method(console, "error", () => undefined);
+    const fake = await fakes(t);
+    const first = await connected(t, fake);
+    const codex = first.flow("codex");
+    await codex.request("start");
+    await codex.until("authorize");
+    first.socket.readyState = 3;
+    first.socket.receive({ type: "control_request", request_id: "late", action: "harness_login", arguments: { provider: "codex", operation: "status", flow_id: codex.flow_id, owner_id: 5 } });
+    await sleep(50);
+    assert.deepEqual(first.runtime.pendingRuntimeMessages, []);
+    first.socket.emit("close", { code: 1006 });
+    await gone((await fake.logins("codex"))[0]!.pid);
+    await first.daemon.stop();
+
+    const second = await connected(t, fake);
+    const claude = second.flow("claude-code");
+    await claude.request("start");
+    await claude.until("authorize");
+    const stopped = second.daemon.stop();
+    await gone((await fake.logins("claude-code"))[0]!.pid);
+    await stopped;
+    second.socket.receive({ type: "control_request", request_id: "late", action: "harness_login", arguments: { provider: "claude-code", operation: "start", flow_id: randomUUID(), owner_id: 5 } });
+    await sleep(200);
+    assert.equal((await fake.logins("claude-code")).length, 1, "nothing starts after a stop");
+  });
+}

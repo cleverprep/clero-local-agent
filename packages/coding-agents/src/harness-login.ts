@@ -1,11 +1,12 @@
-import { spawn, execFile } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { homedir } from "node:os";
-import { stripVTControlCharacters, promisify } from "node:util";
-import { probeEnvironment, signalProcessTree } from "./detection.ts";
+import { stripVTControlCharacters } from "node:util";
+import { helpListsCommand, probeEnvironment, signalProcessTree, type HarnessLoginTarget } from "./detection.ts";
 import { harnessEnvironment } from "./harness-path.ts";
 import type { CodingAgentProvider } from "./index.ts";
 import type { JsonObject } from "@clero-local-agent/protocol";
 
+// The only sign-in commands. Nothing from a request is ever added to them.
 const args = {
   "claude-code": ["--safe-mode", "--no-session-persistence", "--strict-mcp-config", "--tools", "", "-p",
     "--verbose", "--input-format", "stream-json", "--output-format", "stream-json"],
@@ -13,34 +14,152 @@ const args = {
   cursor: ["login"],
   codex: ["login", "--device-auth"],
 };
+// The backend shows the owner only these links (_LOGIN_LINKS there).
 const destinations = {
-  "claude-code": /^https:\/\/(?:claude\.ai\/oauth\/authorize|claude\.com\/cai\/oauth\/authorize)\?/,
-  antigravity: /^https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth\?/,
+  "claude-code": /^https:\/\/(?:claude\.ai\/oauth\/authorize|claude\.com\/cai\/oauth\/authorize)\?[^\s<>]+$/,
+  antigravity: /^https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth\?[^\s<>]+$/,
   codex: /^https:\/\/auth\.openai\.com\/(?:codex\/)?device\/?$/,
-  cursor: /^https:\/\/(?:www\.)?cursor\.com\/loginDeepControl\?/,
+  cursor: /^https:\/\/(?:www\.)?cursor\.com\/loginDeepControl\?[^\s<>]+$/,
+};
+const MAX_LINK_LENGTH = 8192;
+/** Kept of each stream. A spinner redraws for as long as the person takes, so volume never ends a flow. */
+const TAIL_LENGTH = 64 * 1024;
+/** One line of Claude Code's JSON output may not grow past this. */
+const MAX_LINE_LENGTH = 256 * 1024;
+
+export type HarnessLoginLimits = {
+  /** A flow's whole life. */
+  flowMs: number;
+  /** Until the harness must have given its link. */
+  startupMs: number;
+  /** One check of the harness's own help. */
+  helpMs: number;
+  /** An active flow nobody asked about for this long gives way to its owner's next one. */
+  abandonedMs: number;
+  /** After the harness exits, for output a helper keeps the pipes open on. */
+  drainMs: number;
+};
+const LIMITS: HarnessLoginLimits = {
+  flowMs: 10 * 60_000, startupMs: 45_000, helpMs: 10_000, abandonedMs: 30_000, drainMs: 500
 };
 
-/** Ink wraps Cursor's URL to terminal width even when stdout is a pipe. */
+/**
+ * Kills the process group `pid` leads once this process is gone: the group
+ * outlives an agent that was itself killed. The shell waits for its stdin,
+ * which only this process holds open.
+ */
+function guardGroup(pid: number): ChildProcess {
+  const guard = spawn("/bin/sh", ["-c", 'read _; kill -s KILL -- "-$1"', "sh", String(pid)],
+    { detached: true, stdio: ["pipe", "ignore", "ignore"], env: {} });
+  guard.on("error", () => undefined);
+  guard.stdin?.on("error", () => undefined);
+  guard.unref();
+  (guard.stdin as unknown as { unref?: () => void } | null)?.unref?.();
+  return guard;
+}
+
+/** One harness process with everything it starts. `ended` is called once, unless `stop` came first. */
+class Program {
+  readonly child: ChildProcessWithoutNullStreams;
+  private readonly guard?: ChildProcess;
+  private drain?: NodeJS.Timeout;
+  private over = false;
+
+  constructor(command: string, argv: string[], env: NodeJS.ProcessEnv, drainMs: number,
+    printed: (stream: "stdout" | "stderr", text: string) => void, ended: (code: number | null) => void) {
+    const child = this.child = spawn(command, argv,
+      { cwd: homedir(), env, windowsHide: true, detached: process.platform !== "win32", stdio: "pipe" });
+    const end = (code: number | null) => {
+      if (this.over) return;
+      this.stop();
+      ended(code);
+    };
+    child.on("error", () => end(null));
+    // `close` does not come while a helper of the harness holds the pipes.
+    child.once("exit", code => { this.drain = setTimeout(() => end(code), drainMs); });
+    child.once("close", code => end(code));
+    // Its exit tells the outcome, not a line it no longer read.
+    child.stdin.on("error", () => undefined);
+    for (const stream of ["stdout", "stderr"] as const) {
+      child[stream].setEncoding("utf8").on("data", (text: string) => { if (!this.over) printed(stream, text); });
+    }
+    if (process.platform !== "win32" && child.pid) this.guard = guardGroup(child.pid);
+  }
+
+  stop() {
+    if (this.over) return;
+    this.over = true;
+    clearTimeout(this.drain);
+    // The guard goes first, so that it can never signal a later process with the same number.
+    this.guard?.kill("SIGKILL");
+    const { child } = this;
+    // A helper may outlive the harness in its POSIX group. On Windows the number may be another process's by now.
+    if (process.platform !== "win32" || (child.exitCode === null && child.signalCode === null)) signalProcessTree(child, "SIGKILL");
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
+  }
+}
+
+/** Cursor's link. It is wrapped to the terminal's width even when stdout is a pipe; older versions do not indent the rest. */
 function cursorLink(output: string): string | undefined {
-  const match = output.match(/https:\/\/(?:www\.)?cursor\.com\/loginDeepControl\?[^\s<>"]+(?:\r?\n[ \t]+[A-Za-z0-9%&=+_./?-]+)*/);
-  if (!match) return;
-  const link = match[0].replace(/\s+/g, "");
-  const query = new URL(link).searchParams;
-  if (query.get("redirectTarget") === "cli" && query.has("uuid") && query.has("challenge")) return link;
+  const complete = (link: string) => {
+    const query = new URL(link).searchParams;
+    return query.get("redirectTarget") === "cli" && query.has("uuid") && query.has("challenge");
+  };
+  for (const match of output.matchAll(/https:\/\/(?:www\.)?cursor\.com\/loginDeepControl\?[^\s<>"]+(?:\r?\n[ \t]+[A-Za-z0-9%&=+_./?-]+)*/g)) {
+    const link = match[0].replace(/\s+/g, "");
+    // The output may have been cut inside the link: then nothing follows it yet.
+    const whole = link.endsWith("redirectTarget=cli") || output.slice(match.index + match[0].length).trim();
+    if (whole && complete(link)) return link;
+  }
+  return output.replace(/\s+/g, "")
+    .match(/https:\/\/(?:www\.)?cursor\.com\/loginDeepControl\?[A-Za-z0-9%&=+_.~-]*?redirectTarget=cli/g)?.find(complete);
+}
+
+/** The link of a whole output, and Codex's code after it; whitespace after each tells that it is all there. */
+function challenge(provider: Exclude<CodingAgentProvider, "claude-code">, output: string): JsonObject | undefined {
+  if (provider === "cursor") {
+    const url = cursorLink(output);
+    return url && url.length <= MAX_LINK_LENGTH && destinations.cursor.test(url) ? { state: "authorize", url } : undefined;
+  }
+  for (const match of output.matchAll(/https:\/\/[^\s<>"'\x00-\x1f\x7f-￿]+(?=\s)/g)) {
+    const url = match[0];
+    if (url.length > MAX_LINK_LENGTH || !destinations[provider].test(url)) continue;
+    if (provider === "antigravity") return { state: "authorize", url };
+    const code = output.slice(match.index + url.length).match(/\s([A-Z0-9]{4,5}-[A-Z0-9]{4,5})(?=\s)/)?.[1];
+    if (code) return { state: "authorize", url, device_code: code };
+  }
 }
 
 class Login {
   readonly id: string;
   readonly owner: number;
   readonly provider: CodingAgentProvider;
-  private readonly controller = new AbortController();
-  private child?: ReturnType<typeof spawn>;
+  private readonly limits: HarnessLoginLimits;
+  private readonly signedIn: (provider: CodingAgentProvider) => void;
+  private readonly startup: NodeJS.Timeout;
+  private program?: Program;
+  private output = { stdout: "", stderr: "" };
+  private printed = false;
+  private over = false;
   result: JsonObject = { state: "starting" };
 
-  constructor(id: string, owner: number, provider: CodingAgentProvider) {
+  constructor(id: string, owner: number, provider: CodingAgentProvider, limits: HarnessLoginLimits,
+    signedIn: (provider: CodingAgentProvider) => void) {
     this.id = id;
     this.owner = owner;
     this.provider = provider;
+    this.limits = limits;
+    this.signedIn = signedIn;
+    this.startup = setTimeout(() => {
+      if (this.result.state === "starting") this.end(this.printed ? "unsupported" : "failed");
+    }, limits.startupMs);
+    this.startup.unref();
+  }
+
+  get active() {
+    return !this.over;
   }
 
   async run(command: string) {
@@ -50,61 +169,83 @@ class Login {
     if (provider === "claude-code") delete env.CLAUDE_CODE_OAUTH_TOKEN;
     // Cursor's Ink renderer suppresses the authorization link entirely in CI mode.
     if (provider === "cursor") env.CI = "false";
-    const options = { cwd: homedir(), env, windowsHide: true };
     try {
-      if (provider === "antigravity") {
-        // Older builds interpret unknown subcommands as prompts.
-        const help = async (argv: string[]) => {
-          const out = await promisify(execFile)(command, argv, { ...options, timeout: 3000,
-            maxBuffer: 128 * 1024, signal: this.controller.signal });
-          return out.stdout + out.stderr;
-        };
-        if (!/^\s*login\s+Sign in\b/im.test(await help(["--help"])) ||
-            !(await help(["help", "login"])).includes("--no-browser")) return this.end("unsupported");
-      }
-      if (this.controller.signal.aborted) return;
-      const child = spawn(command, args[provider], { ...options, detached: process.platform !== "win32", stdio: "pipe" });
-      this.child = child;
-      let bytes = 0;
-      const listen = (stream: typeof child.stdout) => {
-        let buffer = "";
-        stream.setEncoding("utf8").on("data", (chunk: string) => {
-          if (this.controller.signal.aborted) return;
-          bytes += Buffer.byteLength(chunk);
-          if (bytes > 256 * 1024) return this.end("failed");
-          buffer += chunk;
-          if (provider === "claude-code") {
-            const lines = buffer.split("\n");
-            buffer = lines.pop() ?? "";
-            for (const line of lines) this.claudeResponse(line);
-          } else {
-            const output = stripVTControlCharacters(buffer);
-            if (provider === "cursor" && /failed to store authentication tokens|login failed or timed out/i.test(output)) return this.end("failed");
-            const url = provider === "cursor" ? cursorLink(output) : output.match(/https:\/\/[^\s<>"']+(?=\s)/g)?.find(link => destinations[provider].test(link));
-            const device = provider === "codex" ? output.match(/\b[A-Z0-9]{4,5}-[A-Z0-9]{4,5}\b/)?.[0] : undefined;
-            if (this.result.state === "starting" && url && (provider !== "codex" || device)) {
-              this.result = { state: "authorize", url, ...(device ? { device_code: device } : {}) };
-            }
-          }
-        });
-      };
-      listen(child.stdout);
-      listen(child.stderr);
-      child.stdin.on("error", () => this.end("failed"));
-      child.once("error", () => this.end("failed"));
-      child.once("close", code => {
-        if (this.controller.signal.aborted) return;
-        this.child = undefined;
-        this.end(provider !== "claude-code" && code === 0 && this.result.state !== "starting" ? "complete" : "failed");
-      });
+      const supported = await this.supported(command, env);
+      if (this.over) return;
+      if (!supported) return this.end("unsupported");
+      this.program = new Program(command, args[provider], env, this.limits.drainMs,
+        (stream, text) => this.received(stream, text), code => this.exited(code));
       if (provider === "claude-code") this.control("begin", { subtype: "claude_authenticate", loginWithClaudeAi: true });
     } catch {
       this.end("failed");
     }
   }
 
+  /** Whether the harness's own help lists the sign-in: an older one takes unknown words as a prompt. */
+  private async supported(command: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+    const help = (argv: string[]) => this.help(command, argv, env);
+    switch (this.provider) {
+      case "antigravity":
+        return /^\s*login\s+Sign in\b/im.test(await help(["--help"])) && (await help(["help", "login"])).includes("--no-browser");
+      case "cursor":
+        return helpListsCommand(await help(["--help"]), "login");
+      case "codex":
+        return /(?:^|\s)--device-auth(?=[\s,=]|$)/.test(await help(["login", "--help"]));
+      default:
+        // Claude Code is asked over its control channel, which refuses what it does not know.
+        return true;
+    }
+  }
+
+  private help(command: string, argv: string[], env: NodeJS.ProcessEnv): Promise<string> {
+    return new Promise((resolve, reject) => {
+      if (this.over) return resolve("");
+      const text = { stdout: "", stderr: "" };
+      const program = this.program = new Program(command, argv, env, this.limits.drainMs,
+        (stream, chunk) => { text[stream] = (text[stream] + chunk).slice(-TAIL_LENGTH); },
+        code => {
+          clearTimeout(limit);
+          if (code === null) reject(new Error("The harness did not run."));
+          else resolve(stripVTControlCharacters(`${text.stdout}\n${text.stderr}`));
+        });
+      const limit = setTimeout(() => {
+        program.stop();
+        reject(new Error("The harness did not answer."));
+      }, this.limits.helpMs);
+      limit.unref();
+      program.child.stdin.end();
+    });
+  }
+
+  private received(stream: "stdout" | "stderr", text: string) {
+    if (text.trim()) this.printed = true;
+    if (this.provider === "claude-code") {
+      if (stream === "stderr") return;
+      const lines = (this.output.stdout + text).split("\n");
+      this.output.stdout = lines.pop() ?? "";
+      for (const line of lines) if (!this.over) this.claudeResponse(line);
+      if (this.output.stdout.length > MAX_LINE_LENGTH) this.end("failed");
+      return;
+    }
+    this.output[stream] = (this.output[stream] + text).slice(-TAIL_LENGTH);
+    if (this.provider !== "cursor" && this.result.state !== "starting") return;
+    const output = stripVTControlCharacters(this.output[stream]);
+    // An older Cursor says this, prints the token beside it and exits with 0. The words may be wrapped too.
+    if (this.provider === "cursor" && /failedtostoreauthenticationtokens|loginfailedortimedout/i.test(output.replace(/\s+/g, ""))) {
+      return this.end("failed");
+    }
+    if (this.result.state === "starting") this.result = challenge(this.provider, output) ?? this.result;
+  }
+
+  private exited(code: number | null) {
+    if (this.provider === "claude-code") {
+      return this.end(code !== null && this.result.state === "starting" ? "unsupported" : "failed");
+    }
+    this.end(code === 0 && this.result.state !== "starting" ? "complete" : "failed");
+  }
+
   private control(id: string, request: JsonObject) {
-    this.child?.stdin?.write(JSON.stringify({ type: "control_request", request_id: id, request }) + "\n");
+    this.program?.child.stdin.write(JSON.stringify({ type: "control_request", request_id: id, request }) + "\n");
   }
 
   private claudeResponse(line: string) {
@@ -114,7 +255,7 @@ class Login {
     const reply = event.response;
     if (reply?.request_id === "begin") {
       const url = reply.response?.manualUrl;
-      if (reply.subtype !== "success" || typeof url !== "string" || !destinations["claude-code"].test(url)) {
+      if (reply.subtype !== "success" || typeof url !== "string" || url.length > MAX_LINK_LENGTH || !destinations["claude-code"].test(url)) {
         return this.end("unsupported");
       }
       this.result = { state: "authorize", url };
@@ -132,60 +273,80 @@ class Login {
       }
       this.control("finish", { subtype: "claude_oauth_callback", authorizationCode, state });
     } else if (this.provider === "antigravity") {
-      this.child?.stdin?.end(code + "\n");
+      this.program?.child.stdin.end(code + "\n");
     } else return { state: "invalid_code" };
     this.result = { state: "verifying" };
     return this.result;
   }
 
   end(state: string) {
-    if (this.controller.signal.aborted) return;
-    this.controller.abort();
-    if (this.child?.pid && this.child.exitCode === null && this.child.signalCode === null) signalProcessTree(this.child, "SIGKILL");
+    if (this.over) return;
+    this.over = true;
+    clearTimeout(this.startup);
+    this.program?.stop();
+    // It may hold what the harness printed about the account.
+    this.output = { stdout: "", stderr: "" };
     this.result = { state, ...(state === "complete" && this.provider === "claude-code" && process.env.CLAUDE_CODE_OAUTH_TOKEN
       ? { setup_token_override: true } : {}) };
+    if (state === "complete") this.signedIn(this.provider);
   }
 }
 
 /** Login handles and provider challenges exist only for the life of this socket. */
 export class HarnessLogins {
-  private flows = new Map<CodingAgentProvider, { login: Login; timer: NodeJS.Timeout }>();
+  private readonly flows = new Map<CodingAgentProvider, { login: Login; expiry: NodeJS.Timeout; askedAt: number }>();
+  private readonly limits: HarnessLoginLimits;
+  private readonly onSignedIn: (provider: CodingAgentProvider) => void;
 
-  request(provider: CodingAgentProvider, owner: number, input: JsonObject, command: string | null): JsonObject {
-    const id = input.flow_id;
-    if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id)) return { state: "failed" };
+  /** `onSignedIn` is called once for each completed sign-in, whether or not anyone asks about it. */
+  constructor(onSignedIn: (provider: CodingAgentProvider) => void = () => undefined, limits: Partial<HarnessLoginLimits> = {}) {
+    this.onSignedIn = onSignedIn;
+    this.limits = { ...LIMITS, ...limits };
+  }
+
+  /** `target` is needed for "start" only. */
+  request(provider: CodingAgentProvider, owner: number, input: JsonObject, target?: HarnessLoginTarget): JsonObject {
+    const { flow_id: id, operation } = input;
+    if (typeof id !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) ||
+        typeof operation !== "string" || !["start", "status", "submit", "cancel"].includes(operation)) return { state: "failed" };
     const entry = this.flows.get(provider);
     if (entry && entry.login.owner === owner && entry.login.id === id) {
-      if (input.operation === "cancel") entry.login.end("cancelled");
-      if (input.operation === "submit") return entry.login.submit(input.code);
-      return entry.login.result;
+      entry.askedAt = Date.now();
+      if (operation === "cancel") entry.login.end("cancelled");
+      return operation === "submit" ? entry.login.submit(input.code) : entry.login.result;
     }
-    if (input.operation !== "start") return { state: "expired" };
-    if (!command) return { state: "unavailable" };
-    if (entry) {
-      if (["starting", "authorize", "verifying"].includes(String(entry.login.result.state))) return { state: "busy" };
-      clearTimeout(entry.timer);
-    }
-    const login = new Login(id, owner, provider);
-    const timer = setTimeout(() => {
+    if (operation !== "start") return { state: "expired" };
+    if (!target?.installed) return { state: "unavailable" };
+    if (entry?.login.active && (entry.login.owner !== owner || Date.now() - entry.askedAt < this.limits.abandonedMs)) return { state: "busy" };
+    this.forget(provider);
+    const login = new Login(id, owner, provider, this.limits, this.onSignedIn);
+    const expiry = setTimeout(() => {
       login.end("expired");
       this.flows.delete(provider);
-    }, 10 * 60_000);
-    timer.unref();
-    this.flows.set(provider, { login, timer });
-    const startup = setTimeout(() => {
-      if (login.result.state === "starting") login.end("unsupported");
-    }, 30_000);
-    startup.unref();
-    void login.run(command);
-    return login.result;
+    }, this.limits.flowMs);
+    expiry.unref();
+    this.flows.set(provider, { login, expiry, askedAt: Date.now() });
+    // An installed harness Clero may not run itself, such as a script for cmd.exe.
+    if (target.command === null) login.end("unsupported");
+    else void login.run(target.command);
+    // Always this first, whatever is known by now: an agent too old for sign-in answers "start" with an error.
+    return { state: "starting" };
+  }
+
+  /** Ends the sign-ins of harnesses that are no longer enabled. */
+  keepOnly(providers: readonly CodingAgentProvider[]) {
+    for (const provider of [...this.flows.keys()]) if (!providers.includes(provider)) this.forget(provider);
   }
 
   clear() {
-    for (const { login, timer } of this.flows.values()) {
-      clearTimeout(timer);
-      login.end("cancelled");
-    }
-    this.flows.clear();
+    this.keepOnly([]);
+  }
+
+  private forget(provider: CodingAgentProvider) {
+    const entry = this.flows.get(provider);
+    if (!entry) return;
+    this.flows.delete(provider);
+    clearTimeout(entry.expiry);
+    entry.login.end("cancelled");
   }
 }

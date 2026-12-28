@@ -1,6 +1,6 @@
 import { HarnessLogins } from "../../coding-agents/src/harness-login.ts";
 import { readAccountQuota } from "../../coding-agents/src/account-quota.ts";
-import { harnessQuotaExecutable } from "../../coding-agents/src/detection.ts";
+import { harnessLoginTarget, harnessQuotaExecutable } from "../../coding-agents/src/detection.ts";
 import os from "node:os";
 import { RunInbox } from "../../coding-agents/src/live-input.ts";
 import { refuseTurnImages } from "../../coding-agents/src/turn-images.ts";
@@ -613,12 +613,17 @@ export class LocalRuntimeDaemon {
   private readonly registry = new ToolRegistry();
   private readonly websocket: RuntimeWebSocketClient;
   private readonly options: LocalRuntimeDaemonOptions;
-  private readonly harnessLogins = new HarnessLogins();
+  private readonly harnessLogins = new HarnessLogins(provider => {
+    // What was learnt before the sign-in would still say signed out, or give another account's limits.
+    invalidateCodingHarnessDetection();
+    this.quotaReads.delete(provider);
+  });
   private readonly quotaReads = new Map<CodingAgentProvider, {
     owner: number; command: string; expires: number; result: ReturnType<typeof readAccountQuota>;
   }>();
   private quotaController = new AbortController();
   private messageQueue: Promise<void> = Promise.resolve();
+  private stopped = false;
   private browserAdapter: BrowserAdapter | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private connectionRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -666,6 +671,7 @@ export class LocalRuntimeDaemon {
     });
     this.websocket.on("close", () => {
       this.clearQuotaReads();
+      this.harnessLogins.clear();
       this.lastRuntimeMessageAtMs = 0;
       this.leaseManager.clearActiveLease();
       this.rejectPendingApprovalRequests("WebSocket closed before approval response");
@@ -680,7 +686,11 @@ export class LocalRuntimeDaemon {
 
   async stop(): Promise<void> {
     this.clearQuotaReads();
-    await this.websocket.stop();
+    this.stopped = true;
+    const disconnected = this.websocket.stop();
+    // Nothing can start another one from here.
+    this.harnessLogins.clear();
+    await disconnected;
     this.stopHeartbeat();
     this.stopConnectionRefresh();
     this.leaseManager.clearActiveLease();
@@ -702,8 +712,8 @@ export class LocalRuntimeDaemon {
   }
 
   private enqueueMessage(message: unknown): void {
-    // Harness detection reads the configuration and runs its own bounded
-    // processes; it touches no daemon state and must not delay tool calls.
+    // Harness detection and sign-in read the configuration and run their own
+    // bounded processes; they touch no daemon state and must not delay tool calls.
     // A completion ack only forgets a kept completion.
     // Browser viewer control (take control, heartbeat) must not wait behind a running browser action.
     if (isApprovalResponseMessage(message) || isCompletionAckMessage(message)
@@ -716,7 +726,7 @@ export class LocalRuntimeDaemon {
         || (isToolCallMessage(message) && (message.tool === OPEN_IN_APP_TOOL || message.tool === START_IN_APP_TOOL || message.tool === APP_SESSION_TOOL))) {
       this.handleMessage(message).catch((error: unknown) => {
         const detail = error instanceof Error ? error.message : String(error);
-        this.logger.error("failed to handle approval response, completion ack, viewer control or harness detection", { error: detail });
+        this.logger.error("failed to handle approval response, completion ack, viewer control, harness detection or sign-in", { error: detail });
       });
       return;
     }
@@ -779,7 +789,16 @@ export class LocalRuntimeDaemon {
     }
 
     if (isControlRequestMessage(message)) {
-      this.sendRuntimeMessage(await this.handleControlRequest(message));
+      const result = await this.handleControlRequest(message);
+      if (message.action !== "harness_login") {
+        this.sendRuntimeMessage(result);
+        return;
+      }
+      try {
+        this.websocket.send(result);
+      } catch {
+        // Dropped, not kept for the next connection: it may hold a sign-in link, and the page asks again.
+      }
       return;
     }
 
@@ -948,11 +967,13 @@ export class LocalRuntimeDaemon {
 
   private capabilityPayload(): {
     loopback_browser_viewer: boolean;
+    harness_login: true;
     tools: ReturnType<ToolRegistry["capabilities"]>;
     settings: RuntimeCapabilitySettings;
   } {
     return {
       loopback_browser_viewer: this.loopbackViewerEnabled(),
+      harness_login: true,
       tools: this.registry.capabilities(),
       settings: {
         browser: {
@@ -1382,17 +1403,8 @@ export class LocalRuntimeDaemon {
       case "list_capabilities":
         return okControlResult(message.request_id, this.registry.capabilities() as unknown as JsonObject[]);
 
-      case "harness_login": {
-        const { provider, owner_id: owner } = args;
-        if (typeof owner !== "number" || !Number.isSafeInteger(owner) || owner <= 0 ||
-            typeof provider !== "string" || !isCodingAgentProvider(provider) || !this.codingAgentEnabled() ||
-            !this.runnableCodingProviders().providers.includes(provider)) return okControlResult(message.request_id, { state: "unavailable" });
-        const command = args.operation === "start"
-          ? harnessQuotaExecutable(harnessDetectionInput(undefined, this.options.capabilities?.codex), provider) : null;
-        const result = this.harnessLogins.request(provider, owner, args, command);
-        if (result.state === "complete") this.quotaReads.delete(provider);
-        return okControlResult(message.request_id, result);
-      }
+      case "harness_login":
+        return okControlResult(message.request_id, this.harnessLogin(args));
 
       case "read_harness_quota":
         return okControlResult(message.request_id, { quota: await this.accountQuota(args) });
@@ -1485,8 +1497,16 @@ export class LocalRuntimeDaemon {
     }
   }
 
+  private harnessLogin(args: JsonObject): JsonObject {
+    const { provider, owner_id: owner } = args;
+    if (this.stopped || typeof owner !== "number" || !Number.isSafeInteger(owner) || owner <= 0 ||
+        !isCodingAgentProvider(provider) || !this.codingAgentEnabled() ||
+        !this.runnableCodingProviders().providers.includes(provider)) return { state: "unavailable" };
+    return this.harnessLogins.request(provider, owner, args, args.operation === "start"
+      ? harnessLoginTarget(harnessDetectionInput(undefined, this.options.capabilities?.codex), provider) : undefined);
+  }
+
   private clearQuotaReads(): void {
-    this.harnessLogins.clear();
     this.quotaController.abort();
     this.quotaController = new AbortController();
     this.quotaReads.clear();
@@ -1670,6 +1690,7 @@ export class LocalRuntimeDaemon {
     // their running tasks finish on the old adapter.
     const runnable = this.runnableCodingProviders();
     this.codingAgentAdapter?.configure(runnable.provider, runnable.providers);
+    this.harnessLogins.keepOnly(this.codingAgentEnabled() ? runnable.providers : []);
 
     const definitions = this.withServerCodingTools(this.codingTurns.toolDefinitions(this.codingAgentTools?.definitions() ?? []));
     if (nextConfig.enabled !== false) {
