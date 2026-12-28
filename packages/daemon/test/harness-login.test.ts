@@ -44,6 +44,10 @@ type Behaviour = {
   help?: Record<string, string>;
   /** What `login` prints, in pieces 40 ms apart. */
   print?: string[];
+  /** Prints this on stderr before that. */
+  printError?: string;
+  /** Exits with this right after printing. */
+  exit?: number;
   /** Keeps redrawing a spinner after the link. */
   redraw?: boolean;
   /** Leaves a helper behind that holds its pipes, for help as for login. */
@@ -113,7 +117,9 @@ else if (name === "claude") {
   const lines = { codex: "\\n1. Open this link\\n   " + link + "\\n\\n2. Enter this one-time code\\n   ${DEVICE}\\n\\nDevice codes are a common target.\\n",
     agy: "Open this link:\\n  " + link + "\\n\\nEnter the authorization code:\\n",
     "cursor-agent": "Waiting for browser authentication...\\n" + link.slice(0, 80) + "\\n " + link.slice(80) + "\\n" };
+  if (how.printError) process.stderr.write(how.printError);
   for (const piece of how.print ?? [lines[name]]) { await say(piece); await wait(40); }
+  if (how.exit !== undefined) await finish(how.exit);
   if (name === "agy") {
     for await (const line of createInterface({ input: process.stdin })) await finish(line === "${CODE}" ? 0 : 1);
   }
@@ -590,6 +596,38 @@ if (process.env.CLERO_LOGIN_TEST_COMMAND) {
     for (const secret of [CODE, STATE, DEVICE, TOKEN, "https://claude.com", "https://auth.openai.com", "https://accounts.google.com", "https://cursor.com", "someone@example.com"]) {
       assert.equal(text.includes(secret), false, `${secret} is in the log`);
     }
+  });
+
+  test("Antigravity that is signed in already completes without a link, and the account it names stays there", posix, async t => {
+    const logged: string[] = [];
+    for (const method of ["log", "info", "warn", "error", "debug"] as const) {
+      t.mock.method(console, method, (...args: unknown[]) => { logged.push(args.map(arg => typeof arg === "string" ? arg : JSON.stringify(arg)).join(" ")); });
+    }
+    const line = "\u001b[32mAlready authenticated as someone@example.com.\u001b[0m\n";
+    const cases: [Behaviour, string][] = [
+      [{ print: [line], exit: 0 }, "complete"],
+      [{ print: ["Checking...\nAlready authenticated.\n"], exit: 0 }, "complete"],
+      [{ print: [], printError: line, exit: 0 }, "complete"],
+      [{ print: [line], exit: 1 }, "failed"],
+      [{ print: ["Nothing to do.\n"], exit: 0 }, "failed"],
+      [{ print: ["Not sure: Already authenticated?\n"], exit: 0 }, "failed"]
+    ];
+    for (const [behaviour, state] of cases) {
+      const fake = await fakes(t, { antigravity: behaviour });
+      const { daemon, flow, runtime } = await connected(t, fake);
+      runtime.quotaReads.set("antigravity", {});
+      const one = flow("antigravity");
+      assert.deepEqual(await one.request("start"), { state: "starting" });
+      assert.deepEqual(await one.until(state), { state }, JSON.stringify(behaviour));
+      assert.equal(runtime.quotaReads.has("antigravity"), state === "failed", "told of a completed sign-in only");
+      await daemon.stop();
+    }
+    // Only Antigravity's words are known to mean this.
+    const cursor = await fakes(t, { cursor: { print: [line], exit: 0 } });
+    const one = manager(t).flow(cursor, "cursor");
+    one.request("start");
+    assert.deepEqual(await one.until("failed"), { state: "failed" });
+    assert.equal(logged.some(text => text.includes("someone@example.com")), false);
   });
 
   test("the daemon refuses what it should not run, and looks the harness up itself", posix, async t => {

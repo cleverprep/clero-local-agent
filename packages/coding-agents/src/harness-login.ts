@@ -241,7 +241,10 @@ class Login {
     if (this.provider === "claude-code") {
       return this.end(code !== null && this.result.state === "starting" ? "unsupported" : "failed");
     }
-    this.end(code === 0 && this.result.state !== "starting" ? "complete" : "failed");
+    // agy says so, gives no link and exits with 0. The line may name the account: only that it is there counts.
+    const already = this.provider === "antigravity" && [this.output.stdout, this.output.stderr]
+      .some(output => /^[ \t]*Already authenticated\b/m.test(stripVTControlCharacters(output)));
+    this.end(code === 0 && (this.result.state !== "starting" || already) ? "complete" : "failed");
   }
 
   private control(id: string, request: JsonObject) {
