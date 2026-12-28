@@ -42,14 +42,27 @@ export type HarnessLoginLimits = {
   startupMs: number;
   /** One check of the harness's own help. */
   helpMs: number;
+  /** The provider's answer to the code. */
+  verifyMs: number;
   /** An active flow nobody asked about for this long gives way to its owner's next one. */
   abandonedMs: number;
+  /** So does one that said nothing since the owner was refused this long ago. */
+  retryMs: number;
   /** After the harness exits, for output a helper keeps the pipes open on. */
   drainMs: number;
 };
+/**
+ * The page asks every 1.8 s; when that fails, after at most 15 s more, each
+ * time waiting at most 8 s for the answer. A browser lets the timers of a tab
+ * in the background run only once a minute, so silence alone means a page that
+ * is gone only after 75 s. Someone who reloaded the page is refused once and
+ * may ask again after 10 s: a page that is open has asked by then.
+ */
 const LIMITS: HarnessLoginLimits = {
-  flowMs: 10 * 60_000, startupMs: 45_000, helpMs: 10_000, abandonedMs: 30_000, drainMs: 500
+  flowMs: 10 * 60_000, startupMs: 45_000, helpMs: 10_000, verifyMs: 2 * 60_000, abandonedMs: 75_000, retryMs: 10_000, drainMs: 500
 };
+/** How many ids that may not start (again) are remembered. */
+const MAX_SPENT = 1_000;
 
 /**
  * Kills the process group `pid` leads once this process is gone: the group
@@ -70,28 +83,36 @@ function guardGroup(pid: number): ChildProcess {
 class Program {
   readonly child: ChildProcessWithoutNullStreams;
   private readonly guard?: ChildProcess;
+  private readonly ended: (code: number | null) => void;
   private drain?: NodeJS.Timeout;
   private over = false;
 
   constructor(command: string, argv: string[], env: NodeJS.ProcessEnv, drainMs: number,
     printed: (stream: "stdout" | "stderr", text: string) => void, ended: (code: number | null) => void) {
+    this.ended = ended;
     const child = this.child = spawn(command, argv,
       { cwd: homedir(), env, detached: true, stdio: "pipe" });
-    const end = (code: number | null) => {
-      if (this.over) return;
-      this.stop();
-      ended(code);
-    };
-    child.on("error", () => end(null));
+    child.on("error", () => this.end(null));
     // `close` does not come while a helper of the harness holds the pipes.
-    child.once("exit", code => { this.drain = setTimeout(() => end(code), drainMs); });
-    child.once("close", code => end(code));
+    child.once("exit", code => { this.drain = setTimeout(() => this.end(code), drainMs); });
+    child.once("close", code => this.end(code));
     // Its exit tells the outcome, not a line it no longer read.
     child.stdin.on("error", () => undefined);
     for (const stream of ["stdout", "stderr"] as const) {
       child[stream].setEncoding("utf8").on("data", (text: string) => { if (!this.over) printed(stream, text); });
     }
     if (child.pid) this.guard = guardGroup(child.pid);
+  }
+
+  private end(code: number | null) {
+    if (this.over) return;
+    this.stop();
+    this.ended(code);
+  }
+
+  /** Tells of an exit now that is only waiting for more output. */
+  settle() {
+    if (this.drain) this.end(this.child.exitCode);
   }
 
   stop() {
@@ -146,7 +167,7 @@ class Login {
   readonly provider: CodingAgentProvider;
   private readonly limits: HarnessLoginLimits;
   private readonly signedIn: (provider: CodingAgentProvider) => void;
-  private readonly startup: NodeJS.Timeout;
+  private limit: NodeJS.Timeout;
   private program?: Program;
   private output = { stdout: "", stderr: "" };
   private printed = false;
@@ -160,10 +181,10 @@ class Login {
     this.provider = provider;
     this.limits = limits;
     this.signedIn = signedIn;
-    this.startup = setTimeout(() => {
-      if (this.result.state === "starting") this.end(this.printed ? "unsupported" : "failed");
+    this.limit = setTimeout(() => {
+      if (this.result.state === "starting") this.stop(this.printed ? "unsupported" : "failed");
     }, limits.startupMs);
-    this.startup.unref();
+    this.limit.unref();
   }
 
   get active() {
@@ -287,13 +308,22 @@ class Login {
       this.program?.child.stdin.end(code + "\n");
     } else return { state: "invalid_code" };
     this.result = { state: "verifying" };
+    clearTimeout(this.limit);
+    this.limit = setTimeout(() => this.stop("failed"), this.limits.verifyMs);
+    this.limit.unref();
     return this.result;
+  }
+
+  /** Ends it from outside, unless the harness had come to an end of its own by then. */
+  stop(state: string) {
+    this.program?.settle();
+    this.end(state);
   }
 
   end(state: string) {
     if (this.over) return;
     this.over = true;
-    clearTimeout(this.startup);
+    clearTimeout(this.limit);
     this.program?.stop();
     // It may hold what the harness printed about the account.
     this.output = { stdout: "", stderr: "" };
@@ -303,9 +333,13 @@ class Login {
   }
 }
 
+type Flow = { login: Login; expiry: NodeJS.Timeout; askedAt: number; refusedAt?: number };
+
 /** Login handles and provider challenges exist only for the life of this socket. */
 export class HarnessLogins {
-  private readonly flows = new Map<CodingAgentProvider, { login: Login; expiry: NodeJS.Timeout; askedAt: number }>();
+  private readonly flows = new Map<CodingAgentProvider, Flow>();
+  /** Ids that may not start (again) and what they are told, oldest first. These outlive the socket. */
+  private readonly spent = new Map<string, { state: "cancelled" | "expired"; until: number }>();
   private readonly limits: HarnessLoginLimits;
   private readonly onSignedIn: (provider: CodingAgentProvider) => void;
 
@@ -325,21 +359,23 @@ export class HarnessLogins {
     const { flow_id: id, operation } = input;
     if (typeof id !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) ||
         typeof operation !== "string" || !["start", "status", "submit", "cancel"].includes(operation)) return { state: "failed" };
-    const entry = this.flows.get(provider);
-    if (entry && entry.login.owner === owner && entry.login.id === id) {
-      entry.askedAt = Date.now();
-      if (operation === "cancel") entry.login.end("cancelled");
-      return operation === "submit" ? entry.login.submit(input.code) : entry.login.result;
+    const flow = this.flows.get(provider);
+    if (flow && flow.login.owner === owner && flow.login.id === id) {
+      flow.askedAt = Date.now();
+      flow.refusedAt = undefined;
+      if (operation === "cancel") flow.login.stop("cancelled");
+      return operation === "submit" ? flow.login.submit(input.code) : flow.login.result;
     }
+    // A cancel may overtake its start.
+    if (operation === "cancel") this.spend(provider, owner, id, "cancelled");
     if (operation !== "start") return { state: "expired" };
+    const spent = this.spent.get(`${provider} ${owner} ${id}`);
+    if (spent && spent.until > Date.now()) return { state: spent.state };
     if (!target?.installed) return { state: "unavailable" };
-    if (entry?.login.active && (entry.login.owner !== owner || Date.now() - entry.askedAt < this.limits.abandonedMs)) return { state: "busy" };
+    if (flow?.login.active && !this.givesWay(flow, owner)) return { state: "busy" };
     this.forget(provider);
     const login = new Login(id, owner, provider, this.limits, this.onSignedIn);
-    const expiry = setTimeout(() => {
-      login.end("expired");
-      this.flows.delete(provider);
-    }, this.limits.flowMs);
+    const expiry = setTimeout(() => this.forget(provider), this.limits.flowMs);
     expiry.unref();
     this.flows.set(provider, { login, expiry, askedAt: Date.now() });
     // An installed harness Clero may not run itself, such as one named by a path in a task's folder.
@@ -358,11 +394,34 @@ export class HarnessLogins {
     this.keepOnly([]);
   }
 
+  /** Whether `owner` may start another one instead of this active one. A refusal is remembered here. */
+  private givesWay(flow: Flow, owner: number): boolean {
+    // Whatever the page does, the harness may be storing the sign-in right now.
+    if (flow.login.owner !== owner || flow.login.result.state === "verifying") return false;
+    const now = Date.now();
+    if (now - flow.askedAt >= this.limits.abandonedMs) return true;
+    flow.refusedAt ??= now;
+    return now - flow.refusedAt >= this.limits.retryMs;
+  }
+
+  private spend(provider: CodingAgentProvider, owner: number, id: string, state: "cancelled" | "expired") {
+    const key = `${provider} ${owner} ${id}`;
+    const now = Date.now();
+    this.spent.delete(key);
+    this.spent.set(key, { state, until: now + this.limits.flowMs });
+    for (const [old, { until }] of this.spent) {
+      if (until > now && this.spent.size <= MAX_SPENT) break;
+      this.spent.delete(old);
+    }
+  }
+
   private forget(provider: CodingAgentProvider) {
-    const entry = this.flows.get(provider);
-    if (!entry) return;
+    const flow = this.flows.get(provider);
+    if (!flow) return;
+    const { login } = flow;
     this.flows.delete(provider);
-    clearTimeout(entry.expiry);
-    entry.login.end("cancelled");
+    clearTimeout(flow.expiry);
+    login.stop("expired");
+    this.spend(provider, login.owner, login.id, login.result.state === "cancelled" ? "cancelled" : "expired");
   }
 }

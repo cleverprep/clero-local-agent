@@ -60,6 +60,8 @@ type Behaviour = {
   redraw?: boolean;
   /** Leaves a helper behind that holds its pipes, for help as for login. */
   helper?: boolean;
+  /** Claude Code never answers the code it is given. */
+  hang?: boolean;
   /** Prints this as it ends. */
   last?: string;
   /** Claude Code's answer to the first request; "exit" ends without one. */
@@ -115,7 +117,7 @@ else if (name === "claude") {
     if (request.subtype === "claude_authenticate") {
       if (how.begin === "error") await answer("error");
       else await answer("success", { manualUrl: how.begin === "other-link" ? "https://example.com/oauth/authorize?state=1" : link, automaticUrl: "http://localhost:1" });
-    } else {
+    } else if (!how.hang) {
       const good = request.subtype === "claude_oauth_callback" && request.authorizationCode === "${CODE}" && request.state === "${STATE}";
       if (good) writeFileSync(file("signed-in"), "");
       await answer(good ? "success" : "error", { account: { email: "someone@example.com" } });
@@ -306,9 +308,12 @@ if (process.env.CLERO_LOGIN_TEST_COMMAND) {
     const fake = await fakes(t);
     const { logins, flow } = manager(t);
     const cancelled = flow(fake, "codex");
+    assert.equal(logins.active, false);
     cancelled.request("start");
+    assert.equal(logins.active, true);
     await cancelled.until("authorize");
     assert.deepEqual(cancelled.request("cancel"), { state: "cancelled" });
+    assert.equal(logins.active, false);
     assert.deepEqual(cancelled.request("status"), { state: "cancelled" });
     assert.deepEqual(cancelled.request("start"), { state: "cancelled" }, "the same flow does not start again");
     await gone((await fake.logins("codex"))[0]!.pid);
@@ -432,6 +437,7 @@ if (process.env.CLERO_LOGIN_TEST_COMMAND) {
     assert.deepEqual(other.request("start"), { state: "busy" }, "another owner waits for it to end");
     assert.deepEqual(second.request("start"), { state: "starting" });
     assert.deepEqual(first.request("status"), { state: "expired" });
+    assert.deepEqual(first.request("start"), { state: "expired" }, "a page that comes back does not take it over in turn");
     await second.until("authorize");
     const processes = await fake.logins("claude-code");
     assert.equal(processes.length, 2);
@@ -439,6 +445,111 @@ if (process.env.CLERO_LOGIN_TEST_COMMAND) {
     assert.equal(alive(processes[1]!.pid), true);
     second.request("cancel");
     assert.deepEqual(other.request("start"), { state: "starting" }, "a finished one is in nobody's way");
+  });
+
+  test("a page that was reloaded takes its sign-in over by asking twice, unless the old page is still there", posix, async t => {
+    const fake = await fakes(t);
+    const { flow } = manager(t, { retryMs: 400, abandonedMs: 60_000 });
+    const [old, tab, other] = [flow(fake, "claude-code"), flow(fake, "claude-code"), flow(fake, "claude-code", 2)];
+    old.request("start");
+    await old.until("authorize");
+    const busy = (one: typeof old, why: string) => assert.deepEqual(one.request("start"), { state: "busy" }, why);
+    busy(tab, "the first time");
+    await sleep(450);
+    assert.equal(old.request("status").state, "authorize");
+    busy(tab, "the old page asked in between");
+    busy(other, "another owner's refusal counts for nothing");
+    await sleep(250);
+    busy(tab, "too soon");
+    await sleep(250);
+    busy(other, "another owner never takes it");
+    assert.deepEqual(tab.request("start"), { state: "starting" }, "asking in between did not start the wait again");
+    assert.deepEqual([old.request("status"), old.request("start")], [{ state: "expired" }, { state: "expired" }]);
+    await tab.until("authorize");
+    assert.equal((await fake.logins("claude-code")).length, 2);
+  });
+
+  test("a code that is being checked is never cut short by another start, and has its own time limit", posix, async t => {
+    const fake = await fakes(t, { "claude-code": { hang: true } });
+    const { flow } = manager(t, { retryMs: 50, abandonedMs: 100, verifyMs: 700 });
+    const [first, second] = [flow(fake, "claude-code"), flow(fake, "claude-code")];
+    first.request("start");
+    await first.until("authorize");
+    await approve(fake, "claude-code", first);
+    for (const _ of [1, 2, 3]) {
+      assert.deepEqual(second.request("start"), { state: "busy" });
+      await sleep(150);
+    }
+    assert.deepEqual(await first.until("failed"), { state: "failed" });
+    await gone((await fake.logins("claude-code"))[0]!.pid);
+    assert.deepEqual(second.request("start"), { state: "starting" });
+  });
+
+  test("an id that was cancelled, replaced or dropped never starts again", posix, async t => {
+    const fake = await fakes(t);
+    const { logins, flow, signedIn } = manager(t, { abandonedMs: 0, flowMs: 60_000 });
+    // The cancel overtook the start.
+    const early = flow(fake, "codex");
+    assert.deepEqual(early.request("cancel"), { state: "expired" });
+    assert.deepEqual([early.request("start"), early.request("start")], [{ state: "cancelled" }, { state: "cancelled" }]);
+    assert.deepEqual(flow(fake, "cursor", 1, early.flow_id).request("start"), { state: "starting" }, "another harness's id");
+    // Another owner's cancel is another id's.
+    const mine = flow(fake, "codex");
+    assert.deepEqual(flow(fake, "codex", 2, mine.flow_id).request("cancel"), { state: "expired" });
+    assert.deepEqual(mine.request("start"), { state: "starting" });
+    await mine.until("authorize");
+    const next = flow(fake, "codex");
+    assert.deepEqual(next.request("start"), { state: "starting" });
+    assert.deepEqual([mine.request("start"), mine.request("status")], [{ state: "expired" }, { state: "expired" }], "replaced");
+    next.request("cancel");
+    const last = flow(fake, "codex");
+    assert.deepEqual(last.request("start"), { state: "starting" });
+    assert.deepEqual(next.request("start"), { state: "cancelled" }, "cancelled, then replaced");
+    logins.keepOnly(["cursor"]);
+    assert.deepEqual(last.request("start"), { state: "expired" }, "its harness was switched off");
+    logins.clear();
+    assert.deepEqual([early.request("start"), last.request("start"), next.request("start")], [{ state: "cancelled" }, { state: "expired" }, { state: "cancelled" }]);
+    const done = flow(fake, "codex");
+    done.request("start");
+    await done.until("authorize");
+    await fake.answer("codex", 0);
+    await done.until("complete");
+    logins.clear();
+    assert.deepEqual(done.request("start"), { state: "expired" }, "completed, then dropped");
+    assert.deepEqual(signedIn, ["codex"]);
+  });
+
+  test("what was refused is remembered for one sign-in's time, and not without end", posix, async t => {
+    const fake = await fakes(t);
+    const short = manager(t, { flowMs: 300 });
+    const one = short.flow(fake, "codex");
+    one.request("cancel");
+    assert.deepEqual(one.request("start"), { state: "cancelled" });
+    await sleep(350);
+    assert.deepEqual(one.request("start"), { state: "starting" });
+    const { logins, flow } = manager(t);
+    const [first, second] = [flow(fake, "cursor"), flow(fake, "cursor")];
+    first.request("cancel");
+    second.request("cancel");
+    for (let i = 0; i < 999; i++) logins.request("cursor", 1, { flow_id: randomUUID(), operation: "cancel" });
+    assert.deepEqual(second.request("start"), { state: "cancelled" });
+    assert.deepEqual(first.request("start"), { state: "starting" }, "the oldest went first");
+  });
+
+  test("a harness that had ended well when the cancel came is signed in", posix, async t => {
+    // Its helper holds the pipes, so the end is not told yet.
+    const fake = await fakes(t, { cursor: { helper: true } });
+    const { logins, flow, signedIn } = manager(t, { drainMs: 3_000 });
+    const one = flow(fake, "cursor");
+    one.request("start");
+    await one.until("authorize");
+    await fake.answer("cursor", 0);
+    await gone((await fake.logins("cursor"))[0]!.pid);
+    await sleep(200);
+    assert.equal(one.request("status").state, "authorize");
+    assert.deepEqual(one.request("cancel"), { state: "complete" });
+    assert.deepEqual(signedIn, ["cursor"]);
+    assert.equal(logins.active, false);
   });
 
   test("a helper that keeps the harness's pipes open delays nothing and ends with the sign-in", posix, async t => {
