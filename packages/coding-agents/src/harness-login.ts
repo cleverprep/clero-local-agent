@@ -74,10 +74,13 @@ const MAX_SPENT = 1_000;
  * or the agent was itself killed, the group is killed from the inside, where
  * its number cannot be another's by then. The leader outlives the harness to
  * keep that number and tells its exit code on file 3; from then on it holds
- * none of the harness's pipes.
+ * none of the harness's pipes. A kill misses a process that is just being
+ * forked, so the harness's own process starts a second guard before it becomes
+ * the harness: that one can only run once the fork is over.
  */
-const GUARD = `(read _ <&3; kill -s KILL 0) </dev/null >/dev/null 2>&1 &
-code=0; "$@" 3>&- || code=$?
+const GUARD = `guard() { (read _ <&3; kill -s KILL 0) </dev/null >/dev/null 2>&1 & }
+guard
+code=0; (guard; exec "$@" 3>&-) || code=$?
 exec </dev/null >/dev/null 2>&1
 echo "$code" >&3
 wait`;

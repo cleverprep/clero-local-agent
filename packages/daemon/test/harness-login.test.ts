@@ -675,6 +675,19 @@ if (process.env.CLERO_LOGIN_TEST_COMMAND) {
     }));
   });
 
+  test("a sign-in that ends while its harness is just being started leaves no harness", posix, async t => {
+    const fake = await fakes(t, { codex: { silent: true, help: {} } });
+    const { logins, flow } = manager(t);
+    for (let round = 0; round < 150; round += 1) {
+      flow(fake, "codex").request("start");
+      await sleep(round % 8);
+      logins.clear();
+    }
+    // One that got away had time to write itself down.
+    await sleep(1_000);
+    await Promise.all((await fake.calls("codex")).map(call => gone(call.pid)));
+  });
+
   test("two agents on one computer do not sign the same harness in at once", posix, async t => {
     const fake = await fakes(t);
     const one = manager(t);
