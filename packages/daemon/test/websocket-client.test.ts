@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import type { RuntimeMessage } from "@clero-local-agent/protocol";
 import { RuntimeWebSocketClient } from "../src/websocket-client.ts";
 
@@ -117,4 +117,81 @@ test("reconnects when the active websocket errors without a close event", async 
   assert.equal(FakeWebSocket.instances[1]?.url, "wss://clero.so/ws/local-runtime/?token=clrt_test");
 
   await client.stop();
+});
+
+function setup(t: TestContext) {
+  const originalWebSocket = globalThis.WebSocket;
+  FakeWebSocket.instances = [];
+  globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+  const client = new RuntimeWebSocketClient({ url: "wss://clero.so/ws/local-runtime/", token: "clrt_test", reconnectDelayMs: 20, logger });
+  const events: unknown[] = [];
+  for (const name of ["open", "close"]) client.on(name, () => events.push(name));
+  client.on("message", (message: any) => events.push(message.type));
+  t.after(async () => {
+    await client.stop();
+    globalThis.WebSocket = originalWebSocket;
+  });
+  const say = (socket: FakeWebSocket, type: string) => socket.emit("message", { data: JSON.stringify({ type }) });
+  const sockets = FakeWebSocket.instances;
+  return { client, events, say, sockets };
+}
+const heartbeat = { type: "heartbeat", capabilities: { tools: [] } } as RuntimeMessage;
+
+test("a replaced websocket is not heard any more", async (t) => {
+  const { client, events, say, sockets } = setup(t);
+  await client.start();
+  const first = sockets[0]!;
+  say(first, "connected");
+  client.reconnect();
+  assert.deepEqual(events.splice(0), ["open", "connected", "close"]);
+  // Between the two connections, and once the new one is there but not authenticated.
+  const late = () => {
+    first.emit("open");
+    say(first, "auth_ack");
+    say(first, "control_request");
+    first.emit("error", {});
+    first.emit("close", {});
+    assert.deepEqual(events, []);
+    assert.throws(() => client.send(heartbeat), /not connected/);
+  };
+  late();
+  await delay(40);
+  assert.equal(sockets.length, 2);
+  late();
+  say(sockets[1]!, "connected");
+  assert.deepEqual(events.splice(0), ["open", "connected"]);
+  say(first, "control_request");
+  first.emit("close", {});
+  assert.deepEqual(events, []);
+  client.send(heartbeat);
+  assert.deepEqual([first.sent.length, sockets[1]!.sent.length], [0, 1]);
+  await delay(40);
+  assert.equal(sockets.length, 2);
+});
+
+test("a stopped client hears nothing, and no reconnect brings it back or opens a second websocket", async (t) => {
+  const { client, events, say, sockets } = setup(t);
+  await client.start();
+  await client.start();
+  assert.equal(sockets.length, 1, "one connection at a time");
+  say(sockets[0]!, "connected");
+  events.length = 0;
+  await client.stop();
+  say(sockets[0]!, "connected");
+  say(sockets[0]!, "control_request");
+  sockets[0]!.emit("close", {});
+  assert.deepEqual(events, []);
+
+  await client.start();
+  sockets[1]!.emit("close", {});
+  await client.stop();
+  await delay(40);
+  assert.equal(sockets.length, 2, "the reconnect that was waiting is given up");
+
+  await client.start();
+  client.reconnect();
+  client.reconnect();
+  await client.start();
+  await delay(60);
+  assert.equal(sockets.length, 4, "started again before the reconnect: one more, not two");
 });

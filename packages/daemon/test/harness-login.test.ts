@@ -1114,4 +1114,25 @@ require("node:fs").writeFileSync(${JSON.stringify(path.join(fake.dir, "seen"))},
     await sleep(200);
     assert.equal((await fake.logins("claude-code")).length, 1, "nothing starts after a stop");
   });
+
+  test("a request that a lost connection still delivers starts nothing and is not answered on the next one", posix, async t => {
+    t.mock.method(console, "log", () => undefined);
+    const fake = await fakes(t);
+    const { flow, runtime, socket: old } = await connected(t, fake);
+    const claude = flow("claude-code");
+    await claude.request("start");
+    await claude.until("authorize");
+    const late = () => old.receive({ type: "control_request", request_id: "late", action: "harness_login", arguments: { provider: "codex", operation: "start", flow_id: randomUUID(), owner_id: 5 } });
+    runtime.websocket.reconnect();
+    await gone((await fake.logins("claude-code"))[0]!.pid);
+    late();
+    const socket = await eventually("another connection", () => FakeWebSocket.last === old ? undefined : FakeWebSocket.last);
+    late();
+    socket.receive({ type: "connected", connection_id: 8, session_id: "session-8" });
+    late();
+    await sleep(300);
+    assert.equal(runtime.harnessLogins.active, false);
+    assert.deepEqual(await fake.calls("codex"), []);
+    assert.equal([...old.sent, ...socket.sent].some(message => message.request_id === "late"), false);
+  });
 }
