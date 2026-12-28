@@ -76,11 +76,13 @@ const MAX_SPENT = 1_000;
  * keep that number and tells its exit code on file 3; from then on it holds
  * none of the harness's pipes. A kill misses a process that is just being
  * forked, so the harness's own process starts a second guard before it becomes
- * the harness: that one can only run once the fork is over.
+ * the harness: that one can only run once the fork is over. `nice`
+ * changes nothing: macOS's own exec gives no code of its own for a script whose
+ * interpreter is missing.
  */
 const GUARD = `guard() { (read _ <&3; kill -s KILL 0) </dev/null >/dev/null 2>&1 & }
 guard
-code=0; (guard; exec "$@" 3>&-) || code=$?
+code=0; (guard; exec nice -n 0 "$@" 3>&-) || code=$?
 exec </dev/null >/dev/null 2>&1
 echo "$code" >&3
 wait`;
