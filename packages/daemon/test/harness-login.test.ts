@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import childProcess, { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
-import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test, { after, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { harnessLoginTarget } from "../../coding-agents/src/detection.ts";
+import { harnessLoginTarget, probeEnvironment } from "../../coding-agents/src/detection.ts";
 import { HarnessLogins, type HarnessLoginLimits } from "../../coding-agents/src/harness-login.ts";
+import { harnessEnvironment } from "../../coding-agents/src/harness-path.ts";
 import type { CodingAgentProvider } from "../../coding-agents/src/index.ts";
 import type { JsonObject } from "../../protocol/src/index.ts";
 import { LocalRuntimeDaemon } from "../src/daemon.ts";
@@ -81,8 +83,10 @@ const how = JSON.parse(readFileSync(file("json"), "utf8"));
 const LINKS = ${JSON.stringify(Object.fromEntries(PROVIDERS.map(provider => [NAMES[provider], LINKS[provider]])))};
 const link = LINKS[name];
 const say = text => new Promise(done => process.stdout.write(text, done));
+// Node opens its own files at 3 and up: only a socket there can be the agent's.
+const holdsControl = async () => (await import("node:fs")).fstatSync(3, { throwIfNoEntry: false })?.isSocket() ?? false;
 const wait = ms => new Promise(done => setTimeout(done, ms));
-appendFileSync(file("calls"), JSON.stringify({ args, pid: process.pid, ci: process.env.CI, setupToken: "CLAUDE_CODE_OAUTH_TOKEN" in process.env }) + "\\n");
+appendFileSync(file("calls"), JSON.stringify({ args, pid: process.pid, guard: process.ppid, control: existsSync("/dev/fd/3") && await holdsControl(), ci: process.env.CI, setupToken: "CLAUDE_CODE_OAUTH_TOKEN" in process.env }) + "\\n");
 if (how.helper) {
   const helper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: ["ignore", "inherit", "inherit"] });
   appendFileSync(file("helpers"), helper.pid + "\\n");
@@ -131,7 +135,9 @@ else if (name === "claude") {
   for (const piece of how.print ?? [lines[name]]) { await say(piece); await wait(40); }
   if (how.exit !== undefined) await finish(how.exit);
   if (name === "agy") {
-    for await (const line of createInterface({ input: process.stdin })) await finish(line === "${CODE}" ? 0 : 1);
+    let typed = "";
+    for await (const chunk of process.stdin) typed += chunk;
+    await finish(typed === "${CODE}\\n" ? 0 : 1);
   }
   while (!existsSync(file("answer"))) {
     if (how.redraw) await say("\\u001b[2K\\u001b[1A\\u001b[2K\\u001b[G " + "Waiting for browser authentication... ".repeat(300) + "\\n");
@@ -142,7 +148,8 @@ else if (name === "claude") {
 }
 `;
 
-type Call = { args: string[]; pid: number; ci?: string; setupToken: boolean };
+/** `guard` started it and leads its process group. */
+type Call = { args: string[]; pid: number; guard: number; control: boolean; ci?: string; setupToken: boolean };
 
 async function fakes(t: TestContext, behaviours: Partial<Record<CodingAgentProvider, Behaviour>> = {}) {
   const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "clero-login-test-")));
@@ -179,6 +186,7 @@ async function fakes(t: TestContext, behaviours: Partial<Record<CodingAgentProvi
 }
 type Fakes = Awaited<ReturnType<typeof fakes>>;
 
+/** A negative number is a process group's. macOS answers EPERM for a group of zombies. */
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 /** Replaces a function of node:child_process for everyone who imported it. */
@@ -199,6 +207,8 @@ async function eventually<T>(what: string, look: () => T | Promise<T>): Promise<
   assert.fail(`never: ${what}`);
 }
 const gone = (pid: number) => eventually(`process ${pid} is gone`, () => !alive(pid));
+/** The harness, its helpers and its guard: no process of the group is left. */
+const groupGone = (call: Call) => eventually(`group ${call.guard} is gone`, () => call.guard !== process.pid && !alive(-call.guard));
 
 function manager(t: TestContext, limits: Partial<HarnessLoginLimits> = {}) {
   const signedIn: CodingAgentProvider[] = [];
@@ -235,6 +245,7 @@ if (process.env.CLERO_LOGIN_TEST_COMMAND) {
   const command = process.env.CLERO_LOGIN_TEST_COMMAND;
   delete process.env.CLERO_LOGIN_TEST_COMMAND;
   logins.request("codex", 1, { ...flow, operation: "start" }, { installed: true, command });
+  console.log("started");
   setInterval(() => console.log(logins.request("codex", 1, { ...flow, operation: "status" }).state), 20);
 } else {
   const posix = { skip: process.platform === "win32" && "Uses executable POSIX shebang fixtures" };
@@ -618,21 +629,138 @@ if (process.env.CLERO_LOGIN_TEST_COMMAND) {
     }
   });
 
-  test("an agent that is killed leaves no sign-in behind", posix, async t => {
-    const fake = await fakes(t, { codex: { helper: true } });
-    const env = { ...process.env, CLERO_LOGIN_TEST_COMMAND: fake.command("codex") };
-    delete (env as NodeJS.ProcessEnv).NODE_TEST_CONTEXT;
-    const agent = spawn(process.execPath, [...process.execArgv.filter(arg => arg === "--experimental-strip-types"), fileURLToPath(import.meta.url)], { env, stdio: ["ignore", "pipe", "inherit"] });
-    t.after(() => agent.kill("SIGKILL"));
-    let printed = "";
-    agent.stdout.setEncoding("utf8").on("data", text => { printed += text; });
-    await eventually("the agent has a link", () => printed.includes("authorize"));
-    const [login] = await fake.logins("codex");
-    const helpers = await fake.helpers("codex");
-    assert.equal(alive(login!.pid), true);
-    agent.kill("SIGKILL");
-    await gone(login!.pid);
-    await Promise.all(helpers.map(gone));
+  test("an agent that is killed leaves nothing behind, whatever its sign-in was doing", posix, async t => {
+    const cases: [string, Behaviour, (fake: Fakes, printed: () => string) => unknown][] = [
+      ["just starting", { helper: true }, (_fake, printed) => printed().includes("started")],
+      ["its help", { helper: true, silent: true, help: {} }, async fake => (await fake.helpers("codex")).length],
+      ["no link yet", { helper: true, print: [] }, async fake => (await fake.logins("codex")).length && (await fake.helpers("codex")).length === 2],
+      ["a link", { helper: true }, (_fake, printed) => printed().includes("authorize")]
+    ];
+    await Promise.all(cases.map(async ([when, behaviour, reached]) => {
+      const fake = await fakes(t, { codex: behaviour });
+      const env = { ...process.env, CLERO_LOGIN_TEST_COMMAND: fake.command("codex") };
+      delete (env as NodeJS.ProcessEnv).NODE_TEST_CONTEXT;
+      const agent = spawn(process.execPath, [...process.execArgv.filter(arg => arg === "--experimental-strip-types"), fileURLToPath(import.meta.url)], { env, stdio: ["ignore", "pipe", "inherit"] });
+      t.after(() => agent.kill("SIGKILL"));
+      let printed = "";
+      agent.stdout.setEncoding("utf8").on("data", text => { printed += text; });
+      await eventually(when, () => reached(fake, () => printed));
+      agent.kill("SIGKILL");
+      await gone(agent.pid!);
+      // A harness that was only just being started had time to write itself down.
+      await sleep(500);
+      const calls = await fake.calls("codex");
+      if (when === "a link") assert.equal(calls.length, 2);
+      await Promise.all([...calls.map(groupGone), ...calls.map(call => gone(call.pid)), ...(await fake.helpers("codex")).map(gone)]);
+    }));
+  });
+
+  test("without its guard a harness never starts", posix, async t => {
+    const fake = await fakes(t);
+    const { flow, logins } = manager(t);
+    const real = childProcess.spawn as any;
+    let files = true;
+    mockChildProcess(t, "spawn", (command: string, ...rest: any[]) => {
+      if (files || command !== "/bin/sh") return real(command === "/bin/sh" ? path.join(fake.dir, "no-sh") : command, ...rest);
+      // Node's answer when this process may open no more files.
+      const child = new EventEmitter();
+      process.nextTick(() => child.emit("error", new Error("spawn EMFILE")));
+      return child;
+    });
+    for (files of [true, false]) {
+      for (const provider of PROVIDERS) {
+        const one = flow(fake, provider);
+        one.request("start");
+        assert.deepEqual(await one.until("failed"), { state: "failed" });
+        await sleep(20);
+        assert.deepEqual(await fake.calls(provider), []);
+      }
+    }
+    assert.equal(logins.active, false);
+  });
+
+  test("nothing is left of a sign-in, its guard included, however it ended", posix, async t => {
+    const fake = await fakes(t, { codex: { helper: true }, "claude-code": { helper: true }, cursor: { helper: true }, antigravity: { helper: true } });
+    const { flow } = manager(t, { flowMs: 4_000 });
+    const ends: [CodingAgentProvider, string, (one: ReturnType<typeof flow>) => unknown][] = [
+      ["antigravity", "complete", one => approve(fake, "antigravity", one)],
+      ["codex", "failed", () => fake.answer("codex", 1)],
+      ["claude-code", "complete", one => approve(fake, "claude-code", one)],
+      ["claude-code", "cancelled", one => one.request("cancel")],
+      ["cursor", "expired", () => undefined]
+    ];
+    for (const [provider, state, end] of ends) {
+      const one = flow(fake, provider);
+      one.request("start");
+      await one.until("authorize");
+      const ran = (await fake.calls(provider)).at(-1)!;
+      assert.equal(alive(-ran.guard), true, "its guard leads a group of its own");
+      assert.equal(ran.control, false, "only the guard has the agent's channel");
+      await end(one);
+      await one.until(state);
+      await Promise.all((await fake.calls(provider)).map(groupGone));
+      await Promise.all((await fake.helpers(provider)).map(gone));
+    }
+  });
+
+  test("a harness that was killed or could not run failed, one that exited is known by its code", posix, async t => {
+    const run = async (script: string, provider: CodingAgentProvider = "claude-code", mode = 0o700) => {
+      const fake = await fakes(t);
+      const command = path.join(fake.dir, "harness.sh");
+      await writeFile(command, script, { mode });
+      const { logins } = manager(t);
+      const ask = (operation: string) => logins.request(provider, 1, { flow_id: "00000000-0000-4000-8000-000000000001", operation }, { installed: true, command });
+      ask("start");
+      return eventually("an end", () => { const { state } = ask("status"); return state !== "starting" && state; });
+    };
+    // An exit before any link means a version without the sign-in; anything else says nothing about the version.
+    assert.equal(await run("#!/bin/sh\nexit 0\n"), "unsupported");
+    assert.equal(await run("#!/bin/sh\nexit 3\n"), "unsupported");
+    assert.equal(await run("#!/bin/sh\nexit 255\n"), "unsupported");
+    assert.equal(await run("#!/bin/sh\nkill -s KILL $$\n"), "failed");
+    assert.equal(await run("#!/bin/sh\nkill -s TERM $$\n"), "failed");
+    assert.equal(await run("#!/no/such/shell\n"), "failed");
+    assert.equal(await run("#!/bin/sh\nexit 0\n", "claude-code", 0o600), "failed", "not executable");
+  });
+
+  test("the harness gets its command, arguments and environment as they are", posix, async t => {
+    const fake = await fakes(t);
+    const folder = path.join(fake.dir, "it's \"$HOME\" `id` *");
+    await mkdir(folder);
+    const command = path.join(folder, "-n $1");
+    await writeFile(command, `#!/usr/bin/env node
+require("node:fs").writeFileSync(${JSON.stringify(path.join(fake.dir, "seen"))}, JSON.stringify([process.argv.slice(1), process.cwd(), process.env]));`, { mode: 0o700 });
+    process.env.CLERO_LOGIN_TEST_VALUE = "two\nlines 'and' \"quotes\" $HOME ü";
+    t.after(() => { delete process.env.CLERO_LOGIN_TEST_VALUE; });
+    const { CLAUDE_CODE_OAUTH_TOKEN: _, ...expected } = probeEnvironment(harnessEnvironment());
+    const { logins } = manager(t);
+    const ask = (operation: string) => logins.request("claude-code", 1, { flow_id: "00000000-0000-4000-8000-000000000002", operation }, { installed: true, command });
+    ask("start");
+    await eventually("it ended", () => ask("status").state === "unsupported");
+    const [argv, cwd, env] = JSON.parse(await readFile(path.join(fake.dir, "seen"), "utf8"));
+    assert.deepEqual(argv, [command, ...CLAUDE_ARGS]);
+    assert.equal(cwd, await realpath(os.homedir()));
+    // What any shell sets, and what macOS adds to every program.
+    for (const name of ["PWD", "OLDPWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"]) { delete env[name]; delete expected[name]; }
+    assert.deepEqual(env, expected);
+  });
+
+  test("a group's number is never signalled once its leader is gone", posix, async t => {
+    const fake = await fakes(t, { "claude-code": { helper: true } });
+    const { flow } = manager(t, { drainMs: 1_000 });
+    const one = flow(fake, "claude-code");
+    one.request("start");
+    await one.until("authorize");
+    const [ran] = await fake.calls("claude-code");
+    const kill = process.kill.bind(process);
+    const signalled: number[] = [];
+    t.mock.method(process, "kill", (pid: number, signal?: any) => { if (signal !== 0) signalled.push(pid); return kill(pid, signal); });
+    assert.notEqual(ran!.guard, process.pid);
+    kill(ran!.guard, "SIGKILL"); // Its leader alone: the harness and its helper still have the number.
+    await one.until("failed");
+    assert.deepEqual(signalled, []);
+    await groupGone(ran!);
+    await Promise.all([ran!.pid, ...await fake.helpers("claude-code")].map(gone));
   });
 
   // ---- Through the daemon ----

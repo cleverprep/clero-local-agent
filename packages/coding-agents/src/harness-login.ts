@@ -1,7 +1,8 @@
-import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { homedir } from "node:os";
+import type { Readable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
-import { helpListsCommand, probeEnvironment, signalProcessTree, type HarnessLoginTarget } from "./detection.ts";
+import { helpListsCommand, probeEnvironment, type HarnessLoginTarget } from "./detection.ts";
 import { harnessEnvironment } from "./harness-path.ts";
 import type { CodingAgentProvider } from "./index.ts";
 import type { JsonObject } from "@clero-local-agent/protocol";
@@ -65,68 +66,84 @@ const LIMITS: HarnessLoginLimits = {
 const MAX_SPENT = 1_000;
 
 /**
- * Kills the process group `pid` leads once this process is gone: the group
- * outlives an agent that was itself killed. The shell waits for its stdin,
- * which only this process holds open.
+ * Runs the harness ("$@") as the leader of a process group of its own. File 3
+ * is held open by the agent only: when it closes, because the sign-in is over
+ * or the agent was itself killed, the group is killed from the inside, where
+ * its number cannot be another's by then. The leader outlives the harness to
+ * keep that number and tells its exit code on file 3; from then on it holds
+ * none of the harness's pipes.
  */
-function guardGroup(pid: number): ChildProcess {
-  const guard = spawn("/bin/sh", ["-c", 'read _; kill -s KILL -- "-$1"', "sh", String(pid)],
-    { detached: true, stdio: ["pipe", "ignore", "ignore"], env: {} });
-  guard.on("error", () => undefined);
-  guard.stdin?.on("error", () => undefined);
-  guard.unref();
-  (guard.stdin as unknown as { unref?: () => void } | null)?.unref?.();
-  return guard;
-}
+const GUARD = `(read _ <&3; kill -s KILL 0) </dev/null >/dev/null 2>&1 &
+code=0; "$@" 3>&- || code=$?
+exec </dev/null >/dev/null 2>&1
+echo "$code" >&3
+wait`;
 
-/** One harness process with everything it starts. `ended` is called once, unless `stop` came first. */
+/** One harness process with everything it starts. `ended` is called once, unless `stop` came first; null: it did not run or was killed. */
 class Program {
-  readonly child: ChildProcessWithoutNullStreams;
-  private readonly guard?: ChildProcess;
+  private readonly child: ChildProcess;
   private readonly ended: (code: number | null) => void;
+  private told = "";
   private drain?: NodeJS.Timeout;
   private over = false;
 
   constructor(command: string, argv: string[], env: NodeJS.ProcessEnv, drainMs: number,
     printed: (stream: "stdout" | "stderr", text: string) => void, ended: (code: number | null) => void) {
     this.ended = ended;
-    const child = this.child = spawn(command, argv,
-      { cwd: homedir(), env, detached: true, stdio: "pipe" });
-    child.on("error", () => this.end(null));
-    // `close` does not come while a helper of the harness holds the pipes.
-    child.once("exit", code => { this.drain = setTimeout(() => this.end(code), drainMs); });
-    child.once("close", code => this.end(code));
-    // Its exit tells the outcome, not a line it no longer read.
-    child.stdin.on("error", () => undefined);
+    // Without its guard the harness does not start at all.
+    const child = this.child = spawn("/bin/sh", ["-c", GUARD, "sh", command, ...argv],
+      { cwd: homedir(), env, detached: true, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+    child.on("error", () => this.end());
+    // Too many open files: there is nothing but that error.
+    if (!child.stdio) return;
+    let open = 2;
+    // Output still to come is waited for, but not for as long as a helper of the harness holds the pipes.
+    const exited = () => {
+      if (this.over) return;
+      if (!open) this.end();
+      else this.drain ??= setTimeout(() => this.end(), drainMs);
+    };
+    child.once("exit", exited);
+    child.once("close", () => this.end());
     for (const stream of ["stdout", "stderr"] as const) {
-      child[stream].setEncoding("utf8").on("data", (text: string) => { if (!this.over) printed(stream, text); });
+      child[stream]!.setEncoding("utf8").on("data", (text: string) => { if (!this.over) printed(stream, text); })
+        .once("end", () => { open -= 1; if (this.drain) exited(); });
     }
-    if (child.pid) this.guard = guardGroup(child.pid);
+    (child.stdio[3] as Readable).setEncoding("utf8").on("data", (text: string) => {
+      this.told += text;
+      if (this.told.endsWith("\n")) exited();
+    });
+    // Its exit tells the outcome, not a line it no longer read.
+    for (const stream of child.stdio) stream?.on("error", () => undefined);
   }
 
-  private end(code: number | null) {
+  get stdin() {
+    return this.child.stdin!;
+  }
+
+  private end() {
     if (this.over) return;
     this.stop();
-    this.ended(code);
+    const code = this.told ? Number(this.told) : null;
+    // What sh says of a command it could not run (126, 127) or that a signal ended (128 and the signal).
+    this.ended(code === 126 || code === 127 || (code !== null && code > 128 && code <= 128 + 64) ? null : code);
   }
 
   /** Tells of an exit now that is only waiting for more output. */
   settle() {
-    if (this.drain) this.end(this.child.exitCode);
+    if (this.drain) this.end();
   }
 
   stop() {
     if (this.over) return;
     this.over = true;
     clearTimeout(this.drain);
-    // The guard goes first, so that it can never signal a later process with the same number.
-    this.guard?.kill("SIGKILL");
     const { child } = this;
-    // A helper may outlive the harness in its group.
-    signalProcessTree(child, "SIGKILL");
-    child.stdin.destroy();
-    child.stdout.destroy();
-    child.stderr.destroy();
+    // At once, while the leader is there to hold the number. Closing its channel ends the group in any case.
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      try { process.kill(-child.pid, "SIGKILL"); } catch { /* It is ending by itself. */ }
+    }
+    for (const stream of child.stdio ?? []) stream?.destroy();
   }
 }
 
@@ -242,7 +259,7 @@ class Login {
         reject(new Error("The harness did not answer."));
       }, this.limits.helpMs);
       limit.unref();
-      program.child.stdin.end();
+      program.stdin.end();
     });
   }
 
@@ -277,7 +294,7 @@ class Login {
   }
 
   private control(id: string, request: JsonObject) {
-    this.program?.child.stdin.write(JSON.stringify({ type: "control_request", request_id: id, request }) + "\n");
+    this.program?.stdin.write(JSON.stringify({ type: "control_request", request_id: id, request }) + "\n");
   }
 
   private claudeResponse(line: string) {
@@ -305,7 +322,7 @@ class Login {
       }
       this.control("finish", { subtype: "claude_oauth_callback", authorizationCode, state });
     } else if (this.provider === "antigravity") {
-      this.program?.child.stdin.end(code + "\n");
+      this.program?.stdin.end(code + "\n");
     } else return { state: "invalid_code" };
     this.result = { state: "verifying" };
     clearTimeout(this.limit);
