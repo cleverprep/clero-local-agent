@@ -105,6 +105,17 @@ if (args.join(" ") === "login status") {
   await say(signedIn ? "Logged in using ChatGPT\\n" : "Not logged in\\n");
   process.exit(signedIn ? 0 : 1);
 }
+if (name === "codex" && args.includes("exec")) {
+  // A coding task, as "codex exec --json" does one: the prompt on stdin, events as JSON lines, until it is let go.
+  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => appendFileSync(file("signals"), signal + "\\n"));
+  let prompt = "";
+  for await (const chunk of process.stdin) prompt += chunk;
+  await say('{"type":"thread.started","thread_id":"thread-1"}\\n{"type":"turn.started"}\\n');
+  while (!existsSync(file("work-done"))) await wait(10);
+  const text = "did " + prompt + " as " + process.pid;
+  await say(JSON.stringify({ type: "item.completed", item: { id: "item_1", type: "agent_message", text } }) + '\\n{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}\\n');
+  process.exit(0);
+}
 const finish = async code => {
   if (how.last) await say(how.last);
   if (code === 0) writeFileSync(file("signed-in"), "");
@@ -1043,31 +1054,75 @@ require("node:fs").writeFileSync(${JSON.stringify(path.join(fake.dir, "seen"))},
     for (const provider of PROVIDERS) assert.deepEqual(await fake.calls(provider), []);
   });
 
-  test("a sign-in does not wait for a running tool call, and saving the settings does not end it", posix, async t => {
+  test("sign-ins of the same harness and of another leave a running coding task alone, and saving the settings ends neither", posix, async t => {
     t.mock.method(console, "log", () => undefined);
     const fake = await fakes(t);
-    const { control, flow, runtime, socket } = await connected(t, fake);
-    let release!: (result: JsonObject) => void;
-    const running = t.mock.method(runtime.registry, "execute", () => new Promise(resolve => { release = resolve; }));
-    socket.receive({ type: "tool_call", request_id: "lrt_1", agent_id: 3, tool: "coding_agent.start_task", arguments: { prompt: "work" } });
-    await eventually("the tool runs", () => running.mock.callCount());
-    const [codex, claude] = [flow("codex"), flow("claude-code")];
-    assert.deepEqual([await codex.request("start"), await claude.request("start")], [{ state: "starting" }, { state: "starting" }]);
-    await Promise.all([codex.until("authorize"), claude.until("authorize")]);
-    assert.equal(socket.sent.some(message => message.request_id === "lrt_1"), false, "the tool call is still running");
-    release({ type: "tool_result", request_id: "lrt_1", status: "ok", result: { done: true } });
-    assert.deepEqual((await eventually("its result", () => socket.sent.find(message => message.request_id === "lrt_1"))).result, { done: true });
+    const { control, flow, socket } = await connected(t, fake);
+    const kill = process.kill.bind(process);
+    const signalled: number[] = [];
+    t.mock.method(process, "kill", (pid: number, signal?: any) => { if (signal !== 0) signalled.push(Math.abs(pid)); return kill(pid, signal); });
+    let calls = 0;
+    const tool = async (name: string, args: JsonObject) => {
+      const request_id = `lrt_${++calls}`;
+      socket.receive({ type: "tool_call", request_id, agent_id: 3, tool: `coding_agent.${name}`, arguments: args });
+      const reply = await eventually(`an answer to ${name}`, () => socket.sent.find(message => message.request_id === request_id && message.type === "tool_result"));
+      assert.equal(reply.status, "ok", JSON.stringify(reply));
+      return reply.result;
+    };
+    const { task_id } = await tool("start_task", { prompt: "the work", cwd: fake.dir });
+    const task = await eventually("the task runs", async () => (await fake.calls("codex")).find(call => call.args.includes("exec")));
+    const works = async (when: string) => {
+      assert.equal(alive(task.pid), true, when);
+      assert.equal((await tool("get_status", { task_id })).status, "running", when);
+    };
+    await works("before");
 
-    const processes = [(await fake.logins("codex"))[0]!.pid, (await fake.logins("claude-code"))[0]!.pid] as const;
+    const cancelled = flow("codex");
+    assert.deepEqual(await cancelled.request("start"), { state: "starting" });
+    await works("a sign-in to the same harness starts");
+    await cancelled.until("authorize");
+    await works("it has a link");
+    assert.deepEqual(await cancelled.request("cancel"), { state: "cancelled" });
+    await groupGone((await fake.logins("codex"))[0]!);
+    await works("it was cancelled");
+    const [codex, claude, other] = [flow("codex"), flow("claude-code"), flow("cursor")];
+    for (const one of [codex, claude, other]) assert.deepEqual(await one.request("start"), { state: "starting" });
+    await Promise.all([codex, claude, other].map(one => one.until("authorize")));
+    await works("three at once");
+    await fake.answer("codex", 0);
+    await codex.until("complete");
+    await works("the same harness is signed in");
+    assert.deepEqual(await claude.request("submit", `${CODE}#${STATE}`), { state: "verifying" });
+    await claude.until("complete");
+    assert.deepEqual(await other.request("cancel"), { state: "cancelled" });
+    await works("another one is signed in, and one was cancelled");
+
+    // The settings: a sign-in goes on until its harness is switched off, a task in any case.
+    const [again, last] = [flow("codex"), flow("claude-code")];
+    await rm(path.join(fake.dir, "codex.answer"));
+    for (const one of [again, last]) await one.request("start");
+    await Promise.all([again.until("authorize"), last.until("authorize")]);
+    const processes = [(await fake.logins("codex")).at(-1)!, (await fake.logins("claude-code")).at(-1)!] as const;
     assert.equal((await control("set_coding_agent_config", { model: "other" })).status, "ok");
-    assert.deepEqual([(await codex.request("status")).state, (await claude.request("status")).state], ["authorize", "authorize"]);
+    assert.deepEqual([(await again.request("status")).state, (await last.request("status")).state], ["authorize", "authorize"]);
     assert.equal((await control("set_coding_agent_config", { providers: ["codex"] })).status, "ok");
-    assert.deepEqual(await claude.request("status"), { state: "unavailable" });
-    await gone(processes[1]);
-    assert.deepEqual([(await codex.request("status")).state, alive(processes[0])], ["authorize", true]);
+    assert.deepEqual(await last.request("status"), { state: "unavailable" });
+    await groupGone(processes[1]);
+    assert.deepEqual([(await again.request("status")).state, alive(processes[0].pid)], ["authorize", true]);
+    await works("its settings were saved");
     assert.equal((await control("set_coding_agent_config", { enabled: false })).status, "ok");
-    assert.deepEqual(await codex.request("status"), { state: "unavailable" });
-    await gone(processes[0]);
+    assert.deepEqual(await again.request("status"), { state: "unavailable" });
+    await groupGone(processes[0]);
+    assert.equal(alive(task.pid), true);
+    assert.equal((await control("set_coding_agent_config", { enabled: true })).status, "ok");
+    await works("coding was switched off and on");
+
+    await writeFile(path.join(fake.dir, "codex.work-done"), "");
+    const done = await eventually("the task ends", async () => { const status = await tool("get_status", { task_id }); return status.status !== "running" && status; });
+    assert.deepEqual([done.status, done.exit_code, done.final_message], ["completed", 0, `did the work as ${task.pid}`]);
+    assert.equal((await fake.calls("codex")).filter(call => call.args.includes("exec")).length, 1, "one process from start to end");
+    assert.equal(signalled.includes(task.pid), false);
+    assert.equal(await readFile(path.join(fake.dir, "codex.signals"), "utf8").catch(() => ""), "");
   });
 
   test("a harness is detected anew after its sign-in", posix, async t => {
