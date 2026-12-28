@@ -307,6 +307,11 @@ export class HarnessLogins {
     this.limits = { ...LIMITS, ...limits };
   }
 
+  /** Whether any sign-in is under way. */
+  get active(): boolean {
+    return [...this.flows.values()].some(({ login }) => login.active);
+  }
+
   /** `target` is needed for "start" only. */
   request(provider: CodingAgentProvider, owner: number, input: JsonObject, target?: HarnessLoginTarget): JsonObject {
     const { flow_id: id, operation } = input;
