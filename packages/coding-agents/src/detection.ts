@@ -411,6 +411,15 @@ export function harnessQuotaExecutable(input: HarnessDetectionInput, provider: C
   return plans.find(plan => plan.provider === provider && plan.probe)?.path ?? null;
 }
 
+/** A harness to sign in to: whether it is there, and its executable when Clero may run it itself. */
+export type HarnessLoginTarget = { installed: boolean; command: string | null };
+
+/** A command only a task's folder can answer counts as installed: the sign-in is then refused as one Clero cannot run. */
+export function harnessLoginTarget(input: HarnessDetectionInput, provider: CodingAgentProvider): HarnessLoginTarget {
+  const plan = harnessPlans(input, process.env, harnessSearchDirectories(process.env)).find(plan => plan.provider === provider);
+  return { installed: plan !== undefined && plan.installed !== false, command: plan?.probe ? plan.path : null };
+}
+
 function harnessPlans(input: HarnessDetectionInput, env: NodeJS.ProcessEnv, searchDirectories: string[]): HarnessPlan[] {
   const windows = process.platform === "win32";
   const { providers } = normalizeCodingAgentProviders(input.provider, input.providers);

@@ -24,6 +24,7 @@ export class RuntimeWebSocketClient extends EventEmitter {
   private socket: RuntimeWebSocket | null = null;
   private authenticated = false;
   private shouldReconnect = true;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly reconnectDelayMs: number;
   private readonly options: RuntimeWebSocketClientOptions;
 
@@ -35,14 +36,17 @@ export class RuntimeWebSocketClient extends EventEmitter {
 
   async start(): Promise<void> {
     this.shouldReconnect = true;
+    this.clearReconnectTimer();
     this.connect();
   }
 
   async stop(): Promise<void> {
     this.shouldReconnect = false;
     this.authenticated = false;
-    this.socket?.close();
+    this.clearReconnectTimer();
+    const socket = this.socket;
     this.socket = null;
+    socket?.close();
   }
 
   reconnect(): void {
@@ -51,9 +55,7 @@ export class RuntimeWebSocketClient extends EventEmitter {
     this.authenticated = false;
     socket?.close();
     this.emit("close");
-    if (this.shouldReconnect) {
-      setTimeout(() => this.connect(), this.reconnectDelayMs);
-    }
+    this.scheduleReconnect();
   }
 
   send(message: RuntimeMessage): void {
@@ -65,20 +67,27 @@ export class RuntimeWebSocketClient extends EventEmitter {
   }
 
   private connect(): void {
+    if (!this.shouldReconnect || this.socket) {
+      return;
+    }
+
     const url = new URL(this.options.url);
     url.searchParams.set("token", this.options.token);
     const socket = new WebSocket(url.toString());
     this.socket = socket;
     this.authenticated = false;
 
+    // A socket that was replaced or stopped may still deliver what was on its way: nobody listens to it any more.
     socket.addEventListener("open", () => {
+      if (this.socket !== socket) return;
       this.options.logger.info("local runtime websocket connected; waiting for backend authentication");
     });
 
     socket.addEventListener("message", (event: { data: string }) => {
+      if (this.socket !== socket) return;
       try {
         const message: unknown = JSON.parse(event.data);
-        this.options.logger.info("received websocket message", { inbound: redactTurnImagePayloads(isRecord(message) && "stagehand_token" in message ? { ...message, stagehand_token: "[redacted]" } : message) });
+        this.options.logger.info("received websocket message", { inbound: loggedInbound(message) });
         if (!this.authenticated && isAuthAcknowledgementMessage(message)) {
           this.authenticated = true;
           this.options.logger.info("local runtime websocket authenticated");
@@ -103,29 +112,49 @@ export class RuntimeWebSocketClient extends EventEmitter {
         wasClean: event.wasClean
       });
       this.emit("close");
-      if (this.shouldReconnect) {
-        setTimeout(() => this.connect(), this.reconnectDelayMs);
-      }
+      this.scheduleReconnect();
     });
 
     socket.addEventListener("error", (event: unknown) => {
-      this.options.logger.error("local runtime websocket error", { event: websocketEventDetail(event) });
       if (this.socket !== socket) {
         return;
       }
+      this.options.logger.error("local runtime websocket error", { event: websocketEventDetail(event) });
       this.socket = null;
       this.authenticated = false;
       this.emit("close");
       socket.close();
-      if (this.shouldReconnect) {
-        setTimeout(() => this.connect(), this.reconnectDelayMs);
-      }
+      this.scheduleReconnect();
     });
+  }
+
+  private scheduleReconnect(): void {
+    this.clearReconnectTimer();
+    if (this.shouldReconnect) {
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.connect();
+      }, this.reconnectDelayMs);
+    }
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
   }
 }
 
 function isAuthAcknowledgementMessage(value: unknown): value is { type: string } {
   return isRecord(value) && (value.type === "auth_ack" || value.type === "authenticated" || value.type === "connected");
+}
+
+/** What the log may hold of an inbound message. */
+function loggedInbound(message: unknown): unknown {
+  // A sign-in's arguments hold the person's authorization code.
+  if (isRecord(message) && message.type === "control_request" && message.action === "harness_login") {
+    return { type: message.type, request_id: message.request_id, action: message.action };
+  }
+  return redactTurnImagePayloads(isRecord(message) && "stagehand_token" in message ? { ...message, stagehand_token: "[redacted]" } : message);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
