@@ -5,9 +5,11 @@ import { existsSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { AntigravityCliAdapter, ClaudeCodeAdapter, CodexCliAdapter, CodingAgentTools, CursorCliAdapter, type CodingAgentProvider } from "@clero-local-agent/coding-agents";
 import { WorkspacePolicy } from "@clero-local-agent/workspace";
+import { ClaudeLiveInput } from "../../coding-agents/src/claude-live-input.ts";
 import { CodingAgentRouter } from "../src/daemon.ts";
 
 const sessionKey = "project-group-chat-task:42:g2";
@@ -124,6 +126,7 @@ const warning = "Permission denied on first attempt. Trying another directory.";
 const finish = text => {
   if (text === "fail") {
     out({ type: "result", subtype: "error_during_execution", is_error: true, errors: ["Network unavailable"] });
+    out({ type: "result", parent_tool_use_id: "worker", subtype: "success", result: "worker done" });
     process.exitCode = 1;
   } else {
     out({ type: "result", subtype: "success", result: text });
@@ -137,6 +140,8 @@ if (provider === "cursor" || provider === "antigravity") {
     for await (const chunk of process.stdin) prompt += chunk;
   }
   const file = JSON.parse(prompt.match(/"[^"]*messages.jsonl"/)[0]);
+  // These CLIs can report a failed result before accepting another sidebar message.
+  out({ type: "result", subtype: "success", is_error: true, result: "Permission denied for this operation" });
   out({ type: "assistant", text: warning });
   const timer = setInterval(() => {
     const line = readFileSync(file, "utf8").trim();
@@ -288,6 +293,178 @@ for await (const line of createInterface({ input: process.stdin })) {
   const longRunning = await launch("tests");
   await until(async () => (await adapter.getStatus(longRunning)).final_message === "1 tests");
   assert.equal((await adapter.cancel(longRunning)).status, "cancelled");
+});
+
+for (const alreadyFinished of [false, true]) {
+  test(`Claude ignores retired notifications during a confirmed resume (prior finish: ${alreadyFinished})`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const input = new PassThrough();
+    const live = new ClaudeLiveInput(input, "initial");
+    const worker = { type: "system", task_id: "worker", task_type: "local_agent" };
+    const complete = (run_id: string) =>
+      live.observe({ ...worker, subtype: "task_notification", run_id, status: "completed" }, [], false);
+    live.observe({ ...worker, subtype: "task_started", run_id: "old", is_backgrounded: true }, [], false);
+    if (alreadyFinished) complete("old");
+    live.observe({ type: "user", tool_use_result: { success: true, resumedAgentId: "worker" } }, [], false);
+    complete("old");
+    live.observe({ type: "result", subtype: "success" }, [], false);
+    t.mock.timers.tick(1000);
+    assert.equal(input.writableEnded, false);
+    await live.send("follow-up", "any updates?");
+    assert.equal(input.read().toString(), "any updates?");
+    // The new task_started may never arrive. Its own completion must still settle the run.
+    complete("new");
+    live.observe({ type: "result", subtype: "success" }, [], false);
+    t.mock.timers.tick(1000);
+    assert.equal(input.writableEnded, true);
+  });
+}
+
+test("Claude preserves a resumed run that started before SendMessage returned", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const input = new PassThrough();
+  const live = new ClaudeLiveInput(input, "initial");
+  const worker = { type: "system", task_id: "worker", is_backgrounded: true };
+  live.observe({ ...worker, subtype: "task_started", run_id: "old" }, [], false);
+  live.observe({ type: "assistant", message: { content: [
+    { type: "tool_use", id: "call", name: "SendMessage", input: { to: "worker" } }
+  ] } }, [], false);
+  live.observe({ ...worker, subtype: "task_started", run_id: "new" }, [], false);
+  live.observe({ type: "user", tool_use_result: { success: true, resumedAgentId: "worker" } }, [], false);
+  live.observe({ ...worker, subtype: "task_updated", run_id: "old", patch: { status: "killed" } }, [], false);
+  live.observe({ type: "result", subtype: "success" }, [], false);
+  t.mock.timers.tick(1000);
+  assert.equal(input.writableEnded, false);
+  live.observe({ ...worker, subtype: "task_notification", run_id: "new", status: "completed" }, [], false);
+  live.observe({ type: "result", subtype: "success" }, [], false);
+  t.mock.timers.tick(1000);
+  assert.equal(input.writableEnded, true);
+});
+
+test("Claude settles a killed worker without a subsequent task notification", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const input = new PassThrough();
+  const live = new ClaudeLiveInput(input, "initial");
+  const worker = { type: "system", task_id: "worker", run_id: "one" };
+  live.observe({ ...worker, subtype: "task_started", is_backgrounded: true }, [], false);
+  live.observe({ ...worker, subtype: "task_updated", patch: { status: "killed" } }, [], false);
+  live.observe({ type: "result", subtype: "success" }, [], false);
+  t.mock.timers.tick(1000);
+  assert.equal(input.writableEnded, true);
+});
+
+test("Claude accepts follow-ups while a test watcher outlives a worker and an empty snapshot", async (t) => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "clero-claude-watcher-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const command = path.join(cwd, "claude.mjs");
+  await writeFile(command, `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const out = event => console.log(JSON.stringify(event));
+const system = (subtype, data) => out({ type: "system", subtype, ...data });
+let count = 0;
+for await (const line of createInterface({ input: process.stdin })) {
+  const { message, uuid } = JSON.parse(line);
+  const text = message.content.at(-1).text;
+  out({ type: "command_lifecycle", state: "started", command_uuid: uuid });
+  if (text === "watch") {
+    system("task_started", { task_id: "worker", run_id: "old", is_backgrounded: true });
+    system("task_started", { task_id: "worker", run_id: "new", is_backgrounded: true });
+    system("task_notification", { task_id: "worker", run_id: "old", status: "stopped" });
+    system("background_tasks_changed", { tasks: [] });
+  }
+  if (text === "run tests") {
+    out({ type: "user", tool_use_result: { backgroundTaskId: "bash" } });
+    system("task_notification", { task_id: "worker", run_id: "new", status: "completed" });
+    system("background_tasks_changed", { tasks: [] });
+    system("task_notification", { task_id: "bash", parent_tool_use_id: "nested", status: "completed" });
+  }
+  if (text === "any updates?") {
+    system("task_started", { task_type: "local_bash", task_id: "second", is_backgrounded: true });
+    system("task_notification", { task_id: "bash", status: "completed" });
+  }
+  if (text === "finish") system("task_updated", { task_id: "second", patch: { status: "completed" } });
+  out({ type: "result", subtype: "success", result: ++count + " " + text });
+  out({ type: "command_lifecycle", state: "completed", command_uuid: uuid });
+}
+`, { mode: 0o700 });
+  const adapter = new ClaudeCodeAdapter({ command, workspacePolicy: new WorkspacePolicy({ allowedDirectories: [cwd] }) });
+  const task = await adapter.startTask({ cwd, live_input: true, prompt: "watch" }, { requestId: "start" });
+  const id = String(task.task_id);
+  t.after(async () => { await adapter.cancel(id); });
+  for (const [reply, next] of [["1 watch", "run tests"], ["2 run tests", "any updates?"], ["3 any updates?", "finish"]]) {
+    await until(async () => (await adapter.getStatus(id)).final_message === reply);
+    // Wait past idle settlement. A short grace period alone would lose the message.
+    await new Promise(resolve => setTimeout(resolve, 750));
+    assert.equal((await adapter.getStatus(id)).status, "running");
+    assert.equal((await adapter.sendMessage(id, { message: next })).delivery, "stream");
+  }
+  await until(async () => (await adapter.getStatus(id)).status === "completed");
+  assert.equal((await adapter.getStatus(id)).final_message, "4 finish");
+});
+
+test("Claude cancels idle shutdown for a new message and for a turn started by the CLI", async t => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "clero-claude-idle-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const command = path.join(cwd, "claude.mjs");
+  await writeFile(command, `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const out = event => console.log(JSON.stringify(event));
+for await (const line of createInterface({ input: process.stdin })) {
+  const text = JSON.parse(line).message.content.at(-1).text;
+  if (text === "second") await new Promise(resolve => setTimeout(resolve, 700));
+  out({ type: "result", subtype: "success", result: text });
+  if (text === "second") setTimeout(() => out({ type: "system", subtype: "init" }), 50);
+}
+`, { mode: 0o700 });
+  const adapter = new ClaudeCodeAdapter({ command, workspacePolicy: new WorkspacePolicy({ allowedDirectories: [cwd] }) });
+  const task = await adapter.startTask({ cwd, live_input: true, prompt: "first" }, { requestId: "start" });
+  const id = String(task.task_id);
+  t.after(async () => { await adapter.cancel(id); });
+  await until(async () => (await adapter.getStatus(id)).final_message === "first");
+  await adapter.sendMessage(id, { message: "second" });
+  await until(async () => (await adapter.getStatus(id)).final_message === "second");
+  await new Promise(resolve => setTimeout(resolve, 750));
+  await adapter.sendMessage(id, { message: "third" });
+  await until(async () => (await adapter.getStatus(id)).status === "completed");
+  assert.equal((await adapter.getStatus(id)).final_message, "third");
+});
+
+test("Claude accepts follow-ups when a background notification restarts work after an API error", async t => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "clero-claude-recovery-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const command = path.join(cwd, "claude.mjs");
+  await writeFile(command, `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const out = event => console.log(JSON.stringify(event));
+for await (const line of createInterface({ input: process.stdin })) {
+  const { uuid, message } = JSON.parse(line);
+  const text = message.content.at(-1).text;
+  out({ type: "command_lifecycle", command_uuid: uuid, state: "started" });
+  if (text === "watch") {
+    out({ type: "user", tool_use_result: { backgroundTaskId: "job" } });
+    out({ type: "system", subtype: "task_notification", task_id: "job", status: "completed" });
+    out({ type: "result", subtype: "success", is_error: true, result: "API error: ENOTFOUND" });
+    // The CLI processes its queued notification even if the parent has already sent EOF.
+    await new Promise(resolve => setTimeout(resolve, 40));
+    out({ type: "system", subtype: "init" });
+    await new Promise(resolve => setTimeout(resolve, 700));
+    out({ type: "assistant", text: "resumed" });
+    await new Promise(resolve => setTimeout(resolve, 100));
+  } else {
+    out({ type: "result", subtype: "success", result: text });
+  }
+}
+`, { mode: 0o700 });
+  const adapter = new ClaudeCodeAdapter({ command, workspacePolicy: new WorkspacePolicy({ allowedDirectories: [cwd] }) });
+  const task = await adapter.startTask({ cwd, live_input: true, prompt: "watch" }, { requestId: "start" });
+  const id = String(task.task_id);
+  t.after(async () => { await adapter.cancel(id); });
+  await until(async () => (await adapter.getStatus(id)).final_message === "resumed");
+  assert.equal((await adapter.sendMessage(id, { message: "check again" })).delivery, "stream");
+  await until(async () => (await adapter.getStatus(id)).status !== "running");
+  const result = await adapter.getStatus(id);
+  assert.equal(result.status, "completed");
+  assert.equal(result.final_message, "check again");
 });
 
 test("Claude keeps input open when a follow-up is queued across a result", async (t) => {

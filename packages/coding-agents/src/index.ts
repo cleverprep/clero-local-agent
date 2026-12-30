@@ -11,6 +11,7 @@ import type { ApprovalProvider } from "@clero-local-agent/approvals";
 import { ToolExecutionError, type ToolDefinition, type ToolExecutionContext } from "@clero-local-agent/mcp-runtime";
 import { isJsonObject, type JsonObject, type JsonValue, type RunTokenUsage } from "@clero-local-agent/protocol";
 import type { WorkspacePolicy } from "@clero-local-agent/workspace";
+import { ClaudeLiveInput } from "./claude-live-input.ts";
 import { CodexLiveTurn } from "./codex-live-turn.ts";
 import { addTokenUsage, claudeTokenUsage, codexTokenUsage } from "./token-usage.ts";
 import { isAgentRunCall } from "./open-in-app.ts";
@@ -506,12 +507,7 @@ type StoredCodingTask = CodingTask & {
   liveInput: boolean;
   terminalError?: string;
   liveCodex?: CodexLiveTurn;
-  claudeInput?: {
-    pending: Set<string>;
-    tracksCommands: boolean;
-    hasBackgroundTasks: boolean;
-    wakeupAt?: number;
-  };
+  claudeInput?: ClaudeLiveInput;
   process: ChildProcessWithoutNullStreams | null;
   events: CodingTaskEvent[];
   nextEventIndex: number;
@@ -1439,6 +1435,7 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
   }
 
   private handleAntigravityEvent(task: StoredCodingTask, event: JsonObject): void {
+    if (task.liveInput && event.parent_tool_use_id && (event.type === "result" || event.type === "turn.failed")) return;
     const type = stringValue(event.type) ?? "antigravity.event";
     const actions = normalizeCodingTaskActions("antigravity", event, task.actionState);
     this.appendEvent(task, {
@@ -1465,7 +1462,7 @@ export class AntigravityCliAdapter implements CodingAgentAdapter {
     }
 
     if (task.liveInput) {
-      task.terminalError ??= terminalErrorFromEvent(event);
+      updateLiveTurnResult(task, event);
       return;
     }
     const blockedReason = blockedReasonFromEvent(event);
@@ -1936,6 +1933,7 @@ export class CursorCliAdapter implements CodingAgentAdapter {
   }
 
   private handleCursorEvent(task: StoredCodingTask, event: JsonObject): void {
+    if (task.liveInput && event.parent_tool_use_id && (event.type === "result" || event.type === "turn.failed")) return;
     const type = stringValue(event.type) ?? "cursor.event";
     const actions = normalizeCodingTaskActions("cursor", event, task.actionState);
     const text = cursorTextFromEvent(event);
@@ -1963,7 +1961,7 @@ export class CursorCliAdapter implements CodingAgentAdapter {
     }
 
     if (task.liveInput) {
-      task.terminalError ??= terminalErrorFromEvent(event);
+      updateLiveTurnResult(task, event);
       return;
     }
     const blockedReason = blockedReasonFromEvent(event);
@@ -2241,7 +2239,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     child.stdin.on("error", () => undefined);
     if (liveInput) {
       const uuid = randomUUID();
-      task.claudeInput = { pending: new Set([uuid]), tracksCommands: false, hasBackgroundTasks: false };
+      task.claudeInput = new ClaudeLiveInput(child.stdin, uuid);
       child.stdin.write(claudeStreamJsonUserMessage(prompt, images, uuid));
     } else {
       child.stdin.end(images.length > 0 ? claudeStreamJsonUserMessage(prompt, images) : prompt);
@@ -2258,13 +2256,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     }
     const uuid = randomUUID();
     const message = claudeStreamJsonUserMessage(String(args.message ?? ""), parseTurnImages(args), uuid);
-    live.pending.add(uuid);
-    try {
-      await new Promise<void>((resolve, reject) => input.write(message, error => error ? reject(error) : resolve()));
-    } catch (error) {
-      live.pending.delete(uuid);
-      throw error;
-    }
+    await live.send(uuid, message);
     return { delivery: "stream" };
   }
 
@@ -2285,6 +2277,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
   async cancel(taskId: string): Promise<JsonObject> {
     const task = this.requireTask(taskId);
     if (task.process && task.status === "running") {
+      task.claudeInput?.cancelIdle();
       task.status = "cancelled";
       task.finished_at = new Date().toISOString();
       task.process.kill("SIGTERM");
@@ -2442,7 +2435,7 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
       this.appendEvent(task, { at, source: "claude", type, data: event, ...(actions.length ? { actions } : {}) });
       return;
     }
-    this.updateLiveInput(task, event, actions);
+    task.claudeInput?.observe(event, actions, type === "result" && (event.subtype !== "success" || isErrorResult(event)));
     const text = type === "assistant" || type === "result" ? claudeTextFromEvent(event) : undefined;
     const preview = text && codingMessagePreview(text.trim());
     if (type === "assistant" && preview && actions.length) {
@@ -2473,54 +2466,13 @@ export class ClaudeCodeAdapter implements CodingAgentAdapter {
     }
 
     if (task.liveInput) {
-      task.terminalError ??= terminalErrorFromEvent(event);
+      updateLiveTurnResult(task, event);
       return;
     }
     const blockedReason = blockedReasonFromEvent(event);
     if (blockedReason) {
       this.markTaskBlocked(task, blockedReason);
     }
-  }
-
-  private updateLiveInput(task: StoredCodingTask, event: JsonObject, actions: CodingTaskAction[]): void {
-    const input = task.process?.stdin;
-    const live = task.claudeInput;
-    if (!live || !input?.writable || input.writableEnded) return;
-
-    // A result for the previous prompt can arrive before Claude starts the next
-    // one. Only rely on command IDs when the CLI actually acknowledges them.
-    if (event.type === "command_lifecycle" && typeof event.command_uuid === "string" &&
-        (event.state === "started" || event.state === "completed") && live.pending.delete(event.command_uuid)) {
-      live.tracksCommands = true;
-    }
-
-    // Claude reports a result after each turn, including while waiting for a
-    // command or worker. Its snapshot covers every kind of background task.
-    // An empty snapshot still precedes the parent's response to the completion.
-    if (event.type === "system" && event.subtype === "background_tasks_changed" && Array.isArray(event.tasks)) {
-      live.hasBackgroundTasks = event.tasks.length > 0;
-    }
-
-    // Closing stdin also cancels Claude's native wakeup.
-    const result = event.tool_use_result;
-    if (isJsonObject(result) && actions.some(action => action.name === "ScheduleWakeup" && action.success)) {
-      if (result.stopped === true) {
-        delete live.wakeupAt;
-      } else if (typeof result.scheduledFor === "number" && result.scheduledFor > 0) {
-        live.wakeupAt = result.scheduledFor;
-      }
-    }
-    if (event.type === "command_lifecycle" && event.state === "started" &&
-        event.wakeup_source === "loop_wakeup" && event.scheduled_for === live.wakeupAt) {
-      delete live.wakeupAt;
-    }
-    if (event.type !== "result") return;
-    // After a failed turn Claude may discard queued commands and wait for EOF.
-    const success = event.subtype === "success" && !isErrorResult(event);
-    if (success && live.tracksCommands && live.pending.size > 0) return;
-    live.pending.clear();
-    if (success && (live.wakeupAt || live.hasBackgroundTasks)) return;
-    input.end();
   }
 
   private markBlockedFromText(task: StoredCodingTask, text: string): void {
@@ -3717,6 +3669,12 @@ function failureMessage(event: JsonObject): string | undefined {
   const error = event.error ?? (Array.isArray(event.errors) ? event.errors.at(-1) : undefined);
   return (isJsonObject(error) ? stringValue(error.message) : stringValue(error))?.trim() ||
     stringValue(event.result)?.trim() || stringValue(event.message)?.trim() || stringValue(event.text)?.trim();
+}
+
+// A live process can recover between turns. Progress and tool events must
+// leave the last result intact until the next top-level turn ends.
+function updateLiveTurnResult(task: StoredCodingTask, event: JsonObject): void {
+  if (event.type === "result" || event.type === "turn.failed") task.terminalError = terminalErrorFromEvent(event);
 }
 
 function terminalErrorFromEvent(event: JsonObject): string | undefined {
