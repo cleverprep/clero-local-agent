@@ -51,11 +51,18 @@ import {
   type CodingTaskEvent
 } from "@clero-local-agent/coding-agents";
 import {
+  applyHarnessSkills,
+  compareHarnessSkills,
   detectCodingHarnesses,
   harnessDetectionAuditMetadata,
   harnessDetectionGeneration,
   harnessDetectionInput,
+  HarnessSkillsCompareError,
+  harnessSkillsKept,
+  HarnessSkillsRequestError,
+  harnessSkillsStatus,
   invalidateCodingHarnessDetection,
+  listHarnessSkills,
   refreshLoginShellPath,
   resolveCodingAgentCommand,
   stopCodingHarnessDetection
@@ -78,9 +85,11 @@ import {
 } from "@clero-local-agent/mcp-runtime";
 import {
   errorControlResult,
+  errorToolResult,
   isAgentsSyncMessage,
   isApprovalResponseMessage,
   isControlRequestMessage,
+  isHarnessSkillsRequest,
   isJsonObject,
   isToolCallMessage,
   type AgentsSyncMessage,
@@ -107,7 +116,7 @@ import { DesktopBrowserViewer } from "./desktop-browser-viewer.ts";
 import { LoopbackViewerServer } from "./loopback-viewer-server.ts";
 import { LeaseManager } from "./lease-manager.ts";
 import { ConsoleLogger, type Logger } from "./logger.ts";
-import { RuntimeWebSocketClient } from "./websocket-client.ts";
+import { isAboutSkills, RuntimeWebSocketClient, serverRequestId } from "./websocket-client.ts";
 import { saveAgentsSyncSnapshot } from "./runtime-config.ts";
 import { CodingTurnTracker, codingStateScope, isCompletionAckMessage, type CodingTurnLimits } from "./coding-turns.ts";
 
@@ -605,6 +614,8 @@ const LOCAL_TASK_COMPLETION_RETRY_DELAYS_MS = [1_000, 3_000, 10_000];
 const LOCAL_TASK_COMPLETION_RETENTION_MS = 2 * 60_000;
 const DEFAULT_CONNECTION_REFRESH_INTERVAL_MS = 60 * 60 * 1_000;
 const CONNECTION_REFRESH_APPROVAL_DELAY_MS = 60_000;
+/** A little more than a change of skills takes to its end, see GRACE_MS in apply.ts. */
+const SKILLS_STOP_MS = 8_000;
 
 export class LocalRuntimeDaemon {
   private readonly logger: Logger;
@@ -618,6 +629,20 @@ export class LocalRuntimeDaemon {
     invalidateCodingHarnessDetection();
     this.quotaReads.delete(provider);
   });
+  /**
+   * Whose computer this is, as the server says on this connection. Undefined:
+   * nobody's, and every request about skills is refused.
+   */
+  private connectionOwnerId?: number;
+  /** Another one with each connection. What was asked on an old one changes nothing more, and gets no answer. */
+  private skillsConnection = {};
+  /** Another one whenever the owner changes: who gets the computer back in between has not asked for what was asked before. */
+  private skillsOwnership = {};
+  private skillsList: ReturnType<typeof listHarnessSkills> | null = null;
+  /** Whatever writes skills now. It is brought to an end that can be left alone: stop() waits for it. */
+  private readonly skillsWrites = new Set<Promise<unknown>>();
+  private readonly skillsStop = new AbortController();
+  private readonly skillsStopMs = SKILLS_STOP_MS;
   private readonly quotaReads = new Map<CodingAgentProvider, {
     owner: number; command: string; expires: number; result: ReturnType<typeof readAccountQuota>;
   }>();
@@ -670,6 +695,8 @@ export class LocalRuntimeDaemon {
       this.enqueueMessage(message);
     });
     this.websocket.on("close", () => {
+      this.skillsConnection = {};
+      this.setOwner(undefined);
       this.clearQuotaReads();
       this.harnessLogins.clear();
       this.lastRuntimeMessageAtMs = 0;
@@ -685,6 +712,7 @@ export class LocalRuntimeDaemon {
   }
 
   async stop(): Promise<void> {
+    this.skillsStop.abort();
     this.clearQuotaReads();
     this.stopped = true;
     const disconnected = this.websocket.stop();
@@ -705,6 +733,8 @@ export class LocalRuntimeDaemon {
       this.browserDebugAdapter?.dispose?.(),
       this.filesystemMcpClient?.dispose?.()
     ]);
+    // It ends by itself soon after the signal. A disk that does not answer is not waited for: then the operation is told as unfinished.
+    await Promise.race([Promise.allSettled(this.skillsWrites), new Promise(resolve => { setTimeout(resolve, this.skillsStopMs).unref(); })]);
   }
 
   getLeaseManager(): LeaseManager {
@@ -719,6 +749,8 @@ export class LocalRuntimeDaemon {
     if (isApprovalResponseMessage(message) || isCompletionAckMessage(message)
         || (isControlRequestMessage(message) && message.action.startsWith("desktop_browser."))
         || (isControlRequestMessage(message) && (message.action === "detect_coding_agents" || message.action === "read_harness_quota" || message.action === "harness_login"))
+        // Skills of the coding apps: reading is bounded, writing has a lock of its own, and neither touches daemon state.
+        || isHarnessSkillsRequest(message)
         // Opening a session in its desktop app runs one bounded process, and
         // finding the session an app began is a bounded read of file names and
         // times; neither touches daemon state, so neither must wait for, or
@@ -726,7 +758,7 @@ export class LocalRuntimeDaemon {
         || (isToolCallMessage(message) && (message.tool === OPEN_IN_APP_TOOL || message.tool === START_IN_APP_TOOL || message.tool === APP_SESSION_TOOL))) {
       this.handleMessage(message).catch((error: unknown) => {
         const detail = error instanceof Error ? error.message : String(error);
-        this.logger.error("failed to handle approval response, completion ack, viewer control, harness detection or sign-in", { error: detail });
+        this.logger.error("failed to handle approval response, completion ack, viewer control, harness detection, sign-in or skills request", { error: detail });
       });
       return;
     }
@@ -743,6 +775,8 @@ export class LocalRuntimeDaemon {
     this.lastRuntimeMessageAtMs = Date.now();
 
     if (isConnectedMessage(message)) {
+      this.skillsConnection = {};
+      this.setOwner(message.owner_id);
       this.logger.info("local runtime session established", {
         connectionId: message.connection_id,
         sessionId: message.session_id
@@ -770,6 +804,8 @@ export class LocalRuntimeDaemon {
     }
 
     if (isHeartbeatAckMessage(message)) {
+      // The computer may get another owner while it is connected.
+      if (message.owner_id !== undefined) this.setOwner(message.owner_id);
       return;
     }
 
@@ -788,6 +824,19 @@ export class LocalRuntimeDaemon {
       return;
     }
 
+    if (isHarnessSkillsRequest(message)) {
+      const connection = this.skillsConnection;
+      const answer = await this.handleHarnessSkillsRequest(message);
+      if (connection !== this.skillsConnection) return;
+      try {
+        this.sendRuntimeMessage(answer, { queueOnFailure: false });
+      } catch {
+        // Nobody waits for it after a reconnect, and the list is kept nowhere.
+        this.logger.warn("dropped an answer about skills: the connection is gone");
+      }
+      return;
+    }
+
     if (isControlRequestMessage(message)) {
       const result = await this.handleControlRequest(message);
       if (message.action !== "harness_login") {
@@ -803,6 +852,12 @@ export class LocalRuntimeDaemon {
     }
 
     if (isToolCallMessage(message)) {
+      if (isAboutSkills(message.tool)) {
+        // It is no tool. Whatever stands in the call can be the name or the text of a skill.
+        this.auditLogger.record({ at: new Date().toISOString(), event: "tool_call", tool: "harness_skills", metadata: { error_code: "unknown_tool" } });
+        this.sendRuntimeMessage(errorToolResult(message.request_id, "unknown_tool", "There is no such tool."));
+        return;
+      }
       const runContext = toolCallRunContext(message);
       const toolArguments = toolCallArguments(message);
       const result = await withBackendAuthorizedDirectories(
@@ -1326,6 +1381,97 @@ export class LocalRuntimeDaemon {
     } catch (error) {
       return errorControlResult(message.request_id, "tool_failed", error instanceof Error ? error.message : "Browser control failed.");
     }
+  }
+
+  /**
+   * `harness_skills.*`, for the owner of the computer only. Names and texts of
+   * skills go into the answer and nowhere else: not into the log or the audit record.
+   */
+  private async handleHarnessSkillsRequest(message: ControlRequestMessage): Promise<ControlResultMessage> {
+    const args = message.arguments ?? {};
+    const ownerId = positiveInteger(args.owner_id);
+    if (ownerId === undefined) return errorControlResult(message.request_id, "invalid_arguments", "owner_id is required");
+    const wrongOwner = () => errorControlResult(message.request_id, "wrong_owner", "This computer belongs to somebody else.");
+    if (ownerId !== this.connectionOwnerId) return wrongOwner();
+    const connection = this.skillsConnection;
+    const ownership = this.skillsOwnership;
+    const isStillTheirs = () => connection === this.skillsConnection && ownership === this.skillsOwnership && ownerId === this.connectionOwnerId;
+    const startedAt = Date.now();
+    const audit = (metadata: JsonObject) => this.auditLogger.record({
+      at: new Date().toISOString(),
+      event: message.action,
+      requestId: serverRequestId(message.request_id),
+      metadata: { ...metadata, duration_ms: Date.now() - startedAt }
+    });
+    try {
+      let result: JsonObject;
+      if (message.action === "harness_skills.list") {
+        // Requests at the same time share one reading.
+        const reading = this.skillsList ??= listHarnessSkills();
+        const list = await reading.finally(() => { if (this.skillsList === reading) this.skillsList = null; });
+        audit({ skills: list.skills.length, copies: list.skills.reduce((sum, row) => sum + row.copies.length, 0), complete: list.complete });
+        result = list as unknown as JsonObject;
+      } else if (message.action === "harness_skills.compare") {
+        const comparison = await compareHarnessSkills({ before: args.before, after: args.after });
+        audit({ files: comparison.files.length });
+        result = comparison as unknown as JsonObject;
+      } else if (message.action === "harness_skills.apply") {
+        const operation = await this.trackSkillsWrite(applyHarnessSkills(ownerId, args, {
+          serverUrl: this.options.wsUrl,
+          stop: this.skillsStop.signal,
+          mayBegin: isStillTheirs
+        }));
+        // A list that began before the change must not be given to who asks after it.
+        this.skillsList = null;
+        audit({
+          action: operation.action, state: operation.state, skills: operation.skills.length,
+          done: operation.skills.filter(skill => skill.state === "done").length,
+          codes: [...new Set(operation.skills.flatMap(skill => skill.code ?? []))]
+        });
+        result = operation as unknown as JsonObject;
+      } else if (message.action === "harness_skills.kept") {
+        const page = await harnessSkillsKept(args.after);
+        if (!page) return errorControlResult(message.request_id, "invalid_arguments", "after is not a mark of the list.");
+        audit({ kept: page.kept.length, more: page.next !== null });
+        result = page as unknown as JsonObject;
+      } else if (message.action === "harness_skills.status") {
+        const operation = await this.trackSkillsWrite(harnessSkillsStatus(ownerId, args, { stop: this.skillsStop.signal }));
+        if (!operation) return errorControlResult(message.request_id, "not_found", "There is no such operation.");
+        audit({ action: operation.action, state: operation.state });
+        result = operation as unknown as JsonObject;
+      } else {
+        return errorControlResult(message.request_id, "unknown_message", "Unknown control action about skills.");
+      }
+      // Reading takes a while: the computer may have another owner by now.
+      return ownership === this.skillsOwnership ? okControlResult(message.request_id, result) : wrongOwner();
+    } catch (error: unknown) {
+      if (error instanceof HarnessSkillsRequestError) return errorControlResult(message.request_id, "invalid_arguments", "The request about skills is not right.");
+      // The text of the error could have a name or a path in it.
+      if (!(error instanceof HarnessSkillsCompareError)) return errorControlResult(message.request_id, "tool_failed", "Clero could not work with the skills.");
+      const code = ({ invalid: "invalid_arguments", not_found: "not_found", not_comparable: "tool_failed", timeout: "tool_failed" } as const)[error.reason];
+      return errorControlResult(message.request_id, code, "The skills could not be compared.", {
+        reason: error.reason,
+        ...(error.side ? { side: error.side } : {}),
+        ...(error.state ? { state: error.state } : {})
+      });
+    }
+  }
+
+  private setOwner(value: unknown): void {
+    const owner = positiveInteger(value);
+    // What was read for one owner is not given to the next.
+    if (owner !== this.connectionOwnerId) {
+      this.skillsList = null;
+      this.skillsOwnership = {};
+    }
+    this.connectionOwnerId = owner;
+  }
+
+  private trackSkillsWrite<T>(write: Promise<T>): Promise<T> {
+    this.skillsWrites.add(write);
+    const forget = () => { this.skillsWrites.delete(write); };
+    write.then(forget, forget);
+    return write;
   }
 
   private async handleControlRequest(message: ControlRequestMessage): Promise<ControlResultMessage> {
@@ -2077,7 +2223,7 @@ function claudePermissionModeArg(value: JsonValue | undefined): ClaudeCodePermis
     : "default";
 }
 
-function isConnectedMessage(value: unknown): value is { type: "connected"; connection_id?: number; session_id?: string } {
+function isConnectedMessage(value: unknown): value is { type: "connected"; connection_id?: number; session_id?: string; owner_id?: unknown } {
   return isJsonObject(value) && value.type === "connected";
 }
 
@@ -2085,12 +2231,16 @@ function isHelloAckMessage(value: unknown): value is { type: "hello_ack" } {
   return isJsonObject(value) && value.type === "hello_ack";
 }
 
-function isHeartbeatAckMessage(value: unknown): value is { type: "heartbeat_ack" } {
+function isHeartbeatAckMessage(value: unknown): value is { type: "heartbeat_ack"; owner_id?: unknown } {
   return isJsonObject(value) && value.type === "heartbeat_ack";
 }
 
 function isBackendErrorMessage(value: unknown): value is BackendErrorMessage {
   return isJsonObject(value) && value.type === "error";
+}
+
+function positiveInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
 function numberArg(args: JsonObject, key: string): number | undefined {

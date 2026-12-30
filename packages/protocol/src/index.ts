@@ -79,7 +79,9 @@ export type ErrorCode =
   | "slot_limit"
   | "tool_failed"
   | "unknown_message"
-  | "unknown_tool";
+  | "unknown_tool"
+  /** The request is for the computer's owner, and names another one. */
+  | "wrong_owner";
 
 export type CapabilityAccess = "passive" | "lease_required" | "approval_required";
 
@@ -177,6 +179,11 @@ export type ControlAction =
   | "list_capabilities"
   | "detect_coding_agents"
   | "harness_login"
+  | "harness_skills.list"
+  | "harness_skills.compare"
+  | "harness_skills.apply"
+  | "harness_skills.status"
+  | "harness_skills.kept"
   | "read_harness_quota"
   | "get_coding_agent_config"
   | "set_coding_agent_config"
@@ -408,6 +415,11 @@ export function isControlRequestMessage(value: unknown): value is ControlRequest
     typeof value.action === "string" &&
     (value.arguments === undefined || isJsonObject(value.arguments))
   );
+}
+
+/** A request about the skills on this computer: for its owner, and with content that is not logged. */
+export function isHarnessSkillsRequest(value: unknown): value is ControlRequestMessage {
+  return isControlRequestMessage(value) && value.action.startsWith("harness_skills.");
 }
 
 export function isAgentsSyncMessage(value: unknown): value is AgentsSyncMessage {
@@ -1044,3 +1056,4 @@ function stringEnumSchema(values: string[], description: string): JsonSchema {
 }
 
 export * from "./turn-images.ts";
+export * from "./harness-skills.ts";

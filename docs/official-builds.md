@@ -56,6 +56,7 @@ On macOS:
 hdiutil verify /path/to/clero-local-agent-macos-aarch64.dmg
 spctl --assess --type open --context context:primary-signature -v /path/to/Clero\ Local\ Agent.app
 codesign --verify --deep --strict --verbose=2 /path/to/Clero\ Local\ Agent.app
+codesign --verify --strict --verbose=2 /path/to/Clero\ Local\ Agent.app/Contents/MacOS/clero-skills-disk
 ```
 
 If the app is not Apple Developer ID notarized, macOS may show the malware verification warning on first open.

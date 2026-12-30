@@ -95,8 +95,8 @@ export class RuntimeWebSocketClient extends EventEmitter {
         }
         this.emit("message", message);
       } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : String(error);
-        this.options.logger.warn("failed to parse websocket message", { error: message });
+        // The texts of these errors quote the message, which can have anything in it.
+        this.options.logger.warn("failed to parse websocket message", { error: error instanceof Error ? error.name : "unknown" });
       }
     });
 
@@ -150,6 +150,8 @@ function isAuthAcknowledgementMessage(value: unknown): value is { type: string }
 
 /** What the log may hold of an inbound message. */
 function loggedInbound(message: unknown): unknown {
+  const skills = loggedSkillsRequest(message);
+  if (skills) return skills;
   // A sign-in's arguments hold the person's authorization code.
   if (isRecord(message) && message.type === "control_request" && message.action === "harness_login") {
     return { type: message.type, request_id: message.request_id, action: message.action };
@@ -159,6 +161,30 @@ function loggedInbound(message: unknown): unknown {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Whether this names something about skills: a control action, or by mistake a tool. */
+export function isAboutSkills(name: unknown): boolean {
+  return typeof name === "string" && /harness[._-]?skills/i.test(name);
+}
+
+const SKILLS_ACTIONS = new Set(["list", "kept", "compare", "apply", "status"].map(name => `harness_skills.${name}`));
+
+/** The id of a request, when it is one as Clero's server makes them. Anything else could be a name. */
+export function serverRequestId(id: unknown): string | undefined {
+  return typeof id === "string" && /^lrt_(control_|private_)?[0-9a-f]{32}$/.test(id) ? id : undefined;
+}
+
+/** Of anything about skills, right or wrong, only what it is: the rest can have names and texts of skills. */
+function loggedSkillsRequest(message: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(message) || ![message.type, message.action, message.tool, message.requested_action_key].some(isAboutSkills)) return undefined;
+  const named = message.action ?? message.tool;
+  const id = serverRequestId(message.request_id);
+  return {
+    type: message.type === "control_request" || message.type === "tool_call" ? message.type : "other",
+    ...(id ? { request_id: id } : {}),
+    action: typeof named === "string" && SKILLS_ACTIONS.has(named) ? named : "harness_skills"
+  };
 }
 
 function websocketEventDetail(event: unknown): string {

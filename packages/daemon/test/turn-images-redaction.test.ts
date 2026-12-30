@@ -62,7 +62,7 @@ function receiveFrames(t: TestContext, frames: string[]): { logged: unknown[]; r
     globalThis.WebSocket = originalWebSocket;
   });
   const logged: unknown[] = [];
-  const logger = { debug() {}, info: (_message: string, metadata?: unknown) => logged.push(metadata), warn() {}, error() {} };
+  const logger = { debug() {}, info: (_message: string, metadata?: unknown) => logged.push(metadata), warn: (_message: string, metadata?: unknown) => logged.push(metadata), error() {} };
   const client = new RuntimeWebSocketClient({ url: "wss://example.test/ws/local-runtime/", token: "t", logger });
   const received: unknown[] = [];
   client.on("message", (message) => received.push(message));
@@ -99,4 +99,29 @@ test("the inbound websocket log never contains image bytes of arguments sent as 
   // The daemon itself still gets the bytes.
   assert.equal(received.length, 3);
   assert.equal(JSON.stringify(received).split(PNG_BASE64).length - 1, 3);
+});
+
+test("the inbound websocket log has only the name of a request about skills", (t) => {
+  const request = { type: "control_request", request_id: "SECRET-NAME", action: "harness_skills.compare", arguments: { owner_id: 7, after: { package: { files: [{ path: "SKILL.md", text: "TEXT-OF-A-SKILL" }] } } } };
+  // One that is no valid request either.
+  const { logged, received } = receiveFrames(t, [JSON.stringify(request), JSON.stringify({ ...request, arguments: "TEXT-OF-A-SKILL" })]);
+  assert.deepEqual(logged.map((entry: any) => entry.inbound).filter(Boolean), Array(2).fill({ type: "control_request", action: "harness_skills.compare" }));
+  assert.equal(received.length, 2);
+});
+
+test("m: whatever is shaped like something about skills, and what cannot be read, brings no name and no text into the log", (t) => {
+  const inside = { owner_id: 7, name: "SECRET-NAME", package: { files: [{ path: "SKILL.md", text: "SECRET-TEXT" }] } };
+  const frames = [
+    { type: "tool_call", request_id: "lrt_control_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", tool: "harness_skills.apply", arguments: inside },
+    { type: "tool_call", request_id: "SECRET-NAME", tool: "harness_skills.apply", arguments: inside },
+    { type: "tool_call", request_id: "SECRET-NAME is no id", tool: "Harness-Skills.SECRET-NAME", input: inside },
+    { type: "control_request", request_id: 5, action: "harness_skills.SECRET-NAME", arguments: inside },
+    { type: "harness_skills.SECRET-NAME", ...inside },
+    { type: "SECRET-NAME", action: "harness_skills.apply", ...inside }
+  ].map(frame => JSON.stringify(frame));
+  // Node.js quotes the beginning of what it cannot read.
+  const { logged, received } = receiveFrames(t, [...frames, `SECRET-TEXT ${frames[0]}`, `{"action":"harness_skills.apply","name":"SECRET-NAME`]);
+  assert.equal(received.length, 6);
+  assert.deepEqual(JSON.stringify(logged).match(/SECRET[^"]*/g), null);
+  assert.deepEqual((logged as any[]).map(entry => entry?.inbound?.request_id).filter(Boolean), ["lrt_control_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]);
 });

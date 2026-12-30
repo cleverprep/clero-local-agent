@@ -30,6 +30,7 @@ Because Clero Local Agent can control local browser, coding, workspace, and git 
 - Managed browser adapter that launches agent-scoped browser profiles without a Chrome extension.
 - Codex, Claude Code, Antigravity, and Cursor Agent CLI process adapters.
 - Git status/diff/commit/push tools.
+- Skills of the coding apps on this computer: list, compare, install and put back, for its owner only ([docs/harness-skills.md](docs/harness-skills.md)).
 - Approval provider abstraction, with terminal approval for risky git writes.
 - Focused tests for lease behavior and tool lease enforcement.
 
@@ -48,11 +49,13 @@ packages/
   git-tools/           # git status/diff/commit/push wrappers
   workspace/           # allowed directories and file policies
   approvals/           # approval prompts and policies
+native/
+  skills-disk/         # small Rust program that changes the disk for skills
 ```
 
 ## Local Development
 
-This scaffold uses Node 22's built-in TypeScript stripping for tests, so the core tests can run before dependencies are installed:
+This scaffold uses Node 22's built-in TypeScript stripping for tests, so the core tests can run before dependencies are installed. They build `native/skills-disk` first, which needs the Rust/Cargo toolchain (not on Windows):
 
 ```bash
 npm test

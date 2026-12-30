@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import * as esbuild from "esbuild";
+import { buildSkillsDisk } from "./build-skills-disk.mjs";
 
 const repoRoot = resolve(import.meta.dirname, "..");
 const browserRequire = createRequire(join(repoRoot, "packages/browser/package.json"));
@@ -57,6 +58,7 @@ const playwrightDir = await copyPackage("playwright");
 await copyPackage("playwright-core", createRequire(join(playwrightDir, "package.json")));
 await copyNodeBinary();
 await writeLauncher();
+await copySkillsDisk();
 await copyProjectFiles();
 await createArchive();
 
@@ -127,6 +129,14 @@ async function copyNodeBinary() {
   const target = join(runtimeDir, "node", "bin", "node");
   await mkdir(dirname(target), { recursive: true });
   await cp(process.execPath, target);
+  await chmod(target, 0o755);
+}
+
+/** The program that changes the disk for skills: beside the main file, where the connector looks for it. Clero writes no skills on Windows yet. */
+async function copySkillsDisk() {
+  if (process.platform === "win32") return;
+  const target = join(daemonDir, "clero-skills-disk");
+  await cp(buildSkillsDisk(), target);
   await chmod(target, 0o755);
 }
 

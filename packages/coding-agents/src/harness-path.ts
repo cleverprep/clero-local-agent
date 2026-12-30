@@ -330,7 +330,46 @@ export type LoginShellPathOptions = {
  * files print around it cannot change the answer; a non-zero exit, a timeout
  * or no markers is a failure. Never throws.
  */
-export function readLoginShellPath(options: LoginShellPathOptions = {}): Promise<LoginShellPathRead> {
+export async function readLoginShellPath(options: LoginShellPathOptions = {}): Promise<LoginShellPathRead> {
+  const run = await runLoginShell(LOGIN_SHELL_SCRIPT, options);
+  if (run.status !== "ok") return run;
+  const entries = parseLoginShellPath(run.output);
+  if (entries === null) return { status: "failed", shell: run.shell };
+  return entries.length > 0 ? { status: "ok", shell: run.shell, entries } : { status: "empty", shell: run.shell };
+}
+
+/**
+ * The exported variables `names` of the person's login shell, read as its PATH
+ * is, in a run of their own so that a problem here never costs the PATH. A
+ * variable that is not set is left out; null when the shell could not be read.
+ * Never throws.
+ */
+export async function readLoginShellVariables(
+  names: readonly string[],
+  options: LoginShellPathOptions = {}
+): Promise<Record<string, string> | null> {
+  const wanted = names.filter(name => /^[A-Z_][A-Z0-9_]*$/.test(name));
+  const mark = (name: string, side: string) => `__CLERO_LOGIN_SHELL_${side}_${name}__`;
+  // printenv prints exported variables only: those a harness started from the shell gets.
+  const script = wanted.map(name => `printf '%s' '${mark(name, "START")}'; printenv ${name}; printf '%s' '${mark(name, "END")}'`).join("; ");
+  const run = await runLoginShell(script, options);
+  if (run.status !== "ok") return null;
+  const values: Record<string, string> = {};
+  for (const name of wanted) {
+    const start = run.output.indexOf(mark(name, "START"));
+    const end = run.output.indexOf(mark(name, "END"), start);
+    if (start < 0 || end < 0) return null;
+    const value = run.output.slice(start + mark(name, "START").length, end).replace(/\n$/, "");
+    if (value) values[name] = value;
+  }
+  return values;
+}
+
+type LoginShellRun =
+  | { status: "ok"; shell: string; output: string }
+  | { status: "unsupported" | "no_shell" | "timeout" | "failed"; shell: string | null };
+
+function runLoginShell(script: string, options: LoginShellPathOptions): Promise<LoginShellRun> {
   const platform = options.platform ?? process.platform;
   if (platform === "win32") return Promise.resolve({ status: "unsupported", shell: null });
   const env = options.env ?? process.env;
@@ -341,7 +380,7 @@ export function readLoginShellPath(options: LoginShellPathOptions = {}): Promise
   return new Promise(resolve => {
     let child: ChildProcess;
     try {
-      child = spawn(shell, ["-l", "-c", LOGIN_SHELL_SCRIPT], {
+      child = spawn(shell, ["-l", "-c", script], {
         cwd: options.cwd ?? homeDirectoryOf(env, false) ?? "/",
         env: shellEnvironment(env),
         shell: false,
@@ -370,7 +409,7 @@ export function readLoginShellPath(options: LoginShellPathOptions = {}): Promise
         }
       }
     };
-    const finish = (read: LoginShellPathRead) => {
+    const finish = (read: LoginShellRun) => {
       if (settled) return;
       settled = true;
       clearTimeout(limitTimer);
@@ -379,12 +418,9 @@ export function readLoginShellPath(options: LoginShellPathOptions = {}): Promise
       child.stderr?.destroy();
       resolve(read);
     };
-    const answer = (): LoginShellPathRead => {
-      if (exitCode !== 0) return { status: "failed", shell };
-      const entries = parseLoginShellPath(output.toString("utf8"));
-      if (entries === null) return { status: "failed", shell };
-      return entries.length > 0 ? { status: "ok", shell, entries } : { status: "empty", shell };
-    };
+    const answer = (): LoginShellRun => exitCode === 0
+      ? { status: "ok", shell, output: output.toString("utf8") }
+      : { status: "failed", shell };
     const limitTimer = setTimeout(() => {
       killGroup();
       finish({ status: "timeout", shell });
