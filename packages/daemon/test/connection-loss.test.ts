@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import type {
   CodingAgentAdapter,
   CodingAgentProvider,
@@ -19,6 +19,11 @@ import { CODING_STATE_DIRECTORY, codingStateScope, managedWorktreePath, type Cod
 import { CodingAgentRouter, LocalRuntimeDaemon, type LocalRuntimeDaemonOptions } from "../src/daemon.ts";
 import { CODING_OUTBOX_DIRECTORY } from "../src/turn-outbox.ts";
 import { CODING_TURNS_FILE, isProcessAlive, readProcessStartTime, stopLeftoverProcess } from "../src/turn-registry.ts";
+
+// A daemon that starts looks into the home folder for an interrupted operation on skills: not into the real one.
+const home = mkdtempSync(path.join(os.tmpdir(), "clero-connection-loss-home-"));
+Object.assign(process.env, { HOME: home, USERPROFILE: home });
+after(() => rmSync(home, { recursive: true, force: true }));
 
 const logger = {
   debug() {},

@@ -26,7 +26,7 @@
   "bundle": {
     "active": true,
     "targets": ["app"],
-    "externalBin": ["binaries/clero-local-agent-daemon"],
+    "externalBin": ["binaries/clero-local-agent-daemon", "binaries/clero-skills-disk"],
     "resources": {
       "resources/clero-local-agent-runtime": "clero-local-agent-runtime"
     },

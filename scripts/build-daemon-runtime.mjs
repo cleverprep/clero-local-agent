@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
+import { buildSkillsDisk } from "./build-skills-disk.mjs";
 
 const root = dirname(fileURLToPath(import.meta.url)).replace(/\/scripts$/, "");
 const browserRequire = createRequire(join(root, "packages/browser/package.json"));
@@ -16,6 +17,7 @@ const filesystemServerDir = join(runtimeDir, "filesystem-server");
 const binariesDir = join(tauriDir, "binaries");
 const targetTriple = process.env.CLERO_LOCAL_AGENT_TARGET_TRIPLE ?? rustHostTriple();
 const sidecarPath = join(binariesDir, `clero-local-agent-daemon-${targetTriple}`);
+const skillsDiskPath = join(binariesDir, `clero-skills-disk-${targetTriple}`);
 
 if (!targetTriple.includes("apple-darwin")) {
   throw new Error(`Desktop production packaging currently supports macOS targets only. Got ${targetTriple}.`);
@@ -58,10 +60,14 @@ const playwrightDir = await copyPackage("playwright");
 await copyPackage("playwright-core", createRequire(join(playwrightDir, "package.json")));
 await copyNodeBinary();
 await writeLauncher();
+// Beside the launcher, so that Tauri signs it like that one.
+await cp(buildSkillsDisk(targetTriple === rustHostTriple() ? undefined : targetTriple), skillsDiskPath);
+await chmod(skillsDiskPath, 0o755);
 
 console.log(JSON.stringify({
   runtime_dir: runtimeDir,
   sidecar: sidecarPath,
+  skills_disk: skillsDiskPath,
   target_triple: targetTriple
 }, null, 2));
 
@@ -112,6 +118,13 @@ if [ -x "$NODE_BIN" ]; then
 else
   NODE_BIN="node"
 fi
+
+# The program that changes the disk for skills: beside this one, under the name it has in the app, or that of the build.
+CLERO_SKILLS_DISK_BIN="$SELF_DIR/clero-skills-disk"
+if [ ! -x "$CLERO_SKILLS_DISK_BIN" ]; then
+  CLERO_SKILLS_DISK_BIN="$SELF_DIR/clero-skills-disk-${targetTriple}"
+fi
+export CLERO_SKILLS_DISK_BIN
 
 exec "$NODE_BIN" "$RESOURCE_DIR/daemon/index.mjs" "$@"
 `;

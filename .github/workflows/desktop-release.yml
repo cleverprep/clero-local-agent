@@ -35,7 +35,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/desktop/src-tauri -> target
+          workspaces: |
+            apps/desktop/src-tauri -> target
+            native/skills-disk -> target
           cache-on-failure: true
 
       - name: Install dependencies
@@ -97,6 +99,9 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+
+      # Builds native/skills-disk, which the package has on macOS and Linux.
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile

@@ -3,7 +3,7 @@
     "allowImportingTsExtensions": true,
     "declaration": true,
     "emitDeclarationOnly": true,
-    "lib": ["ES2023", "DOM"],
+    "lib": ["ES2023", "ES2024.SharedMemory", "DOM", "DOM.AsyncIterable"],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "noEmit": true,

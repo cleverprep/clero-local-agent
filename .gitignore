@@ -12,6 +12,7 @@ apps/desktop/.nuxt/
 apps/desktop/.output/
 apps/desktop/dist
 apps/desktop/src-tauri/binaries/clero-local-agent-daemon-*
+apps/desktop/src-tauri/binaries/clero-skills-disk-*
 apps/desktop/src-tauri/resources/clero-local-agent-runtime/
 apps/desktop/src-tauri/target/
 apps/desktop/src-tauri/tauri.updater.generated.json

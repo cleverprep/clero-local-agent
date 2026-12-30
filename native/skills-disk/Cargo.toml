@@ -1,0 +1,23 @@
+[package]
+name = "clero-skills-disk"
+version = "1.0.0"
+description = "The few changes of the disk that Clero makes for the skills of coding apps"
+edition = "2021"
+publish = false
+
+[dependencies]
+libc = "0.2"
+sha2 = { version = "0.10", default-features = false }
+
+[features]
+# For tests, which make thousands of changes in temporary folders. Clero refuses such a build.
+without-flushing = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
+
+# On its own: not a part of the desktop app's crate, for the Connector needs it too.
+[workspace]

@@ -3827,6 +3827,7 @@ export * from "./turn-images.ts";
 export { UnconfirmedSteerError } from "./codex-live-turn.ts";
 export * from "./open-in-app.ts";
 export * from "./start-in-app.ts";
+export * from "./harness-skills/index.ts";
 
 
 async function ensureAntigravitySidebarHook(): Promise<void> {
